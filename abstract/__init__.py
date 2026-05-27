@@ -11,27 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Tests for the test utilities."""
+"""Abstract specifications (interfaces and behaviors) for SequenceLayers."""
 
-from sequence_layers.mlx import test_utils
-from sequence_layers.specs import test_utils_behaviors as spec
-
-
-class ModuleSpecTest(test_utils.SequenceLayerTest, spec.ModuleSpecTest):
-  pass
-
-
-class NamedProductTest(test_utils.SequenceLayerTest, spec.NamedProductTest):
-  pass
-
-
-class ZipLongestTest(test_utils.SequenceLayerTest, spec.ZipLongestTest):
-  pass
-
-
-class VerifyContractTest(test_utils.SequenceLayerTest, spec.VerifyContractTest):
-  pass
-
-
-if __name__ == '__main__':
-  test_utils.main()
+from sequence_layers.abstract import types
+from sequence_layers.abstract import types_test_base

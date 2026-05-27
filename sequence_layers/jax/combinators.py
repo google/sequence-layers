@@ -18,7 +18,7 @@ import dataclasses
 import fractions
 import functools
 import math
-from typing import Callable, override, Sequence as TypingSequence, TypeVar
+from typing import Callable, Sequence as TypingSequence, TypeVar
 
 import flax
 import flax.linen as nn
@@ -29,10 +29,9 @@ from sequence_layers.jax import meta
 from sequence_layers.jax import simple
 from sequence_layers.jax import types
 from sequence_layers.jax import utils
-from sequence_layers.specs import combinators as spec
 
 
-CombinationMode = spec.CombinationMode
+CombinationMode = utils.CombinationMode
 
 __all__ = (
     # go/keep-sorted start
@@ -236,7 +235,7 @@ class SerialCombinatorMixin:
   def get_initial_state(
       self,
       batch_size: int,
-      input_spec: types.ChannelSpec,
+      input_spec: types.ShapeDType,
       *,
       training: bool,
       constants: types.Constants | None = None,
@@ -325,15 +324,11 @@ class SerialCombinatorMixin:
     return x, emits
 
 
-class Serial(
-    SerialCombinatorMixin,
-    types.Emitting,
-    spec.Serial[types.Sequence, types.ShapeDType],
-):
+class Serial(SerialCombinatorMixin, types.Emitting):
   """A combinator that processes SequenceLayers serially."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig, spec.Serial.Config):
+  class Config(types.SequenceLayerConfig):
     """Configuration for Serial."""
 
     layers: TypingSequence[types.SequenceLayerConfig]
@@ -361,11 +356,7 @@ class Serial(
       utils.setup_shared_scope(self, self.layers, self.config.share_scope)
 
 
-class SerialModules(
-    SerialCombinatorMixin,
-    types.Emitting,
-    spec.SerialModules[types.Sequence, types.ShapeDType],
-):
+class SerialModules(SerialCombinatorMixin, types.Emitting):
   """A Serial combinator that processes pre-existing SequenceLayers serially.
 
   Passing pre-constructed modules into another nn.Module can have unintended
@@ -396,18 +387,18 @@ class SerialModules(
   layers: tuple[types.SequenceLayer, ...]
 
 
-class Parallel(types.Emitting, spec.Parallel[types.Sequence, types.ShapeDType]):
+class Parallel(types.Emitting):
   """Applies a sequence of layers in parallel.
 
   Outputs are broadcasted and combined together.
   """
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig, spec.Parallel.Config):
+  class Config(types.SequenceLayerConfig):
     """Config for Parallel."""
 
     layers: TypingSequence[types.SequenceLayerConfig]
-    combination: CombinationMode = CombinationMode.STACK
+    combination: utils.CombinationMode = utils.CombinationMode.STACK
     # If true, a list of boolean values for each layer in `layers` indicating
     # whether to share this Serial's Flax parameter scope with that layer. This
     # is useful to avoid representing the Serial layer in the parameter tree. If
@@ -523,7 +514,7 @@ class Parallel(types.Emitting, spec.Parallel[types.Sequence, types.ShapeDType]):
   def get_initial_state(
       self,
       batch_size: int,
-      input_spec: types.ChannelSpec,
+      input_spec: types.ShapeDType,
       *,
       training: bool,
       constants: types.Constants | None = None,
@@ -810,11 +801,7 @@ class ParallelChannels(WrapperMixin, types.SequenceLayer):
     return y, tuple(states), tuple(emits)
 
 
-class Residual(
-    SerialCombinatorMixin,
-    types.Emitting,
-    spec.Residual[types.Sequence, types.ShapeDType],
-):
+class Residual(SerialCombinatorMixin, types.Emitting):
   """A residual wrapper around l that computes `y = l(x) + shortcut(x)`.
 
   If shortcut is not provided, it defaults to an identity or a linear projection
@@ -824,7 +811,7 @@ class Residual(
   """
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig, spec.Residual.Config):
+  class Config(types.SequenceLayerConfig):
     """Config for Residual."""
 
     layers: TypingSequence[types.SequenceLayerConfig]
@@ -1031,7 +1018,7 @@ class Residual(
   def get_initial_state(
       self,
       batch_size: int,
-      input_spec: types.ChannelSpec,
+      input_spec: types.ShapeDType,
       *,
       training: bool,
       constants: types.Constants | None = None,
@@ -1062,7 +1049,7 @@ class Residual(
     return jnp.result_type(layer_dtype, shortcut_dtype)
 
 
-class Repeat(types.Emitting, spec.Repeat[types.Sequence, types.ShapeDType]):
+class Repeat(types.Emitting):
   """A combinator that repeats the specified SequenceLayer N times.
 
   Execution is performed in a loop, enabling reduced compilation times since the
@@ -1080,7 +1067,7 @@ class Repeat(types.Emitting, spec.Repeat[types.Sequence, types.ShapeDType]):
   """
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig, spec.Repeat.Config):
+  class Config(types.SequenceLayerConfig):
     """Configuration for Repeat."""
     layer: types.SequenceLayerConfig
     num_repeats: int

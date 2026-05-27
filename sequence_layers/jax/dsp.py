@@ -17,17 +17,15 @@ import abc
 import dataclasses
 import fractions
 import math
-from typing import Callable, Literal, override
+from typing import Callable, Literal
 
 import flax.linen as nn
 import jax
 import jax.numpy as jnp
 import numpy as np
-
 from sequence_layers.jax import convolution
 from sequence_layers.jax import signal
 from sequence_layers.jax import types
-from sequence_layers.specs import dsp as spec
 
 __all__ = (
     # go/keep-sorted start
@@ -51,11 +49,11 @@ _DEFAULT_FFT_PADDING = 'right'
 FFTPaddingString = Literal['center', 'right']
 
 
-class Frame(types.PreservesType, types.SequenceLayer, spec.Frame):
+class Frame(types.PreservesType, types.SequenceLayer):
   """Produce a sequence of overlapping frames of the input sequence."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig, spec.Frame.Config):
+  class Config(types.SequenceLayerConfig):
     """Config for Frame layer."""
 
     # The length of frames to generate.
@@ -86,7 +84,6 @@ class Frame(types.PreservesType, types.SequenceLayer, spec.Frame):
             f'{self.padding=} must sum to {self.frame_length - 1=}'
         )
 
-    @override
     def make(self) -> 'Frame':
       return Frame(self, name=self.name)
 
@@ -343,7 +340,7 @@ class Frame(types.PreservesType, types.SequenceLayer, spec.Frame):
     return result_type(values, mask)
 
 
-class OverlapAdd(types.PreservesType, types.SequenceLayer, spec.OverlapAdd):
+class OverlapAdd(types.PreservesType, types.SequenceLayer):
   """Overlap adds windows of [b, t, frame_length, ...].
 
   For a [b, ti, frame_length, ...] input signal, the resulting sequence has
@@ -356,7 +353,7 @@ class OverlapAdd(types.PreservesType, types.SequenceLayer, spec.OverlapAdd):
   """
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig, spec.OverlapAdd.Config):
+  class Config(types.SequenceLayerConfig):
     """Config for OverlapAdd layer."""
 
     # The length of frames to overlap-add.
@@ -384,7 +381,6 @@ class OverlapAdd(types.PreservesType, types.SequenceLayer, spec.OverlapAdd):
       ):
         raise ValueError(f'Unsupported padding mode: {self.padding}')
 
-    @override
     def make(self) -> 'OverlapAdd':
       return OverlapAdd(self, name=self.name)
 
@@ -709,17 +705,16 @@ class FFTBase(types.Stateless, metaclass=abc.ABCMeta):
     return fft_fn(x, axis=axis)
 
 
-class FFT(FFTBase, spec.FFT):
+class FFT(types.PreservesType, FFTBase):
   """A layer that applies an FFT to the channels dimension."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig, spec.FFT.Config):
+  class Config(types.SequenceLayerConfig):
     fft_length: int | None = None
     axis: int = -1
     padding: FFTPaddingString = _DEFAULT_FFT_PADDING
     name: str | None = None
 
-    @override
     def make(self) -> 'FFT':
       return FFT(self, name=self.name)
 
@@ -737,21 +732,6 @@ class FFT(FFTBase, spec.FFT):
   def _padding(self) -> str:
     return self.config.padding
 
-  @nn.nowrap
-  def get_output_dtype(
-      self,
-      input_dtype: types.DType,
-      *,
-      constants: types.Constants | None = None,
-  ) -> types.DType:
-    match input_dtype:
-      case jnp.bfloat16 | jnp.float16 | jnp.float32 | jnp.complex64:
-        return jnp.complex64
-      case jnp.float64 | jnp.complex128:
-        return jnp.complex128
-      case _:
-        raise ValueError(f'Unsupported input dtype: {input_dtype}')
-
   def _get_output_length(self, input_size: int) -> int:
     return self.config.fft_length or input_size
 
@@ -766,18 +746,17 @@ class FFT(FFTBase, spec.FFT):
     return fft_fn
 
 
-class IFFT(FFTBase, spec.IFFT):
+class IFFT(types.PreservesType, FFTBase):
   """A layer that applies an IFFT to the channels dimension."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig, spec.IFFT.Config):
+  class Config(types.SequenceLayerConfig):
     fft_length: int | None = None
     frame_length: int | None = None
     axis: int = -1
     padding: FFTPaddingString = _DEFAULT_FFT_PADDING
     name: str | None = None
 
-    @override
     def make(self) -> 'IFFT':
       return IFFT(self, name=self.name)
 
@@ -795,21 +774,6 @@ class IFFT(FFTBase, spec.IFFT):
   def _padding(self) -> str:
     return self.config.padding
 
-  @nn.nowrap
-  def get_output_dtype(
-      self,
-      input_dtype: types.DType,
-      *,
-      constants: types.Constants | None = None,
-  ) -> types.DType:
-    match input_dtype:
-      case jnp.bfloat16 | jnp.float16 | jnp.float32 | jnp.complex64:
-        return jnp.complex64
-      case jnp.float64 | jnp.complex128:
-        return jnp.complex128
-      case _:
-        raise ValueError(f'Unsupported input dtype: {input_dtype}')
-
   def _get_output_length(self, input_size: int) -> int:
     return self.config.frame_length or input_size
 
@@ -824,17 +788,16 @@ class IFFT(FFTBase, spec.IFFT):
     return ifft_fn
 
 
-class RFFT(FFTBase, spec.RFFT):
+class RFFT(FFTBase):
   """A layer that applies an RFFT to the channels dimension."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig, spec.RFFT.Config):
+  class Config(types.SequenceLayerConfig):
     fft_length: int | None = None
     axis: int = -1
     padding: FFTPaddingString = _DEFAULT_FFT_PADDING
     name: str | None = None
 
-    @override
     def make(self) -> 'RFFT':
       return RFFT(self, name=self.name)
 
@@ -891,18 +854,17 @@ class RFFT(FFTBase, spec.RFFT):
         raise ValueError(f'Unsupported input dtype: {input_dtype}')
 
 
-class IRFFT(FFTBase, spec.IRFFT):
+class IRFFT(FFTBase):
   """A layer that applies an IRFFT to the channels dimension."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig, spec.IRFFT.Config):
+  class Config(types.SequenceLayerConfig):
     fft_length: int | None = None
     frame_length: int | None = None
     axis: int = -1
     padding: FFTPaddingString = _DEFAULT_FFT_PADDING
     name: str | None = None
 
-    @override
     def make(self) -> 'IRFFT':
       return IRFFT(self, name=self.name)
 
@@ -931,9 +893,9 @@ class IRFFT(FFTBase, spec.IRFFT):
       constants: types.Constants | None = None,
   ) -> types.DType:
     match input_dtype:
-      case jnp.complex64 | jnp.bfloat16 | jnp.float16 | jnp.float32:
+      case jnp.complex64:
         return jnp.float32
-      case jnp.complex128 | jnp.float64:
+      case jnp.complex128:
         return jnp.float64
       case _:
         raise ValueError(f'Unsupported input dtype: {input_dtype}')
@@ -959,7 +921,7 @@ class IRFFT(FFTBase, spec.IRFFT):
     return irfft_fn
 
 
-class STFT(types.SequenceLayer, spec.STFT):
+class STFT(types.SequenceLayer):
   """Computes the Short-time Fourier Transform of input signals.
 
   When used with 'right' FFT padding, equivalent to tf.signal.stft.
@@ -971,7 +933,7 @@ class STFT(types.SequenceLayer, spec.STFT):
   """
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig, spec.STFT.Config):
+  class Config(types.SequenceLayerConfig):
     """Config for STFT layer."""
 
     # The frame length of the STFT.
@@ -1003,7 +965,6 @@ class STFT(types.SequenceLayer, spec.STFT):
           self, 'time_padding', types.validate_padding(self.time_padding)
       )
 
-    @override
     def make(self) -> 'STFT':
       return STFT(self, name=self.name)
 
@@ -1167,7 +1128,7 @@ class STFT(types.SequenceLayer, spec.STFT):
     return dft
 
 
-class InverseSTFT(types.SequenceLayer, spec.InverseSTFT):
+class InverseSTFT(types.SequenceLayer):
   """Computes the inverse Short-time Fourier Transform of input signals.
 
   When used with 'right' FFT padding, equivalent to tf.signal.inverse_stft.
@@ -1179,7 +1140,7 @@ class InverseSTFT(types.SequenceLayer, spec.InverseSTFT):
   """
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig, spec.InverseSTFT.Config):
+  class Config(types.SequenceLayerConfig):
     """Config for the InverseSTFT layer."""
 
     # The frame length of the inverse STFT.
@@ -1208,7 +1169,6 @@ class InverseSTFT(types.SequenceLayer, spec.InverseSTFT):
           self, 'time_padding', types.validate_padding(self.time_padding)
       )
 
-    @override
     def make(self) -> 'InverseSTFT':
       return InverseSTFT(self, name=self.name)
 
@@ -1428,9 +1388,7 @@ class InverseSTFT(types.SequenceLayer, spec.InverseSTFT):
     return ola
 
 
-class LinearToMelSpectrogram(
-    types.PreservesType, types.Stateless, spec.LinearToMelSpectrogram
-):
+class LinearToMelSpectrogram(types.PreservesType, types.Stateless):
   """Converts linear-scale spectrogram to a mel-scale spectrogram.
 
   The spectrogram magnitudes should be uncompressed, *not* log compressed.
@@ -1439,7 +1397,7 @@ class LinearToMelSpectrogram(
   """
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig, spec.LinearToMelSpectrogram.Config):
+  class Config(types.SequenceLayerConfig):
     """Config for LinearToMelSpectrogram layer."""
 
     # The number of mel bins to compute.
@@ -1454,7 +1412,6 @@ class LinearToMelSpectrogram(
     # An optional name for the layer.
     name: str | None = None
 
-    @override
     def make(self) -> 'LinearToMelSpectrogram':
       return LinearToMelSpectrogram(self, name=self.name)
 
@@ -1466,7 +1423,7 @@ class LinearToMelSpectrogram(
       input_shape: types.ShapeLike,
       *,
       constants: types.Constants | None = None,
-  ) -> types.Shape:
+  ) -> types.ShapeLike:
     if not input_shape:
       raise ValueError(
           f'{self} requires input with at least rank 1, got: {input_shape}'
@@ -1502,9 +1459,7 @@ class LinearToMelSpectrogram(
     )
 
 
-class Delay(
-    types.PreservesShape, types.PreservesType, types.SequenceLayer, spec.Delay
-):
+class Delay(types.PreservesShape, types.PreservesType, types.SequenceLayer):
   """A layer that delays its input by `length` timesteps.
 
   In contrast to sl.Lookahead, which drops `length` timesteps from the start of
@@ -1513,7 +1468,7 @@ class Delay(
   """
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig, spec.Delay.Config):
+  class Config(types.SequenceLayerConfig):
     """Config for Delay layer."""
 
     # The non-negative length of the delay to apply. A length of zero is a
@@ -1529,7 +1484,6 @@ class Delay(
     # An optional name for the layer.
     name: str | None = None
 
-    @override
     def make(self) -> 'Delay':
       return Delay(self, name=self.name)
 
@@ -1615,12 +1569,7 @@ class Delay(
       return x
 
 
-class Lookahead(
-    types.PreservesShape,
-    types.PreservesType,
-    types.SequenceLayer,
-    spec.Lookahead,
-):
+class Lookahead(types.PreservesShape, types.PreservesType, types.SequenceLayer):
   """A layer that drops the first `length` timesteps from its input.
 
   In contrast to sl.Delay, which inserts `length` invalid timesteps at the start
@@ -1629,7 +1578,7 @@ class Lookahead(
   """
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig, spec.Lookahead.Config):
+  class Config(types.SequenceLayerConfig):
     """Config for Lookahead layer."""
 
     # The non-negative length of the lookahead to apply. A length of zero is a
@@ -1641,7 +1590,6 @@ class Lookahead(
     # An optional name for the layer.
     name: str | None = None
 
-    @override
     def make(self) -> 'Lookahead':
       return Lookahead(self, name=self.name)
 
@@ -1716,13 +1664,11 @@ class Lookahead(
       return x
 
 
-class Window(
-    types.PreservesShape, types.PreservesType, types.Stateless, spec.Window
-):
+class Window(types.PreservesShape, types.PreservesType, types.Stateless):
   """Applies a window function as in the STFT/InverseSTFT."""
 
   @dataclasses.dataclass(frozen=True, slots=True)
-  class Config(types.SequenceLayerConfig, spec.Window.Config):
+  class Config(types.SequenceLayerConfig):
     """Config of this layer."""
 
     # The axis onto which the window is applied.
@@ -1732,7 +1678,6 @@ class Window(
     # Optional name for this layer.
     name: str | None = None
 
-    @override
     def make(self) -> 'Window':
       return Window(self, name=self.name)
 
@@ -1756,7 +1701,6 @@ class Window(
     return axis
 
   @types.check_layer
-  @override
   def layer(
       self,
       x: types.Sequence,

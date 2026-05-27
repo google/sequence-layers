@@ -15,16 +15,15 @@
 
 import dataclasses
 import typing
-from typing import Callable, override
+from typing import Callable
 
 import flax.linen as nn
 import jax
 import jax.numpy as jnp
-
 from sequence_layers.jax import meta
 from sequence_layers.jax import types
 from sequence_layers.jax import utils
-from sequence_layers.specs import dense as spec
+
 
 __all__ = (
     # go/keep-sorted start
@@ -35,11 +34,11 @@ __all__ = (
 )
 
 
-class Dense(types.Stateless, utils.EinsumCommon, spec.Dense):
+class Dense(types.Stateless, utils.EinsumCommon):
   """A basic dense layer."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig, spec.Dense.Config):
+  class Config(types.SequenceLayerConfig):
     """Dense config."""
 
     # The number of output features for the dense layer.
@@ -73,8 +72,6 @@ class Dense(types.Stateless, utils.EinsumCommon, spec.Dense):
 
     def make(self) -> 'Dense':
       return Dense(self, name=self.name)
-
-
 
   config: Config
 
@@ -272,7 +269,7 @@ class DenseShaped(types.Stateless, utils.EinsumCommon):
     )
 
 
-class EinsumDense(types.Stateless, utils.EinsumCommon, spec.EinsumDense):
+class EinsumDense(types.Stateless, utils.EinsumCommon):
   """A dense layer that transforms the channel shape with an einsum equation.
 
   Equation input and output specs must have leading ellipses to broadcast over
@@ -294,7 +291,7 @@ class EinsumDense(types.Stateless, utils.EinsumCommon, spec.EinsumDense):
   """
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig, spec.EinsumDense.Config):
+  class Config(types.SequenceLayerConfig):
     """EinsumDense config."""
 
     # An equation describing the einsum to perform. This equation must be a
@@ -340,8 +337,6 @@ class EinsumDense(types.Stateless, utils.EinsumCommon, spec.EinsumDense):
 
     def make(self) -> 'EinsumDense':
       return EinsumDense(self, name=self.name)
-
-
 
   config: Config
 

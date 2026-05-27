@@ -22,20 +22,13 @@ from sequence_layers.jax import simple
 from sequence_layers.jax import types
 from sequence_layers.jax import utils
 from sequence_layers.jax.attention import common
-from sequence_layers.specs import attention as attention_spec
 
 
-class LocalDotProductSelfAttention(
-    types.Emitting,
-    attention_spec.LocalDotProductSelfAttention[types.Sequence, types.ChannelSpec],
-):
+class LocalDotProductSelfAttention(types.Emitting):
   """A multi-headed dot-product self attention layer."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(
-      types.SequenceLayerConfig,
-      attention_spec.LocalDotProductSelfAttention.Config,
-  ):
+  class Config(types.SequenceLayerConfig):
     """Configuration for LocalDotProductSelfAttention."""
 
     # The number of attention heads.

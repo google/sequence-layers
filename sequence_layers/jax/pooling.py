@@ -27,8 +27,6 @@ from sequence_layers.jax import types
 from sequence_layers.jax import typing as jt
 from sequence_layers.jax import utils
 from typing_extensions import override
-from sequence_layers.specs import pooling as spec
-
 
 __all__ = (
     # go/keep-sorted start
@@ -103,10 +101,7 @@ def _reduce_window(
 
 
 class BasePooling(
-    types.PreservesType,
-    types.SequenceLayer,
-    spec.BasePooling[types.Sequence, types.ShapeDType],
-    metaclass=abc.ABCMeta,
+    types.PreservesType, types.SequenceLayer, metaclass=abc.ABCMeta
 ):
   """Shared base logic for pooling layers."""
 
@@ -240,7 +235,7 @@ class BasePooling(
   def get_initial_state(
       self,
       batch_size: int,
-      input_spec: types.ChannelSpec,
+      input_spec: types.ShapeDType,
       *,
       training: bool,
       constants: types.Constants | None = None,
@@ -527,15 +522,11 @@ class Pooling3DMixin:
     return (self.config.time_padding, *self.config.spatial_padding)
 
 
-class MinPooling1D(
-    Pooling1DMixin,
-    BaseMinPooling,
-    spec.MinPooling1D[types.Sequence, types.ShapeDType],
-):
+class MinPooling1D(Pooling1DMixin, BaseMinPooling):
   """A 1D min pooling layer."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig, spec.MinPooling1D.Config):
+  class Config(types.SequenceLayerConfig):
     """Config for MinPooling1D."""
 
     pool_size: int
@@ -553,15 +544,11 @@ class MinPooling1D(
   config: Config
 
 
-class MaxPooling1D(
-    Pooling1DMixin,
-    BaseMaxPooling,
-    spec.MaxPooling1D[types.Sequence, types.ShapeDType],
-):
+class MaxPooling1D(Pooling1DMixin, BaseMaxPooling):
   """A 1D max pooling layer."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig, spec.MaxPooling1D.Config):
+  class Config(types.SequenceLayerConfig):
     """Config for MaxPooling1D."""
 
     pool_size: int
@@ -579,15 +566,11 @@ class MaxPooling1D(
   config: Config
 
 
-class AveragePooling1D(
-    Pooling1DMixin,
-    BaseAveragePooling,
-    spec.AveragePooling1D[types.Sequence, types.ShapeDType],
-):
+class AveragePooling1D(Pooling1DMixin, BaseAveragePooling):
   """A 1D average pooling layer."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig, spec.AveragePooling1D.Config):
+  class Config(types.SequenceLayerConfig):
     """Config for AveragePooling1D."""
 
     pool_size: int
@@ -608,15 +591,11 @@ class AveragePooling1D(
   config: Config
 
 
-class MinPooling2D(
-    Pooling2DMixin,
-    BaseMinPooling,
-    spec.MinPooling2D[types.Sequence, types.ShapeDType],
-):
+class MinPooling2D(Pooling2DMixin, BaseMinPooling):
   """A 2D min pooling layer."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig, spec.MinPooling2D.Config):
+  class Config(types.SequenceLayerConfig):
     """Config for MinPooling2D."""
 
     pool_size: int | TypingSequence[int]
@@ -665,15 +644,11 @@ class MinPooling2D(
   config: Config
 
 
-class MaxPooling2D(
-    Pooling2DMixin,
-    BaseMaxPooling,
-    spec.MaxPooling2D[types.Sequence, types.ShapeDType],
-):
+class MaxPooling2D(Pooling2DMixin, BaseMaxPooling):
   """A 2D max pooling layer."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig, spec.MaxPooling2D.Config):
+  class Config(types.SequenceLayerConfig):
     """Config for MaxPooling2D."""
 
     pool_size: int | TypingSequence[int]
@@ -722,15 +697,11 @@ class MaxPooling2D(
   config: Config
 
 
-class AveragePooling2D(
-    Pooling2DMixin,
-    BaseAveragePooling,
-    spec.AveragePooling2D[types.Sequence, types.ShapeDType],
-):
+class AveragePooling2D(Pooling2DMixin, BaseAveragePooling):
   """A 2D average pooling layer."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig, spec.AveragePooling2D.Config):
+  class Config(types.SequenceLayerConfig):
     """Config for AveragePooling2D."""
 
     pool_size: int | TypingSequence[int]
@@ -783,15 +754,11 @@ class AveragePooling2D(
   config: Config
 
 
-class MinPooling3D(
-    Pooling3DMixin,
-    BaseMinPooling,
-    spec.MinPooling3D[types.Sequence, types.ShapeDType],
-):
+class MinPooling3D(Pooling3DMixin, BaseMinPooling):
   """A 3D min pooling layer."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig, spec.MinPooling3D.Config):
+  class Config(types.SequenceLayerConfig):
     """Config for MinPooling3D."""
 
     pool_size: int | TypingSequence[int]
@@ -842,15 +809,11 @@ class MinPooling3D(
   config: Config
 
 
-class MaxPooling3D(
-    Pooling3DMixin,
-    BaseMaxPooling,
-    spec.MaxPooling3D[types.Sequence, types.ShapeDType],
-):
+class MaxPooling3D(Pooling3DMixin, BaseMaxPooling):
   """A 3D max pooling layer."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig, spec.MaxPooling3D.Config):
+  class Config(types.SequenceLayerConfig):
     """Config for MaxPooling3D."""
 
     pool_size: int | TypingSequence[int]
@@ -901,15 +864,11 @@ class MaxPooling3D(
   config: Config
 
 
-class AveragePooling3D(
-    Pooling3DMixin,
-    BaseAveragePooling,
-    spec.AveragePooling3D[types.Sequence, types.ShapeDType],
-):
+class AveragePooling3D(Pooling3DMixin, BaseAveragePooling):
   """A 3D average pooling layer."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig, spec.AveragePooling3D.Config):
+  class Config(types.SequenceLayerConfig):
     """Config for AveragePooling3D."""
 
     pool_size: int | TypingSequence[int]
