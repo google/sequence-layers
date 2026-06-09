@@ -22,6 +22,7 @@ import numpy as np
 from sequence_layers.jax import position as position_lib
 from sequence_layers.jax import test_utils
 from sequence_layers.jax import types
+from sequence_layers.jax import utils
 
 
 class AddTimingSignalTest(test_utils.SequenceLayerTest):
@@ -386,6 +387,153 @@ class ApplyRotaryPositionalEncodingTest(test_utils.SequenceLayerTest):
           )
       }
       self.init_and_bind_layer(key, l, x, constants=constants)
+
+
+class AddPositionEmbeddingTest(test_utils.SequenceLayerTest):
+
+  @parameterized.parameters(
+      dict(
+          max_positions=10,
+          mode='fill',
+          channel_shape=(4,),
+          axes=None,
+      ),
+      dict(
+          max_positions=5,
+          mode='wrap',
+          channel_shape=(4,),
+          axes=None,
+      ),
+      dict(
+          max_positions=5,
+          mode='clip',
+          channel_shape=(4,),
+          axes=None,
+      ),
+      dict(
+          max_positions=10,
+          mode='fill',
+          channel_shape=(2, 3),
+          axes=(1,),
+      ),
+      dict(
+          max_positions=10,
+          mode='fill',
+          channel_shape=(2, 3),
+          axes=None,
+          only_advance_position_for_valid_timesteps=False,
+      ),
+  )
+  def test_basic(
+      self,
+      max_positions,
+      mode,
+      channel_shape,
+      axes,
+      only_advance_position_for_valid_timesteps=True,
+  ):
+    key = jax.random.PRNGKey(1234)
+    l = position_lib.AddPositionEmbedding.Config(
+        max_positions=max_positions,
+        mode=mode,
+        axes=axes,
+        only_advance_position_for_valid_timesteps=only_advance_position_for_valid_timesteps,
+        name='add_pos_embedding',
+    ).make()
+
+    batch_size = 4
+    x = test_utils.random_sequence(batch_size, 1, *channel_shape)
+    l = self.init_and_bind_layer(key, l, x)
+
+    self.assertEqual(l.block_size, 1)
+    self.assertEqual(l.output_ratio, 1)
+    self.assertEqual(l.name, 'add_pos_embedding')
+    self.assertEqual(l.get_output_shape_for_sequence(x), x.shape[2:])
+
+    unboxed_variables = flax.core.meta.unbox(l.variables)
+    target_shape = utils.match_shape_along_axes(channel_shape, axes=axes)
+    expected_embedding_shape = (max_positions,) + target_shape
+    chex.assert_trees_all_equal_shapes_and_dtypes(
+        unboxed_variables,
+        {
+            'params': {
+                'embedding': jnp.zeros(expected_embedding_shape),
+            }
+        },
+    )
+
+    x = test_utils.random_sequence(
+        batch_size,
+        24,
+        *channel_shape,
+        random_mask=only_advance_position_for_valid_timesteps,
+        low_length=16,
+    )
+    # Verify the equivalence of step and layer and check gradients.
+    self.verify_contract(l, x, training=False, grad_atol=1e-5, grad_rtol=1e-5)
+
+  def test_modes(self):
+    max_positions = 4
+    channel_shape = (2,)
+    batch_size = 1
+    seq_len = 6  # exceeds max_positions
+
+    inputs = types.Sequence.from_values(
+        jnp.zeros((batch_size, seq_len, *channel_shape))
+    )
+
+    # Set embedding weights to sequentially increasing values.
+    new_emb = jnp.arange(max_positions)[:, jnp.newaxis] * jnp.ones((1, 2))
+
+    with self.subTest('clip'):
+      l_clip = position_lib.AddPositionEmbedding.Config(
+          max_positions=max_positions,
+          mode='clip',
+          only_advance_position_for_valid_timesteps=False,
+          name='clip',
+      ).make()
+      l_clip = l_clip.bind({'params': {'embedding': new_emb}})
+      outputs_clip = l_clip.layer(inputs, training=False).mask_invalid().values
+      # Expected positions: [0, 1, 2, 3, 3, 3]
+      expected_clip = jnp.array(
+          [[0, 0], [1, 1], [2, 2], [3, 3], [3, 3], [3, 3]]
+      )[jnp.newaxis, ...]
+      self.assertAllClose(outputs_clip, expected_clip)
+
+    with self.subTest('wrap'):
+      l_wrap = position_lib.AddPositionEmbedding.Config(
+          max_positions=max_positions,
+          mode='wrap',
+          only_advance_position_for_valid_timesteps=False,
+          name='wrap',
+      ).make()
+      l_wrap = l_wrap.bind({'params': {'embedding': new_emb}})
+      outputs_wrap = l_wrap.layer(inputs, training=False).mask_invalid().values
+      # Expected positions: [0, 1, 2, 3, 0, 1]
+      expected_wrap = jnp.array(
+          [[0, 0], [1, 1], [2, 2], [3, 3], [0, 0], [1, 1]]
+      )[jnp.newaxis, ...]
+      self.assertAllClose(outputs_wrap, expected_wrap)
+
+    with self.subTest('fill'):
+      l_fill = position_lib.AddPositionEmbedding.Config(
+          max_positions=max_positions,
+          mode='fill',
+          only_advance_position_for_valid_timesteps=False,
+          name='fill',
+      ).make()
+      l_fill = l_fill.bind({'params': {'embedding': new_emb}})
+      outputs_fill = l_fill(inputs, training=False).values
+      # Expected positions: [0, 1, 2, 3, NaN, NaN]
+      expected_fill = jnp.array([
+          [0, 0],
+          [1, 1],
+          [2, 2],
+          [3, 3],
+          [jnp.nan, jnp.nan],
+          [jnp.nan, jnp.nan],
+      ])[jnp.newaxis, ...]
+      self.assertAllClose(outputs_fill, expected_fill)
 
 
 if __name__ == '__main__':

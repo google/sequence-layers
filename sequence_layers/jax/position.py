@@ -14,6 +14,7 @@
 """Position embeddings and timing signals."""
 
 import dataclasses
+from typing import Literal
 
 import flax.linen as nn
 import jax
@@ -24,6 +25,7 @@ from sequence_layers.jax import utils
 
 __all__ = (
     # go/keep-sorted start
+    'AddPositionEmbedding',
     'AddTimingSignal',
     'ApplyRotaryPositionalEncoding',
     # go/keep-sorted end
@@ -367,4 +369,171 @@ class ApplyRotaryPositionalEncoding(
     else:
       positions = jnp.arange(x.shape[1], dtype=jnp.int32)[jnp.newaxis, :]
     x = x.apply_values(self._apply_rope, positions)
+    return x
+
+
+class AddPositionEmbedding(
+    types.PreservesType, types.PreservesShape, types.SequenceLayer
+):
+  """Adds learnable position embeddings to the input."""
+
+  @dataclasses.dataclass(frozen=True)
+  class Config(types.SequenceLayerConfig):
+    """Config for AddPositionEmbedding."""
+
+    # The maximum number of positions to embed.
+    max_positions: int
+    # Out-of-bounds handling mode, similar to jnp.take.
+    # Supported: "fill" (returns fill_value), "clip" (clips to boundary),
+    # "wrap" (modular wraparound).
+    mode: Literal['fill', 'clip', 'wrap'] = 'fill'
+    # Value to use when mode is "fill".
+    fill_value: complex = jnp.nan
+    # Channel axes over which the position embedding's entries should vary.
+    axes: int | tuple[int, ...] | None = None
+    sharding: types.Sharding | None = None
+    param_dtype: types.DType = jnp.float32
+    # By default, initialize embeddings to have a norm of 1.
+    embedding_init: nn.initializers.Initializer = nn.linear.default_embed_init
+    # If true, only advances position counter for valid timesteps. If false, the
+    # position is determined by the physical length of the inputs.
+    only_advance_position_for_valid_timesteps: bool = True
+    name: str | None = None
+
+    def make(self) -> 'AddPositionEmbedding':
+      return AddPositionEmbedding(self, name=self.name)
+
+  config: Config
+
+  @nn.nowrap
+  def _check_inputs(self, input_spec: types.ShapeDType):
+    if input_spec.dtype not in (
+        jnp.float16,
+        jnp.bfloat16,
+        jnp.float32,
+        jnp.float64,
+    ):
+      raise ValueError(
+          f'{type(self).__name__} requires floating point argument.'
+      )
+
+  @property
+  def receptive_field_per_step(self) -> dict[int, types.ReceptiveField]:
+    if self.config.only_advance_position_for_valid_timesteps:
+      return {0: (-np.inf, 0)}
+    else:
+      return {0: (0, 0)}
+
+  def get_initial_state(
+      self,
+      batch_size: int,
+      input_spec: types.ShapeDType,
+      *,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> types.State:
+    self._check_inputs(input_spec)
+
+    # State holds the current timestep (batched).
+    if self.config.only_advance_position_for_valid_timesteps:
+      return jnp.full((batch_size, 1), -1, dtype=jnp.int32)
+    else:
+      return jnp.zeros((batch_size, 1), dtype=jnp.int32)
+
+  def _get_embedding(self, target_shape: tuple[int, ...]) -> jax.Array:
+    embedding_shape = (self.config.max_positions,) + target_shape
+    embedding_init = utils.shard_initializer(
+        self.config.embedding_init,
+        self.config.sharding,
+    )
+    return self.param(
+        'embedding',
+        embedding_init,
+        embedding_shape,
+        self.config.param_dtype,
+    )
+
+  @nn.compact
+  @types.check_step
+  def step(
+      self,
+      x: types.Sequence,
+      state: types.State,
+      *,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> tuple[types.Sequence, types.State]:
+    self._check_inputs(x.channel_spec)
+    time = x.shape[1]
+    target_shape = utils.match_shape_along_axes(
+        x.channel_shape, axes=self.config.axes
+    )
+
+    embedding = self._get_embedding(target_shape)
+
+    # Get positions for the batch.
+    if self.config.only_advance_position_for_valid_timesteps:
+      position = state + jnp.cumsum(x.mask.astype(jnp.int32), axis=1)
+      state = position[:, -1:]
+    else:
+      position = state + jnp.arange(time, dtype=jnp.int32)
+      state = state + time
+
+    mode = self.config.mode
+    if mode == 'wrap':
+      position = position % self.config.max_positions
+      mode = 'fill'
+
+    # Look up embedding: shape [batch, time] + target_shape
+    pos_embedding = jnp.take(
+        embedding,
+        position,
+        axis=0,
+        mode=mode,
+        fill_value=self.config.fill_value,
+    )
+
+    pos_embedding = pos_embedding.astype(x.dtype)
+    x = x.apply_values(lambda v: v + pos_embedding)
+    return x, state
+
+  @nn.compact
+  @types.check_layer
+  def layer(
+      self,
+      x: types.Sequence,
+      *,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> types.Sequence:
+    self._check_inputs(x.channel_spec)
+    target_shape = utils.match_shape_along_axes(
+        x.channel_shape, axes=self.config.axes
+    )
+
+    embedding = self._get_embedding(target_shape)
+
+    if self.config.only_advance_position_for_valid_timesteps:
+      position = jnp.maximum(
+          0, jnp.cumsum(x.mask.astype(jnp.int32), axis=1) - 1
+      )
+    else:
+      position = jnp.arange(x.shape[1], dtype=jnp.int32)[jnp.newaxis, :]
+
+    mode = self.config.mode
+    if mode == 'wrap':
+      position = position % self.config.max_positions
+      mode = 'fill'
+
+    # Look up embedding: shape [batch, time] + target_shape
+    pos_embedding = jnp.take(
+        embedding,
+        position,
+        axis=0,
+        mode=mode,
+        fill_value=self.config.fill_value,
+    )
+
+    pos_embedding = pos_embedding.astype(x.dtype)
+    x = x.apply_values(lambda v: v + pos_embedding)
     return x
