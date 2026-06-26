@@ -93,42 +93,48 @@ def _zero_gradient_helper(
     forward_fn(*args).
   """
 
-  @jax.custom_gradient
-  def forward_fn_custom_gradient(*args):
+  @jax.custom_vjp
+  def forward_fn_custom_vjp(*args):
+    values, _ = forward_fn(*args)
+    return values
+
+  def fwd(*args):
     values, vjp_fn, should_zero_gradients = jax.vjp(
         forward_fn, *args, has_aux=True
     )
+    return values, (vjp_fn, should_zero_gradients)
 
-    def custom_gradient(input_gradients: jt.AnyPyTree) -> jt.AnyPyTree:
-      grads = vjp_fn(input_gradients)
+  def bwd(residuals, input_gradients: jt.AnyPyTree) -> jt.AnyPyTree:
+    vjp_fn, should_zero_gradients = residuals
+    grads = vjp_fn(input_gradients)
 
-      def maybe_zero_gradient(
-          grad: jax.Array | types.Sequence, should_zero_gradient: jax.Array
-      ):
-        jnp.broadcast_shapes(grad.shape, should_zero_gradient.shape)
-        if should_zero_gradient.ndim != grad.ndim:
-          raise ValueError(
-              f'Expected {should_zero_gradient.shape=} to be the same size is'
-              f' {grad.shape=}.'
-          )
-        if isinstance(grad, types.Sequence):
-          grad = grad.apply_values_masked(
-              lambda g: jnp.where(should_zero_gradient, jnp.zeros_like(g), g)
-          )
-        else:
-          grad = jnp.where(should_zero_gradient, jnp.zeros_like(grad), grad)
-        return grad
+    def maybe_zero_gradient(
+        grad: jax.Array | types.Sequence, should_zero_gradient: jax.Array
+    ):
+      jnp.broadcast_shapes(grad.shape, should_zero_gradient.shape)
+      if should_zero_gradient.ndim != grad.ndim:
+        raise ValueError(
+            f'Expected {should_zero_gradient.shape=} to be the same size is'
+            f' {grad.shape=}.'
+        )
+      if isinstance(grad, types.Sequence):
+        grad = grad.apply_values_masked(
+            lambda g: jnp.where(should_zero_gradient, jnp.zeros_like(g), g)
+        )
+      else:
+        grad = jnp.where(should_zero_gradient, jnp.zeros_like(grad), grad)
+      return grad
 
-      return jax.tree.map(
-          maybe_zero_gradient,
-          grads,
-          should_zero_gradients,
-          is_leaf=lambda x: isinstance(x, types.Sequence),
-      )
+    return jax.tree.map(
+        maybe_zero_gradient,
+        grads,
+        should_zero_gradients,
+        is_leaf=lambda x: isinstance(x, types.Sequence),
+    )
 
-    return values, custom_gradient
+  forward_fn_custom_vjp.defvjp(fwd, bwd)
 
-  return forward_fn_custom_gradient(*args)
+  return forward_fn_custom_vjp(*args)
 
 
 class L2Normalize(types.PreservesType, types.StatelessPointwise):
