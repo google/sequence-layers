@@ -52,6 +52,12 @@ class PaddingMode(enum.Enum):
   #   padding is added to the end.
   # * An output timestep is valid when its corresponding input timestep is
   #   valid.
+  #
+  # Caveat: This mode is NOT equivalent to 'SAME' in jax.lax.conv* or
+  # tf.nn.conv* for stride > 1. When stride > 1, 'SAME' padding in jax.lax.conv*
+  # and tf.nn.conv* depends on the physical input length, which causes the
+  # convolution output to change for two equivalent ragged input sequences with
+  # different physical lengths.
   SAME = 'same'
 
   # In CAUSAL_VALID padding mode, the input sequence is padded such that the
