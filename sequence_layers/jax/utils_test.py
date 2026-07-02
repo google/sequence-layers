@@ -193,7 +193,7 @@ class StepByStepTest(test_utils.SequenceLayerTest):
     for t in range(15, 20):
       for blocks_per_step in range(1, 4):
         if stream_constants:
-          constants['test'] = test_utils.random_sequence(2, t)
+          constants['test'] = test_utils.random_sequence(2, t)  # pyrefly: ignore[unsupported-operation]
         x = test_utils.random_sequence(2, t, *channel_shape)
         y_layer, y_layer_emits = l.layer_with_emits(
             x, training=False, constants=constants
@@ -246,7 +246,7 @@ class StepByStepTest(test_utils.SequenceLayerTest):
     for t in range(15, 20):
       for blocks_per_step in range(1, 4):
         if stream_constants:
-          constants['test'] = test_utils.random_sequence(2, t)
+          constants['test'] = test_utils.random_sequence(2, t)  # pyrefly: ignore[unsupported-operation]
         x = test_utils.random_sequence(2, t, *channel_shape)
         y_layer, y_layer_emits = l.layer_with_emits(x, training=False)
         y_step, _, y_step_emits = utils.step_by_step_dynamic(
@@ -1041,14 +1041,14 @@ class ConvolutionPaddingOutputSizeTest(test_utils.SequenceLayerTest):
     for i in range(10):
       with self.subTest(f'{i}'):
         x = jnp.zeros((1, i, 1))
-        padding = utils.convolution_explicit_padding(
+        padding = utils.convolution_explicit_padding(  # pyrefly: ignore[bad-assignment]
             padding, kernel_size, stride, dilation_rate
         )
         y = jax.lax.conv_general_dilated(
             x,
             kernel,
             window_strides=[stride],
-            padding=(padding,),
+            padding=(padding,),  # pyrefly: ignore[bad-argument-type]
             lhs_dilation=[1],
             rhs_dilation=[dilation_rate],
             dimension_numbers=('NHC', 'HIO', 'NHC'),
@@ -1715,12 +1715,12 @@ class ReceptiveFieldUtilsTest(test_utils.SequenceLayerTest):
       layer_prev: _MockSequenceLayer,
       expected_rf_dict: dict[int, types.ReceptiveField | None],
   ):
-    layer_prev = typing.cast(types.SequenceLayer, layer_prev)
+    layer_prev = typing.cast(types.SequenceLayer, layer_prev)  # pyrefly: ignore[bad-assignment]
     self.assertEqual(
         utils.propagate_receptive_field_to_prev_layer(
             layer_rf_per_step_next,
-            layer_prev.receptive_field_per_step,
-            layer_prev.output_ratio,
+            layer_prev.receptive_field_per_step,  # pyrefly: ignore[bad-argument-type]
+            layer_prev.output_ratio,  # pyrefly: ignore[bad-argument-type]
         ),
         expected_rf_dict,
     )
@@ -1766,9 +1766,9 @@ class ReceptiveFieldUtilsTest(test_utils.SequenceLayerTest):
       layers: list[_MockSequenceLayer],
       expected_rf_dict: dict[int, types.ReceptiveField | None],
   ):
-    layers = [typing.cast(types.SequenceLayer, layer) for layer in layers]
+    layers = [typing.cast(types.SequenceLayer, layer) for layer in layers]  # pyrefly: ignore[bad-assignment]
     self.assertEqual(
-        utils.receptive_field_per_step_of_serial_layers(layers),
+        utils.receptive_field_per_step_of_serial_layers(layers),  # pyrefly: ignore[bad-argument-type]
         expected_rf_dict,
     )
 

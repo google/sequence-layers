@@ -99,7 +99,7 @@ class L2NormalizeTest(test_utils.SequenceLayerTest):
         layer,
         inputs,
         training=training,
-        **test_utils.get_grad_tols(layer, inputs, jnp.float32, input_dtype),
+        **test_utils.get_grad_tols(layer, inputs, jnp.float32, input_dtype),  # pyrefly: ignore[bad-argument-type]
     )
 
 
@@ -210,7 +210,7 @@ class LayerNormalizationTest(test_utils.SequenceLayerTest):
         layer,
         inputs,
         training=training,
-        **test_utils.get_grad_tols(layer, inputs, param_dtype, input_dtype),
+        **test_utils.get_grad_tols(layer, inputs, param_dtype, input_dtype),  # pyrefly: ignore[bad-argument-type]
     )
 
 
@@ -310,7 +310,7 @@ class RMSNormalizationTest(test_utils.SequenceLayerTest):
         layer,
         inputs,
         training=training,
-        **test_utils.get_grad_tols(layer, inputs, param_dtype, input_dtype),
+        **test_utils.get_grad_tols(layer, inputs, param_dtype, input_dtype),  # pyrefly: ignore[bad-argument-type]
     )
 
 
@@ -484,7 +484,7 @@ class BatchNormalizationTest(test_utils.SequenceLayerTest):
         layer,
         inputs,
         training=False,
-        **test_utils.get_grad_tols(layer, inputs, param_dtype, input_dtype),
+        **test_utils.get_grad_tols(layer, inputs, param_dtype, input_dtype),  # pyrefly: ignore[bad-argument-type]
     )
 
 
@@ -653,7 +653,7 @@ class GroupNormalizationTest(test_utils.SequenceLayerTest):
         layer,
         inputs,
         training=training,
-        **test_utils.get_grad_tols(layer, inputs, param_dtype, input_dtype),
+        **test_utils.get_grad_tols(layer, inputs, param_dtype, input_dtype),  # pyrefly: ignore[bad-argument-type]
     )
 
   def test_group_normalization_zero_length_sequence(self):

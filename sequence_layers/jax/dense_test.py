@@ -118,7 +118,7 @@ class DenseTest(test_utils.SequenceLayerTest):
         l,
         x,
         training=False,
-        **test_utils.get_grad_tols(l, x, param_dtype, compute_dtype),
+        **test_utils.get_grad_tols(l, x, param_dtype, compute_dtype),  # pyrefly: ignore[bad-argument-type]
     )
     if compute_dtype:
       self.assertEqual(y.dtype, compute_dtype)
@@ -234,7 +234,7 @@ class DenseShapedTest(test_utils.SequenceLayerTest):
         l,
         x,
         training=False,
-        **test_utils.get_grad_tols(l, x, param_dtype, compute_dtype),
+        **test_utils.get_grad_tols(l, x, param_dtype, compute_dtype),  # pyrefly: ignore[bad-argument-type]
     )
     if compute_dtype:
       self.assertEqual(y.dtype, compute_dtype)
@@ -508,7 +508,7 @@ class EinsumDenseTest(test_utils.SequenceLayerTest):
         l,
         x,
         training=False,
-        **test_utils.get_grad_tols(l, x, param_dtype, compute_dtype),
+        **test_utils.get_grad_tols(l, x, param_dtype, compute_dtype),  # pyrefly: ignore[bad-argument-type]
     )
     if compute_dtype:
       self.assertEqual(y.dtype, compute_dtype)

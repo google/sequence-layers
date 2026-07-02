@@ -131,7 +131,7 @@ class AddTimingSignal(
 
     timing_signal = utils.get_timing_signal_1d_pos(
         position,
-        np.prod(target_shape),
+        np.prod(target_shape),  # pyrefly: ignore[bad-argument-type]
         min_timescale=self.config.min_timescale,
         max_timescale=self.config.max_timescale,
         dtype=self.config.param_dtype,
@@ -166,7 +166,7 @@ class AddTimingSignal(
       position = jnp.arange(x.shape[1], dtype=jnp.int32)[jnp.newaxis, :]
     timing_signal = utils.get_timing_signal_1d_pos(
         position,
-        np.prod(target_shape),
+        np.prod(target_shape),  # pyrefly: ignore[bad-argument-type]
         min_timescale=self.config.min_timescale,
         max_timescale=self.config.max_timescale,
         dtype=self.config.param_dtype,

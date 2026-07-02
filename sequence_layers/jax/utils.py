@@ -40,7 +40,7 @@ def combine_mask(
   """Combines masks with logical AND or a shortcut when reference equal."""
   if all(x is masks[0] for x in masks[1:]):
     return masks[0]
-  return functools.reduce(jnp.logical_and, masks)
+  return functools.reduce(jnp.logical_and, masks)  # pyrefly: ignore[bad-argument-type]
 
 
 def convolution_effective_kernel_size(
@@ -401,14 +401,14 @@ def step_by_step_dynamic(
           inputs,
           state,
           training=training,
-          constants=static_constants | step_constants,
+          constants=static_constants | step_constants,  # pyrefly: ignore[unsupported-operation]
       )
     else:
       output, state = layer.step(
           inputs,
           state,
           training=training,
-          constants=static_constants | step_constants,
+          constants=static_constants | step_constants,  # pyrefly: ignore[unsupported-operation]
       )
       emits = ()
 
@@ -772,17 +772,17 @@ class EinsumCommon(Protocol):
     )
     if quantization_provider is not None:
       kernel = quantization_provider.create_weight_with_eqn(
-          self,
+          self,  # pyrefly: ignore[bad-argument-type]
           'kernel',
           equation,
           kernel_init,
           kernel_shape,
       )
     else:
-      kernel = self.param('kernel', kernel_init, kernel_shape, param_dtype)
+      kernel = self.param('kernel', kernel_init, kernel_shape, param_dtype)  # pyrefly: ignore[bad-argument-type]
     if bias_shape is not None:
       bias_init = shard_initializer(bias_init, bias_sharding)
-      bias = self.param('bias', bias_init, bias_shape, param_dtype)
+      bias = self.param('bias', bias_init, bias_shape, param_dtype)  # pyrefly: ignore[bad-argument-type]
     else:
       bias = None
 
@@ -792,9 +792,9 @@ class EinsumCommon(Protocol):
 
     if einsum_factory is not None or quantization_provider is not None:
       if quantization_provider is not None:
-        einsum_func = quantization_provider.get_einsum(self)
+        einsum_func = quantization_provider.get_einsum(self)  # pyrefly: ignore[bad-argument-type]
       else:
-        einsum_func = einsum_factory()
+        einsum_func = einsum_factory()  # pyrefly: ignore[not-callable]
       ret = einsum_func(equation, inputs, kernel)
     else:
       ret = jnp.einsum(equation, inputs, kernel, precision=precision)
@@ -848,7 +848,7 @@ class FlaxEinsumDense(nn.Module, EinsumCommon):
     if self.is_initializing():
       param_dtype = jnp.float32
     else:
-      param_dtype = jax.tree_util.tree_leaves(self.scope.variables())[0].dtype
+      param_dtype = jax.tree_util.tree_leaves(self.scope.variables())[0].dtype  # pyrefly: ignore[missing-attribute]
     return get_promoted_dtype(
         input_dtype, param_dtype, dtype=self.compute_dtype
     )
@@ -899,7 +899,7 @@ def _analyze_einsum_string(equation, bias_axes, input_shape, output_shape):
   )
   if split_string:
     return einsum_analyze_split_string(
-        split_string.groups(), bias_axes, input_shape, output_shape
+        split_string.groups(), bias_axes, input_shape, output_shape  # pyrefly: ignore[bad-argument-type]
     )
 
   # This is the case where ellipses are present on the left.
@@ -908,7 +908,7 @@ def _analyze_einsum_string(equation, bias_axes, input_shape, output_shape):
   )
   if split_string:
     return einsum_analyze_split_string(
-        split_string.groups(),
+        split_string.groups(),  # pyrefly: ignore[bad-argument-type]
         bias_axes,
         input_shape,
         output_shape,
@@ -921,7 +921,7 @@ def _analyze_einsum_string(equation, bias_axes, input_shape, output_shape):
   )
   if split_string:
     return einsum_analyze_split_string(
-        split_string.groups(), bias_axes, input_shape, output_shape
+        split_string.groups(), bias_axes, input_shape, output_shape  # pyrefly: ignore[bad-argument-type]
     )
 
   raise ValueError(
@@ -1044,7 +1044,7 @@ def shard_initializer(
   """Applies sharding to initializer (if provided)."""
   if sharding is None and not kwargs:
     return initializer
-  return meta.with_meta(initializer, sharding, **kwargs)
+  return meta.with_meta(initializer, sharding, **kwargs)  # pyrefly: ignore[bad-argument-type]
 
 
 def bias_add(y: jax.Array, bias: jax.Array) -> jax.Array:
@@ -1257,14 +1257,14 @@ def _run_with_min_dtype(
       if value is not None and dtype is not None:
         if promote:
           try:
-            dtype = jnp.promote_types(value.dtype, dtype)
+            dtype = jnp.promote_types(value.dtype, dtype)  # pyrefly: ignore[missing-attribute]
           except Exception as e:
             raise TypeError(
                 f'Cannot promote {value=} of type {type(value)} with {dtype=}.'
             ) from e
         try:
-          if value.dtype != dtype:
-            value = value.astype(dtype)
+          if value.dtype != dtype:  # pyrefly: ignore[missing-attribute]
+            value = value.astype(dtype)  # pyrefly: ignore[missing-attribute]
         except Exception as e:
           raise TypeError(
               f'Cannot cast {value=} of type {type(value)} into {dtype=}.'
@@ -1290,14 +1290,14 @@ def _run_with_min_dtype(
         )
       if isinstance(results, tuple):
         return tuple(
-            _maybe_cast(value, arg.dtype if arg is not None else None)
+            _maybe_cast(value, arg.dtype if arg is not None else None)  # pyrefly: ignore[missing-attribute]
             for value, arg in zip(results, args)
         )
       else:
         value, arg = results, args[0]
-        return _maybe_cast(value, arg.dtype if arg is not None else None)
+        return _maybe_cast(value, arg.dtype if arg is not None else None)  # pyrefly: ignore[missing-attribute]
 
-    return wrapped
+    return wrapped  # pyrefly: ignore[bad-return]
 
   return _decorator
 
@@ -1717,19 +1717,19 @@ def get_output_ratio(config: types.SequenceLayerConfig) -> fractions.Fraction:
 
 @jt.typed
 def batch_where(
-    cond: jt.Bool[jt.ArrayT, 'B'], a: jt.AnyPyTree, b: jt.AnyPyTree
+    cond: jt.Bool[jt.ArrayT, 'B'], a: jt.AnyPyTree, b: jt.AnyPyTree  # pyrefly: ignore[unknown-name]
 ) -> jt.AnyPyTree:
   """A jnp.where-like operation switching on the outermost batch dimension."""
 
   def where_a(a: jax.Array, b: jax.Array) -> jax.Array:
     if a.shape != b.shape:
       raise ValueError(f'{a.shape=} != {b.shape=}')
-    if a.shape[:1] != cond.shape:
+    if a.shape[:1] != cond.shape:  # pyrefly: ignore[missing-attribute]
       raise ValueError(
-          f'Batch dimension of {a.shape=} and {cond.shape=} must match.'
+          f'Batch dimension of {a.shape=} and {cond.shape=} must match.'  # pyrefly: ignore[missing-attribute]
       )
 
-    c = cond.reshape(cond.shape + (1,) * (a.ndim - 1))
+    c = cond.reshape(cond.shape + (1,) * (a.ndim - 1))  # pyrefly: ignore[missing-attribute]
     return jnp.where(c, a, b)
 
   try:
@@ -1991,7 +1991,7 @@ def serial_block_size(layers: TypingSequence[types.SequenceLayer]) -> int:
     layer_output_ratio = child_layer.output_ratio
     layer_block_size = child_layer.block_size
     block_size = (
-        np.lcm(block_size * output_ratio, layer_block_size) / output_ratio
+        np.lcm(block_size * output_ratio, layer_block_size) / output_ratio  # pyrefly: ignore[no-matching-overload]
     )
     assert block_size.denominator == 1
     output_ratio *= layer_output_ratio
@@ -2094,7 +2094,7 @@ def reduce_receptive_field_per_step(
   min_start = np.inf
   max_end = -np.inf
   for rf in rf_per_step.values():
-    start, end = rf
+    start, end = rf  # pyrefly: ignore[not-iterable]
     min_start = min(min_start, start)
     max_end = max(max_end, end)
   return min_start, max_end
@@ -2173,7 +2173,7 @@ def propagate_receptive_field_to_prev_layer(
       end = end + 1 if end != np.inf else start + 1
       rf_prev_list.extend([
           receptive_field_at(layer_rf_per_step_prev, layer_output_ratio_prev, i)
-          for i in range(start, end)
+          for i in range(start, end)  # pyrefly: ignore[bad-argument-type]
       ])
       rf_prev_list = [rf for rf in rf_prev_list if rf is not None]
     if not rf_prev_list:
@@ -2215,10 +2215,10 @@ def receptive_field_per_step_of_serial_layers(
       reversed(output_ratio_list), reversed(receptive_field_per_step_list)
   ):
     rf_per_step = propagate_receptive_field_to_prev_layer(
-        rf_per_step, rf_per_step_i, output_ratio_i, accumulated_ratio
+        rf_per_step, rf_per_step_i, output_ratio_i, accumulated_ratio  # pyrefly: ignore[bad-argument-type]
     )
     accumulated_ratio *= output_ratio_i
-  return rf_per_step
+  return rf_per_step  # pyrefly: ignore[bad-return]
 
 
 def layer_with_emits_spec(

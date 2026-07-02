@@ -451,22 +451,22 @@ class Pooling1DMixin:
 
   @override
   @property
-  def _pool_size(self) -> tuple[int, ...]:
+  def _pool_size(self) -> tuple[int, ...]:  # pyrefly: ignore[bad-override]
     return (self.config.pool_size,)
 
   @override
   @property
-  def _strides(self) -> tuple[int, ...]:
+  def _strides(self) -> tuple[int, ...]:  # pyrefly: ignore[bad-override]
     return (self.config.strides,)
 
   @override
   @property
-  def _dilation_rate(self) -> tuple[int, ...]:
+  def _dilation_rate(self) -> tuple[int, ...]:  # pyrefly: ignore[bad-override]
     return (self.config.dilation_rate,)
 
   @override
   @property
-  def _paddings(self) -> tuple[Any, ...]:
+  def _paddings(self) -> tuple[Any, ...]:  # pyrefly: ignore[bad-override]
     return (self.config.padding,)
 
 
@@ -477,22 +477,22 @@ class Pooling2DMixin:
 
   @override
   @property
-  def _pool_size(self) -> tuple[int, ...]:
+  def _pool_size(self) -> tuple[int, ...]:  # pyrefly: ignore[bad-override]
     return utils.normalize_2tuple(self.config.pool_size)
 
   @override
   @property
-  def _strides(self) -> tuple[int, ...]:
+  def _strides(self) -> tuple[int, ...]:  # pyrefly: ignore[bad-override]
     return utils.normalize_2tuple(self.config.strides)
 
   @override
   @property
-  def _dilation_rate(self) -> tuple[int, ...]:
+  def _dilation_rate(self) -> tuple[int, ...]:  # pyrefly: ignore[bad-override]
     return utils.normalize_2tuple(self.config.dilation_rate)
 
   @override
   @property
-  def _paddings(self) -> tuple[Any, ...]:
+  def _paddings(self) -> tuple[Any, ...]:  # pyrefly: ignore[bad-override]
     return (self.config.time_padding, self.config.spatial_padding)
 
 
@@ -503,22 +503,22 @@ class Pooling3DMixin:
 
   @override
   @property
-  def _pool_size(self) -> tuple[int, ...]:
+  def _pool_size(self) -> tuple[int, ...]:  # pyrefly: ignore[bad-override]
     return utils.normalize_ntuple(self.config.pool_size, 3)
 
   @override
   @property
-  def _strides(self) -> tuple[int, ...]:
+  def _strides(self) -> tuple[int, ...]:  # pyrefly: ignore[bad-override]
     return utils.normalize_ntuple(self.config.strides, 3)
 
   @override
   @property
-  def _dilation_rate(self) -> tuple[int, ...]:
+  def _dilation_rate(self) -> tuple[int, ...]:  # pyrefly: ignore[bad-override]
     return utils.normalize_ntuple(self.config.dilation_rate, 3)
 
   @override
   @property
-  def _paddings(self) -> tuple[Any, ...]:
+  def _paddings(self) -> tuple[Any, ...]:  # pyrefly: ignore[bad-override]
     return (self.config.time_padding, *self.config.spatial_padding)
 
 

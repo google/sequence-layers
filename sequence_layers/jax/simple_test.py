@@ -349,10 +349,10 @@ class GatedUnitTest(test_utils.SequenceLayerTest):
   @parameterized.parameters(
       itertools.product(
           (simple.GatedUnit.Config(None, None),  # Bilinear
-           simple.GatedUnit.Config(None, jax.nn.swish),  # SwiGLU
-           simple.GatedUnit.Config(None, jax.nn.gelu),  # GeGLU
+           simple.GatedUnit.Config(None, jax.nn.swish),  # SwiGLU  # pyrefly: ignore[bad-argument-type]
+           simple.GatedUnit.Config(None, jax.nn.gelu),  # GeGLU  # pyrefly: ignore[bad-argument-type]
            simple.GatedUnit.Config(lambda x: x, None),  # Bilinear
-           simple.GatedUnit.Config(jax.nn.swish, jax.nn.tanh),
+           simple.GatedUnit.Config(jax.nn.swish, jax.nn.tanh),  # pyrefly: ignore[bad-argument-type]
            simple.GatedTanhUnit.Config(),
            simple.GatedLinearUnit.Config()),
           ((2, 13, 6), (2, 13, 5, 10)))
@@ -403,7 +403,7 @@ class DropoutTest(test_utils.SequenceLayerTest):
     ).make()
     x = test_utils.random_sequence(2, 13, 5, random_mask=True)
     y = l.apply({}, x, training=True, rngs={'foo': jax.random.key(1)})
-    self.assertSequencesEqual(y, x)
+    self.assertSequencesEqual(y, x)  # pyrefly: ignore[bad-argument-type]
 
   def test_rate_one(self):
     l = simple.Dropout.Config(
@@ -411,7 +411,7 @@ class DropoutTest(test_utils.SequenceLayerTest):
     ).make()
     x = test_utils.random_sequence(2, 13, 5, random_mask=True)
     y = l.apply({}, x, training=True, rngs={'foo': jax.random.key(1)})
-    self.assertAllEqual(y.values, jnp.zeros_like(x.values))
+    self.assertAllEqual(y.values, jnp.zeros_like(x.values))  # pyrefly: ignore[missing-attribute]
 
   def test_broadcast_dims(self):
     l = simple.Dropout.Config(
@@ -423,7 +423,7 @@ class DropoutTest(test_utils.SequenceLayerTest):
     # Variance should be zero if same dropout mask is applied to all batch
     # items.
     chex.assert_trees_all_equal(
-        jnp.var(y.values, axis=0), jnp.zeros_like(y.values[0])
+        jnp.var(y.values, axis=0), jnp.zeros_like(y.values[0])  # pyrefly: ignore[missing-attribute]
     )
 
   def test_integer_input(self):
@@ -432,7 +432,7 @@ class DropoutTest(test_utils.SequenceLayerTest):
     ).make()
     x = types.Sequence.from_values(jnp.ones((2, 13, 5), jnp.int32))
     y = l.apply({}, x, training=True, rngs={'foo': jax.random.key(1)})
-    self.assertTrue(jnp.all(jnp.logical_or(y.values == 1, y.values == 0)))
+    self.assertTrue(jnp.all(jnp.logical_or(y.values == 1, y.values == 0)))  # pyrefly: ignore[missing-attribute]
 
 
 class AddNoiseTest(test_utils.SequenceLayerTest):
@@ -485,11 +485,11 @@ class AddNoiseTest(test_utils.SequenceLayerTest):
     # Noise should be applied when training=True.
     y = l.apply({}, x, training=True, rngs={l.config.rng_collection: key})
     y_expected = x.apply_values(lambda v: v + 1.0).mask_invalid()
-    self.assertSequencesClose(y, y_expected)
+    self.assertSequencesClose(y, y_expected)  # pyrefly: ignore[bad-argument-type]
 
     # Noise should not be applied when training=False.
     y = l.apply({}, x, training=False)
-    self.assertSequencesEqual(y, x)
+    self.assertSequencesEqual(y, x)  # pyrefly: ignore[bad-argument-type]
 
   def test_noise_always(self):
     key = jax.random.PRNGKey(1234)
@@ -505,11 +505,11 @@ class AddNoiseTest(test_utils.SequenceLayerTest):
 
     # Noise should be applied when training=True.
     y = l.apply({}, x, training=True, rngs={l.config.rng_collection: key})
-    self.assertSequencesClose(y, y_expected)
+    self.assertSequencesClose(y, y_expected)  # pyrefly: ignore[bad-argument-type]
 
     # Noise should also be applied when training=False.
     y = l.apply({}, x, training=False, rngs={l.config.rng_collection: key})
-    self.assertSequencesClose(y, y_expected)
+    self.assertSequencesClose(y, y_expected)  # pyrefly: ignore[bad-argument-type]
 
 
 class SliceTest(test_utils.SequenceLayerTest):
@@ -1150,7 +1150,7 @@ class StopGradientTest(test_utils.SequenceLayerTest):
     def loss_fn(x_values):
       seq = types.Sequence(x_values, x.mask)
       out = l.apply(variables, seq, training=False)
-      return jnp.sum(out.values)
+      return jnp.sum(out.values)  # pyrefly: ignore[missing-attribute]
 
     grad = jax.grad(loss_fn)(x.values)
     # Gradients should be zero because of stop_gradient.
@@ -1427,7 +1427,7 @@ class EmbeddingTransposeTest(test_utils.SequenceLayerTest):
         layer,
         inputs,
         training=False,
-        **test_utils.get_grad_tols(layer, inputs, param_dtype, compute_dtype),
+        **test_utils.get_grad_tols(layer, inputs, param_dtype, compute_dtype),  # pyrefly: ignore[bad-argument-type]
     )
 
     with self.subTest('config'):

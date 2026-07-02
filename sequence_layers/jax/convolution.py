@@ -96,14 +96,14 @@ def _compute_conv_mask_logical(
   # framing to long mask sequences. Remove when fixed.
   # Discussion: https://chat.google.com/room/AAAAfoV82X8/o2AWMjKjdwY
   if dilation_rate == 1 and kernel_size % stride == 0:
-    num_frames = mask.shape[1] // stride
+    num_frames = mask.shape[1] // stride  # pyrefly: ignore[missing-attribute]
     mask = mask[:, : num_frames * stride]
-    mask = jnp.reshape(mask, [mask.shape[0], num_frames, stride])
+    mask = jnp.reshape(mask, [mask.shape[0], num_frames, stride])  # pyrefly: ignore[bad-assignment]
 
     if use_logical_or:
-      mask = jnp.max(mask, axis=-1)
+      mask = jnp.max(mask, axis=-1)  # pyrefly: ignore[bad-assignment]
     else:
-      mask = jnp.min(mask, axis=-1)
+      mask = jnp.min(mask, axis=-1)  # pyrefly: ignore[bad-assignment]
 
     kernel_size = kernel_size // stride
     stride = 1
@@ -204,7 +204,7 @@ def compute_conv_mask(
       # TODO(rryan): Replace with a (presumably more efficient) strided slice.
       # It's tricky to get the details right with stride and dilation.
       kernel = jnp.array([0] * past_pad + [1] + [0] * future_pad, jnp.float32)
-      return jnp.squeeze(
+      return jnp.squeeze(  # pyrefly: ignore[bad-return]
           jax.lax.conv_general_dilated(
               mask[:, :, jnp.newaxis].astype(jnp.float32),
               kernel[:, jnp.newaxis, jnp.newaxis],
@@ -250,7 +250,7 @@ def compute_conv_mask(
   )
   # TODO(rryan): Fold this padding into the below reduce_window. Not sure if
   # this would introduce a bug in the workaround for b/273591446 below.
-  mask = jnp.pad(
+  mask = jnp.pad(  # pyrefly: ignore[bad-assignment]
       mask,
       [(0, 0), (past_pad, future_pad)],
       mode='constant',
@@ -647,7 +647,7 @@ class BaseConv(types.SequenceLayer, metaclass=abc.ABCMeta):
         batch_size,
         input_spec,
         buffer_width,
-        self._paddings[0],
+        self._paddings[0],  # pyrefly: ignore[bad-argument-type]
     )
 
   @types.check_step
@@ -1109,7 +1109,7 @@ class DepthwiseConv1D(BaseConv):
     )
     if self.config.array_factory.output_factory is not None:
       output_compression_algorithm = (
-          self.config.array_factory.output_factory.make(self.name + 'output')
+          self.config.array_factory.output_factory.make(self.name + 'output')  # pyrefly: ignore[unsupported-operation]
       )
       y = output_compression_algorithm(y)
 
@@ -1236,9 +1236,9 @@ class Conv2D(BaseConv):
     spatial_output_size = utils.convolution_padding_output_size(
         input_shape[0],
         self.config.spatial_padding,
-        kernel_size=self.config.kernel_size[1],
-        stride=self.config.strides[1],
-        dilation_rate=self.config.dilation_rate[1],
+        kernel_size=self.config.kernel_size[1],  # pyrefly: ignore[bad-index]
+        stride=self.config.strides[1],  # pyrefly: ignore[bad-index]
+        dilation_rate=self.config.dilation_rate[1],  # pyrefly: ignore[bad-index]
     )
     return (
         spatial_output_size,
@@ -1257,7 +1257,7 @@ class Conv2D(BaseConv):
     )
 
   @nn.compact
-  def _layer(
+  def _layer(  # pyrefly: ignore[bad-override]
       self,
       x: jt.Float[jt.ArrayT, 'B T H D'],
       padding: tuple[tuple[int, int], tuple[int, int]],
@@ -1354,7 +1354,7 @@ class Conv2D(BaseConv):
 
     if self.config.array_factory.output_factory is not None:
       output_compression_algorithm = (
-          self.config.array_factory.output_factory.make(self.name + 'output')
+          self.config.array_factory.output_factory.make(self.name + 'output')  # pyrefly: ignore[unsupported-operation]
       )
       y = output_compression_algorithm(y)
 
@@ -1484,9 +1484,9 @@ class Conv3D(BaseConv):
         utils.convolution_padding_output_size(
             input_shape[i],
             self.config.spatial_padding[i],
-            kernel_size=self.config.kernel_size[1 + i],
-            stride=self.config.strides[1 + i],
-            dilation_rate=self.config.dilation_rate[1 + i],
+            kernel_size=self.config.kernel_size[1 + i],  # pyrefly: ignore[bad-index]
+            stride=self.config.strides[1 + i],  # pyrefly: ignore[bad-index]
+            dilation_rate=self.config.dilation_rate[1 + i],  # pyrefly: ignore[bad-index]
         )
         for i in range(2)
     ]
@@ -1505,7 +1505,7 @@ class Conv3D(BaseConv):
     )
 
   @nn.compact
-  def _layer(
+  def _layer(  # pyrefly: ignore[bad-override]
       self,
       x: jt.Float[jt.ArrayT, 'B T H W D'],
       padding: tuple[tuple[int, int], tuple[int, int], tuple[int, int]],
@@ -2001,7 +2001,7 @@ class Conv2DTranspose(types.SequenceLayer):
 
   @property
   def output_ratio(self) -> fractions.Fraction:
-    return fractions.Fraction(self.config.strides[0], 1)
+    return fractions.Fraction(self.config.strides[0], 1)  # pyrefly: ignore[bad-index]
 
   @property
   def receptive_field_per_step(self) -> dict[int, types.ReceptiveField]:
@@ -2009,7 +2009,7 @@ class Conv2DTranspose(types.SequenceLayer):
         self._kernel_size[0],
         self._strides[0],
         self._dilation_rate[0],
-        self._paddings[0],
+        self._paddings[0],  # pyrefly: ignore[bad-argument-type]
     )
 
   @nn.nowrap
@@ -2026,10 +2026,10 @@ class Conv2DTranspose(types.SequenceLayer):
       )
     spatial_output_size = _compute_conv_transpose_output_length(
         input_shape[0],
-        self.config.kernel_size[1],
-        self.config.strides[1],
-        dilation_rate=self.config.dilation_rate[1],
-        padding=self.config.spatial_padding,
+        self.config.kernel_size[1],  # pyrefly: ignore[bad-index]
+        self.config.strides[1],  # pyrefly: ignore[bad-index]
+        dilation_rate=self.config.dilation_rate[1],  # pyrefly: ignore[bad-index]
+        padding=self.config.spatial_padding,  # pyrefly: ignore[bad-argument-type]
     )
     return (
         spatial_output_size,
@@ -2050,9 +2050,9 @@ class Conv2DTranspose(types.SequenceLayer):
   @property
   def _buffer_width(self) -> int:
     effective_kernel_size = utils.convolution_effective_kernel_size(
-        self.config.kernel_size[0], self.config.dilation_rate[0]
+        self.config.kernel_size[0], self.config.dilation_rate[0]  # pyrefly: ignore[bad-index]
     )
-    return max(0, effective_kernel_size - self.config.strides[0])
+    return max(0, effective_kernel_size - self.config.strides[0])  # pyrefly: ignore[bad-index]
 
   def get_initial_state(
       self,
@@ -2099,7 +2099,7 @@ class Conv2DTranspose(types.SequenceLayer):
         ),
     )
 
-    kernel_shape = tuple(self.config.kernel_size) + (
+    kernel_shape = tuple(self.config.kernel_size) + (  # pyrefly: ignore[bad-argument-type]
         input_channels // self.config.groups,
         self.config.filters,
     )
@@ -2136,8 +2136,8 @@ class Conv2DTranspose(types.SequenceLayer):
         kernel,
         window_strides=(1, 1),
         padding=explicit_padding,
-        lhs_dilation=self.config.strides,
-        rhs_dilation=self.config.dilation_rate,
+        lhs_dilation=self.config.strides,  # pyrefly: ignore[bad-argument-type]
+        rhs_dilation=self.config.dilation_rate,  # pyrefly: ignore[bad-argument-type]
         dimension_numbers=('NHWC', 'HWIO', 'NHWC'),
         feature_group_count=self.config.groups,
         batch_group_count=1,
@@ -2157,21 +2157,21 @@ class Conv2DTranspose(types.SequenceLayer):
       constants: types.Constants | None = None,
   ) -> types.Sequence:
     # Mask inputs if time receptive field is greater than 1.
-    if self.config.kernel_size[0] > 1:
+    if self.config.kernel_size[0] > 1:  # pyrefly: ignore[bad-index]
       x = x.mask_invalid()
 
     explicit_time_padding = transpose_conv_explicit_padding(
-        self.config.kernel_size[0],
-        self.config.strides[0],
-        self.config.dilation_rate[0],
+        self.config.kernel_size[0],  # pyrefly: ignore[bad-index]
+        self.config.strides[0],  # pyrefly: ignore[bad-index]
+        self.config.dilation_rate[0],  # pyrefly: ignore[bad-index]
         self.config.time_padding,
     )
 
     explicit_spatial_padding = transpose_conv_explicit_padding(
-        self.config.kernel_size[1],
-        self.config.strides[1],
-        self.config.dilation_rate[1],
-        self.config.spatial_padding,
+        self.config.kernel_size[1],  # pyrefly: ignore[bad-index]
+        self.config.strides[1],  # pyrefly: ignore[bad-index]
+        self.config.dilation_rate[1],  # pyrefly: ignore[bad-index]
+        self.config.spatial_padding,  # pyrefly: ignore[bad-argument-type]
     )
 
     # Trim the last effective_kernel_size - stride samples since we don't
@@ -2183,9 +2183,9 @@ class Conv2DTranspose(types.SequenceLayer):
     )
     mask = compute_conv_transpose_mask(
         x.mask,
-        self.config.kernel_size[0],
-        self.config.strides[0],
-        self.config.dilation_rate[0],
+        self.config.kernel_size[0],  # pyrefly: ignore[bad-index]
+        self.config.strides[0],  # pyrefly: ignore[bad-index]
+        self.config.dilation_rate[0],  # pyrefly: ignore[bad-index]
         self.config.time_padding,
     )
 
@@ -2211,22 +2211,22 @@ class Conv2DTranspose(types.SequenceLayer):
       constants: types.Constants | None = None,
   ) -> tuple[types.Sequence, types.State]:
     # Mask inputs if time receptive field is greater than 1.
-    if self.config.kernel_size[0] > 1:
+    if self.config.kernel_size[0] > 1:  # pyrefly: ignore[bad-index]
       x = x.mask_invalid()
 
     # Compute valid padding for step.
     explicit_time_padding = transpose_conv_explicit_padding(
-        self.config.kernel_size[0],
-        self.config.strides[0],
-        self.config.dilation_rate[0],
+        self.config.kernel_size[0],  # pyrefly: ignore[bad-index]
+        self.config.strides[0],  # pyrefly: ignore[bad-index]
+        self.config.dilation_rate[0],  # pyrefly: ignore[bad-index]
         types.PaddingMode.VALID.value,
     )
 
     explicit_spatial_padding = transpose_conv_explicit_padding(
-        self.config.kernel_size[1],
-        self.config.strides[1],
-        self.config.dilation_rate[1],
-        self.config.spatial_padding,
+        self.config.kernel_size[1],  # pyrefly: ignore[bad-index]
+        self.config.strides[1],  # pyrefly: ignore[bad-index]
+        self.config.dilation_rate[1],  # pyrefly: ignore[bad-index]
+        self.config.spatial_padding,  # pyrefly: ignore[bad-argument-type]
     )
 
     values, bias = self._layer(
@@ -2234,9 +2234,9 @@ class Conv2DTranspose(types.SequenceLayer):
     )
     mask = compute_conv_transpose_mask(
         x.mask,
-        self.config.kernel_size[0],
-        self.config.strides[0],
-        self.config.dilation_rate[0],
+        self.config.kernel_size[0],  # pyrefly: ignore[bad-index]
+        self.config.strides[0],  # pyrefly: ignore[bad-index]
+        self.config.dilation_rate[0],  # pyrefly: ignore[bad-index]
         self.config.time_padding,
     )
 
@@ -2256,7 +2256,7 @@ class Conv2DTranspose(types.SequenceLayer):
 
       # Stride samples are "ready" for output after one timestep, so the number
       # of output samples for the block is stride * time.
-      output_samples = self.config.strides[0] * time
+      output_samples = self.config.strides[0] * time  # pyrefly: ignore[bad-index]
 
       # We need to store (effective_kernel_size - stride) samples for future
       # steps, since their value depends on future inputs.

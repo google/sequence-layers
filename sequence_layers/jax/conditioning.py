@@ -57,7 +57,7 @@ def _get_conditioning(
         f'type: {type(conditioning)}: {conditioning=}'
     )
 
-  return conditioning
+  return conditioning  # pyrefly: ignore[bad-return]
 
 
 class BaseConditioning(
@@ -212,7 +212,7 @@ class BaseConditioning(
     self._validate()
     conditioning_channel_shape = self._get_conditioning_channel_shape(constants)
     projected_conditioning_shape = self._projected_condition_shape(
-        input_shape, conditioning_channel_shape
+        input_shape, conditioning_channel_shape  # pyrefly: ignore[bad-argument-type]
     )
     match self._combination:
       case (

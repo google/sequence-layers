@@ -173,7 +173,7 @@ class Frame(types.PreservesType, types.SequenceLayer):
   @property
   def receptive_field_per_step(self) -> dict[int, types.ReceptiveField]:
     return convolution.conv_receptive_field_per_step(
-        self.config.frame_length, self.config.frame_step, 1, self.config.padding
+        self.config.frame_length, self.config.frame_step, 1, self.config.padding  # pyrefly: ignore[bad-argument-type]
     )
 
   @property
@@ -682,7 +682,7 @@ class FFTBase(types.Stateless, metaclass=abc.ABCMeta):
   ) -> tuple[int, ...]:
     input_shape = list(input_shape)
     axis = _validate_and_normalize_axis(
-        self._axis, (None, None) + tuple(input_shape)
+        self._axis, (None, None) + tuple(input_shape)  # pyrefly: ignore[bad-argument-type]
     )
     axis -= 2
     input_shape[axis] = self._get_output_length(input_shape[axis])
@@ -883,7 +883,7 @@ class IRFFT(FFTBase):
     return self.config.padding
 
   def setup(self) -> None:
-    _validate(self.config.fft_length, self.config.padding)
+    _validate(self.config.fft_length, self.config.padding)  # pyrefly: ignore[bad-argument-type]
 
   @nn.nowrap
   def get_output_dtype(
@@ -1005,7 +1005,7 @@ class STFT(types.SequenceLayer):
     receptive_field = self.framer.receptive_field
     assert receptive_field is not None, 'Layer has no receptive field.'
     start, end = receptive_field
-    receptive_field_list = np.array(range(start, end + 1)).astype(np.int32)
+    receptive_field_list = np.array(range(start, end + 1)).astype(np.int32)  # pyrefly: ignore[bad-argument-type]
 
     if self.config.fft_length < self.config.frame_length:
       if self.config.fft_padding == 'center':
@@ -1418,7 +1418,7 @@ class LinearToMelSpectrogram(types.PreservesType, types.Stateless):
   config: Config
 
   @nn.nowrap
-  def get_output_shape(
+  def get_output_shape(  # pyrefly: ignore[bad-override]
       self,
       input_shape: types.ShapeLike,
       *,
@@ -1711,8 +1711,8 @@ class Window(types.PreservesShape, types.PreservesType, types.Stateless):
 
     axis = self._get_axis(x)
 
-    window = self.config.window_fn(x.shape[axis], dtype=x.dtype)
+    window = self.config.window_fn(x.shape[axis], dtype=x.dtype)  # pyrefly: ignore[not-callable]
     shape_broadcast = [jnp.newaxis] * x.ndim
-    shape_broadcast[axis] = slice(None, None)
+    shape_broadcast[axis] = slice(None, None)  # pyrefly: ignore[unsupported-operation]
 
     return x.apply_values(lambda v: v * window[tuple(shape_broadcast)])

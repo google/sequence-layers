@@ -310,7 +310,7 @@ class Conv2DTest(test_utils.SequenceLayerTest):
         }
     }
     if kernel_constraint is not None:
-      expected_variables['params']['kernel_constraint'] = {
+      expected_variables['params']['kernel_constraint'] = {  # pyrefly: ignore[bad-assignment]
           'scale': jnp.ones((2), param_dtype)
       }
     chex.assert_trees_all_equal_shapes_and_dtypes(
@@ -542,7 +542,7 @@ class Conv2DTransposeTest(test_utils.SequenceLayerTest):
         }
     }
     if kernel_constraint is not None:
-      expected_variables['params']['kernel_constraint'] = {
+      expected_variables['params']['kernel_constraint'] = {  # pyrefly: ignore[bad-assignment]
           'scale': jnp.ones((2), param_dtype)
       }
     chex.assert_trees_all_equal_shapes_and_dtypes(

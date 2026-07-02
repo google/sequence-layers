@@ -256,7 +256,7 @@ class SequenceEmbeddingTest(test_utils.SequenceLayerTest):
         l,
         x,
         training=False,
-        **test_utils.get_grad_tols(l, x, param_dtype, compute_dtype),
+        **test_utils.get_grad_tols(l, x, param_dtype, compute_dtype),  # pyrefly: ignore[bad-argument-type]
         # Receptive field test is not supported for integers.
         test_receptive_field=False,
     )
@@ -404,7 +404,7 @@ class SequenceDenseTest(test_utils.SequenceLayerTest):
         l,
         x,
         training=False,
-        **test_utils.get_grad_tols(l, x, param_dtype, compute_dtype),
+        **test_utils.get_grad_tols(l, x, param_dtype, compute_dtype),  # pyrefly: ignore[bad-argument-type]
     )
     if compute_dtype:
       self.assertEqual(y.dtype, compute_dtype)
@@ -560,7 +560,7 @@ class MaskedDenseTest(test_utils.SequenceLayerTest):
         training=False,
         padding_invariance_pad_value=1e9,
         test_receptive_field=False,
-        **test_utils.get_grad_tols(l, x, param_dtype, compute_dtype),
+        **test_utils.get_grad_tols(l, x, param_dtype, compute_dtype),  # pyrefly: ignore[bad-argument-type]
     )
     if compute_dtype:
       self.assertEqual(y.dtype, compute_dtype)

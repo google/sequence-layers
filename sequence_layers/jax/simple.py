@@ -170,7 +170,7 @@ class StatelessPointwiseBroadcasting(
     del constants
     parameter = self._broadcast_parameter
     self._validate(parameter, input_shape)
-    return jnp.broadcast_shapes(input_shape, parameter.shape)
+    return jnp.broadcast_shapes(input_shape, parameter.shape)  # pyrefly: ignore[bad-return]
 
 
 class Scale(StatelessPointwiseBroadcasting):
@@ -188,7 +188,7 @@ class Scale(StatelessPointwiseBroadcasting):
     name: str | None = None
 
     def __post_init__(self):
-      object.__setattr__(self, 'scale', HashableArray.from_array(self.scale))
+      object.__setattr__(self, 'scale', HashableArray.from_array(self.scale))  # pyrefly: ignore[bad-argument-type]
 
     def make(self) -> 'Scale':
       return Scale(self, name=self.name)
@@ -269,14 +269,15 @@ class Affine(types.PreservesType, types.Stateless):
     del constants
 
     # Check that the parameters do not have batch or time dimension.
-    if len(input_shape) < len(self.config.shape):
+    if len(input_shape) < len(self.config.shape):  # pyrefly: ignore[bad-argument-type]
       raise ValueError(
+          # pyrefly: ignore[bad-argument-type]
           f'The parameter has too many dimensions (input: {len(input_shape)},'
           f' parameter: {len(self.config.shape)}'
       )
 
     # This function throws a value error if the shapes are not broadcastable.
-    return jnp.broadcast_shapes(input_shape, self.config.shape)
+    return jnp.broadcast_shapes(input_shape, self.config.shape)  # pyrefly: ignore[no-matching-overload]
 
   @types.check_layer
   def layer(
@@ -313,7 +314,7 @@ class Add(StatelessPointwiseBroadcasting):
     name: str | None = None
 
     def __post_init__(self):
-      object.__setattr__(self, 'shift', HashableArray.from_array(self.shift))
+      object.__setattr__(self, 'shift', HashableArray.from_array(self.shift))  # pyrefly: ignore[bad-argument-type]
 
     def make(self) -> 'Add':
       return Add(self, name=self.name)
@@ -355,7 +356,7 @@ class Maximum(StatelessPointwiseBroadcasting):
 
     def __post_init__(self):
       object.__setattr__(
-          self, 'maximum', HashableArray.from_array(self.maximum)
+          self, 'maximum', HashableArray.from_array(self.maximum)  # pyrefly: ignore[bad-argument-type]
       )
 
     def make(self) -> 'Maximum':
@@ -398,7 +399,7 @@ class Mod(StatelessPointwiseBroadcasting):
 
     def __post_init__(self):
       object.__setattr__(
-          self, 'divisor', HashableArray.from_array(self.divisor)
+          self, 'divisor', HashableArray.from_array(self.divisor)  # pyrefly: ignore[bad-argument-type]
       )
 
     def make(self) -> 'Mod':
@@ -443,7 +444,7 @@ class Minimum(StatelessPointwiseBroadcasting):
 
     def __post_init__(self):
       object.__setattr__(
-          self, 'minimum', HashableArray.from_array(self.minimum)
+          self, 'minimum', HashableArray.from_array(self.minimum)  # pyrefly: ignore[bad-argument-type]
       )
 
     def make(self) -> 'Minimum':
@@ -513,7 +514,7 @@ class _ReduceChannels(
     rank = len(input_shape) + 2
     axis = self.config.axis
     if axis is not None:
-      axis = [a + rank if a < 0 else a for a in axis]
+      axis = [a + rank if a < 0 else a for a in axis]  # pyrefly: ignore[not-iterable]
     else:
       axis = list(range(2, rank))
     for a in axis:
@@ -635,7 +636,7 @@ class Abs(types.StatelessPointwiseFunctor):
       values: types.ValuesT,
       mask: types.MaskT,
   ) -> tuple[types.ValuesT, types.MaskT]:
-    return jnp.abs(values), mask
+    return jnp.abs(values), mask  # pyrefly: ignore[bad-return]
 
   @nn.nowrap
   def get_output_dtype(
@@ -677,7 +678,7 @@ class Cast(types.StatelessPointwiseFunctor):
       values: types.ValuesT,
       mask: types.MaskT,
   ) -> tuple[types.ValuesT, types.MaskT]:
-    return values.astype(self.config.dtype), mask
+    return values.astype(self.config.dtype), mask  # pyrefly: ignore[missing-attribute]
 
   @nn.nowrap
   def get_output_dtype(
@@ -713,10 +714,10 @@ class GatedUnit(types.PreservesType, types.Stateless):
   ) -> types.Sequence:
     feature, gate = jnp.split(x.values, 2, axis=-1)
     if self.config.feature_activation:
-      feature = self.config.feature_activation(feature)
+      feature = self.config.feature_activation(feature)  # pyrefly: ignore[bad-argument-type]
     if self.config.gate_activation:
-      gate = self.config.gate_activation(gate)
-    values = feature * gate
+      gate = self.config.gate_activation(gate)  # pyrefly: ignore[bad-argument-type]
+    values = feature * gate  # pyrefly: ignore[unsupported-operation]
     return types.Sequence(values, x.mask)
 
   @nn.nowrap
@@ -739,12 +740,12 @@ class GatedLinearUnit(GatedUnit):
   """Computes a Gated Linear Unit, reducing the input channels by 2x."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig):  # pyrefly: ignore[bad-override]
     name: str | None = None
 
     def make(self) -> 'GatedLinearUnit':
       return GatedLinearUnit(
-          GatedUnit.Config(None, jax.nn.sigmoid, name=self.name), name=self.name
+          GatedUnit.Config(None, jax.nn.sigmoid, name=self.name), name=self.name  # pyrefly: ignore[bad-argument-type]
       )
 
 
@@ -752,12 +753,12 @@ class GatedTanhUnit(GatedUnit):
   """Computes a Gated Tanh Unit, reducing the input channels by 2x."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig):  # pyrefly: ignore[bad-override]
     name: str | None = None
 
     def make(self) -> 'GatedTanhUnit':
       return GatedTanhUnit(
-          GatedUnit.Config(jax.nn.tanh, jax.nn.sigmoid, name=self.name),
+          GatedUnit.Config(jax.nn.tanh, jax.nn.sigmoid, name=self.name),  # pyrefly: ignore[bad-argument-type]
           name=self.name,
       )
 
@@ -995,7 +996,7 @@ class Lambda(types.Stateless):
   ) -> types.ChannelSpec:
     self._validate_input_spec(input_spec)
     if self.config.sequence_input:
-      input_spec = types.Sequence(
+      input_spec = types.Sequence(  # pyrefly: ignore[bad-assignment]
           types.ShapeDType(
               (1, 1) + tuple(input_spec.shape),
               input_spec.dtype,
@@ -1145,7 +1146,7 @@ class Snake(types.PreservesType, types.StatelessPointwiseFunctor):
       values: types.ValuesT,
       mask: types.MaskT,
   ) -> tuple[types.ValuesT, types.MaskT]:
-    channel_shape = values.shape[2:]
+    channel_shape = values.shape[2:]  # pyrefly: ignore[missing-attribute]
     alpha_log = self.param(
         'alpha_log',
         nn.initializers.zeros_init(),
@@ -1164,7 +1165,7 @@ class Snake(types.PreservesType, types.StatelessPointwiseFunctor):
     else:
       beta = alpha
 
-    values += jnp.square(jnp.sin(values * alpha)) / (beta + 1e-12)
+    values += jnp.square(jnp.sin(values * alpha)) / (beta + 1e-12)  # pyrefly: ignore[bad-assignment]
     return values, mask
 
 
@@ -1190,7 +1191,7 @@ class Tanh(types.PreservesType, types.StatelessPointwiseFunctor):
       values: types.ValuesT,
       mask: types.MaskT,
   ) -> tuple[types.ValuesT, types.MaskT]:
-    return jax.nn.tanh(values), mask
+    return jax.nn.tanh(values), mask  # pyrefly: ignore[bad-return]
 
 
 class Relu(types.PreservesType, types.StatelessPointwiseFunctor):
@@ -1213,7 +1214,7 @@ class Relu(types.PreservesType, types.StatelessPointwiseFunctor):
       values: types.ValuesT,
       mask: types.MaskT,
   ) -> tuple[types.ValuesT, types.MaskT]:
-    return jax.nn.relu(values), mask
+    return jax.nn.relu(values), mask  # pyrefly: ignore[bad-return]
 
 
 class LeakyRelu(types.PreservesType, types.StatelessPointwiseFunctor):
@@ -1239,7 +1240,7 @@ class LeakyRelu(types.PreservesType, types.StatelessPointwiseFunctor):
       values: types.ValuesT,
       mask: types.MaskT,
   ) -> tuple[types.ValuesT, types.MaskT]:
-    return jax.nn.leaky_relu(values, self.config.negative_slope), mask
+    return jax.nn.leaky_relu(values, self.config.negative_slope), mask  # pyrefly: ignore[bad-return]
 
 
 class PRelu(types.PreservesType, types.StatelessPointwiseFunctor):
@@ -1275,11 +1276,11 @@ class PRelu(types.PreservesType, types.StatelessPointwiseFunctor):
       mask: types.MaskT,
   ) -> tuple[types.ValuesT, types.MaskT]:
 
-    return (
+    return (  # pyrefly: ignore[bad-return]
         jnp.where(
             values >= 0,
             values,
-            self.negative_slope.astype(values.dtype) * values,
+            self.negative_slope.astype(values.dtype) * values,  # pyrefly: ignore[missing-attribute]
         ),
         mask,
     )
@@ -1304,7 +1305,7 @@ class Elu(types.PreservesType, types.StatelessPointwiseFunctor):
       values: types.ValuesT,
       mask: types.MaskT,
   ) -> tuple[types.ValuesT, types.MaskT]:
-    return jax.nn.elu(values, self.config.alpha), mask
+    return jax.nn.elu(values, self.config.alpha), mask  # pyrefly: ignore[bad-return]
 
 
 class Exp(types.PreservesType, types.StatelessPointwiseFunctor):
@@ -1325,7 +1326,7 @@ class Exp(types.PreservesType, types.StatelessPointwiseFunctor):
       values: types.ValuesT,
       mask: types.MaskT,
   ) -> tuple[types.ValuesT, types.MaskT]:
-    return jnp.exp(values), mask
+    return jnp.exp(values), mask  # pyrefly: ignore[bad-return]
 
 
 class Log(types.PreservesType, types.StatelessPointwiseFunctor):
@@ -1346,7 +1347,7 @@ class Log(types.PreservesType, types.StatelessPointwiseFunctor):
       values: types.ValuesT,
       mask: types.MaskT,
   ) -> tuple[types.ValuesT, types.MaskT]:
-    return jnp.log(values), mask
+    return jnp.log(values), mask  # pyrefly: ignore[bad-return]
 
 
 class Power(types.PreservesType, types.StatelessPointwiseFunctor):
@@ -1372,7 +1373,7 @@ class Power(types.PreservesType, types.StatelessPointwiseFunctor):
       values: types.ValuesT,
       mask: types.MaskT,
   ) -> tuple[types.ValuesT, types.MaskT]:
-    return jnp.power(values, self.config.power), mask
+    return jnp.power(values, self.config.power), mask  # pyrefly: ignore[bad-return]
 
 
 class Sigmoid(types.PreservesType, types.StatelessPointwiseFunctor):
@@ -1393,7 +1394,7 @@ class Sigmoid(types.PreservesType, types.StatelessPointwiseFunctor):
       values: types.ValuesT,
       mask: types.MaskT,
   ) -> tuple[types.ValuesT, types.MaskT]:
-    return jax.nn.sigmoid(values), mask
+    return jax.nn.sigmoid(values), mask  # pyrefly: ignore[bad-return]
 
 
 class Softplus(types.PreservesType, types.StatelessPointwiseFunctor):
@@ -1414,7 +1415,7 @@ class Softplus(types.PreservesType, types.StatelessPointwiseFunctor):
       values: types.ValuesT,
       mask: types.MaskT,
   ) -> tuple[types.ValuesT, types.MaskT]:
-    return jax.nn.softplus(values), mask
+    return jax.nn.softplus(values), mask  # pyrefly: ignore[bad-return]
 
 
 class Softmax(types.PreservesType, types.StatelessPointwiseFunctor):
@@ -1437,12 +1438,13 @@ class Softmax(types.PreservesType, types.StatelessPointwiseFunctor):
       mask: types.MaskT,
   ) -> tuple[types.ValuesT, types.MaskT]:
     axis = self.config.axis
-    if (axis if axis >= 0 else values.ndim + axis) < 2:
+    if (axis if axis >= 0 else values.ndim + axis) < 2:  # pyrefly: ignore[missing-attribute]
       raise ValueError(
+          # pyrefly: ignore[missing-attribute]
           'The softmax cannot be applied on the batch or time dimension (got'
           f' {axis=} for shape={values.shape})'
       )
-    return jax.nn.softmax(values, axis=axis), mask
+    return jax.nn.softmax(values, axis=axis), mask  # pyrefly: ignore[bad-return]
 
 
 class Swish(types.PreservesType, types.StatelessPointwiseFunctor):
@@ -1465,7 +1467,7 @@ class Swish(types.PreservesType, types.StatelessPointwiseFunctor):
       values: types.ValuesT,
       mask: types.MaskT,
   ) -> tuple[types.ValuesT, types.MaskT]:
-    return jax.nn.swish(values), mask
+    return jax.nn.swish(values), mask  # pyrefly: ignore[bad-return]
 
 
 class Gelu(types.PreservesType, types.StatelessPointwiseFunctor):
@@ -1491,7 +1493,7 @@ class Gelu(types.PreservesType, types.StatelessPointwiseFunctor):
       values: types.ValuesT,
       mask: types.MaskT,
   ) -> tuple[types.ValuesT, types.MaskT]:
-    return jax.nn.gelu(values, approximate=self.config.approximate), mask
+    return jax.nn.gelu(values, approximate=self.config.approximate), mask  # pyrefly: ignore[bad-return]
 
 
 class Slice(types.PreservesType, types.Stateless):
@@ -1519,7 +1521,7 @@ class Slice(types.PreservesType, types.Stateless):
       object.__setattr__(self, 'slices', tuple(self.slices))
 
     def as_slices(self) -> tuple[slice | int | None]:
-      return tuple(
+      return tuple(  # pyrefly: ignore[bad-return]
           slice(*s) if isinstance(s, tuple) else s for s in self.slices
       )
 
@@ -1612,7 +1614,7 @@ class Flatten(types.PreservesType, types.Stateless):
       constants: types.Constants | None = None,
   ) -> types.Shape:
     del constants
-    return (np.prod(input_shape),)
+    return (np.prod(input_shape),)  # pyrefly: ignore[bad-return]
 
   @types.check_layer
   def layer(
@@ -2219,7 +2221,7 @@ class SwapAxes(Transpose):
   """Swap two channel axes."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig):  # pyrefly: ignore[bad-override]
     axis1: int
     axis2: int
     name: str | None = None
@@ -2237,7 +2239,7 @@ class SwapAxes(Transpose):
   @override
   def _validate_axes(self, input_shape: types.ShapeLike) -> tuple[int, ...]:
     ndim = 2 + len(input_shape)  # ndim including batch and time.
-    axes = [a if a >= 0 else ndim + a for a in self.config.axes]
+    axes = [a if a >= 0 else ndim + a for a in self.config.axes]  # pyrefly: ignore[not-iterable]
     if 0 in axes or 1 in axes:
       raise ValueError("Can't move batch or time dimension.")
     axis1, axis2 = axes
@@ -2254,7 +2256,7 @@ class MoveAxis(Transpose):
   """Moves one or several channel axes to new locations."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig):  # pyrefly: ignore[bad-override]
     """Config of MoveAxis layer."""
 
     source: int | TypingSequence[int]
@@ -2269,15 +2271,16 @@ class MoveAxis(Transpose):
     def make(self) -> 'MoveAxis':
 
       if (
-          0 in self.source
-          or 1 in self.source
-          or 0 in self.destination
-          or 1 in self.destination
+          0 in self.source  # pyrefly: ignore[not-iterable]
+          or 1 in self.source  # pyrefly: ignore[not-iterable]
+          or 0 in self.destination  # pyrefly: ignore[not-iterable]
+          or 1 in self.destination  # pyrefly: ignore[not-iterable]
       ):
         raise ValueError("Can't move batch or time dimension.")
 
-      if len(self.source) != len(self.destination):
+      if len(self.source) != len(self.destination):  # pyrefly: ignore[bad-argument-type]
         raise ValueError(
+            # pyrefly: ignore[bad-argument-type]
             f'Inconsistent number of elements: {len(self.source)} vs'
             f' {len(self.destination)}'
         )
@@ -2635,11 +2638,11 @@ class Upsample2D(types.PreservesType, types.Stateless):
 
   @property
   def output_ratio(self) -> fractions.Fraction:
-    return fractions.Fraction(self.config.rate[0])
+    return fractions.Fraction(self.config.rate[0])  # pyrefly: ignore[bad-index]
 
   @property
   def receptive_field_per_step(self) -> dict[int, types.ReceptiveField]:
-    return {s: (0, 0) for s in range(self.config.rate[0])}
+    return {s: (0, 0) for s in range(self.config.rate[0])}  # pyrefly: ignore[bad-index]
 
   @nn.nowrap
   def get_output_shape(
@@ -2655,7 +2658,7 @@ class Upsample2D(types.PreservesType, types.Stateless):
       )
 
     return (
-        input_shape[0] * self.config.rate[1],
+        input_shape[0] * self.config.rate[1],  # pyrefly: ignore[bad-index]
         input_shape[1],
     )
 
@@ -2667,9 +2670,9 @@ class Upsample2D(types.PreservesType, types.Stateless):
       training: bool,
       constants: types.Constants | None = None,
   ) -> types.Sequence:
-    values = jnp.repeat(x.values, self.config.rate[0], axis=1)
-    values = jnp.repeat(values, self.config.rate[1], axis=2)
-    mask = jnp.repeat(x.mask, self.config.rate[0], axis=1)
+    values = jnp.repeat(x.values, self.config.rate[0], axis=1)  # pyrefly: ignore[bad-index]
+    values = jnp.repeat(values, self.config.rate[1], axis=2)  # pyrefly: ignore[bad-index]
+    mask = jnp.repeat(x.mask, self.config.rate[0], axis=1)  # pyrefly: ignore[bad-index]
 
     # Upsampling does not change the masked state, so use the type of x to
     # repack the upsampled values and mask.
@@ -2738,7 +2741,7 @@ class Logging(types.PreservesType, types.StatelessPointwise):
       nonjax_kwargs = {'prefix': self.config.prefix}
       for k, v in list(kwargs.items()):
         if isinstance(v, jax.ShapeDtypeStruct) or not valid_jaxtype(v):
-          nonjax_kwargs[k] = v
+          nonjax_kwargs[k] = v  # pyrefly: ignore[bad-assignment]
           del kwargs[k]
       # We then set up a callback for the remaining tensor values:
       jax.debug.callback(
@@ -2916,7 +2919,7 @@ class EinopsRearrange(types.PreservesType, types.Stateless):
   ) -> types.Shape:
     del constants
     rearrange_fn = self._get_rearrange_fn()
-    output = jax.eval_shape(rearrange_fn, jnp.zeros((1, 1) + input_shape))
+    output = jax.eval_shape(rearrange_fn, jnp.zeros((1, 1) + input_shape))  # pyrefly: ignore[unsupported-operation]
     return tuple(output.shape[2:])
 
 
@@ -2961,8 +2964,8 @@ class GlobalEinopsRearrange(types.PreservesType, types.Stateless):
     return False
 
   @property
-  def receptive_field(self) -> tuple[int | None, int | None]:
-    return (-np.inf, np.inf)
+  def receptive_field(self) -> tuple[int | None, int | None]:  # pyrefly: ignore[bad-override]
+    return (-np.inf, np.inf)  # pyrefly: ignore[bad-return]
 
   def _get_rearrange_fn(self) -> Callable[[jax.Array], jax.Array]:
     before, after = self.config.pattern.split('->')
@@ -3013,7 +3016,7 @@ class GlobalEinopsRearrange(types.PreservesType, types.Stateless):
     else:
       time_dim = 1
     output = jax.eval_shape(
-        rearrange_fn, jnp.zeros((1, time_dim) + input_shape)
+        rearrange_fn, jnp.zeros((1, time_dim) + input_shape)  # pyrefly: ignore[unsupported-operation]
     )
     return tuple(output.shape[2:])
 

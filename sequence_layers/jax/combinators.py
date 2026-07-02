@@ -303,7 +303,7 @@ class SerialCombinatorMixin:
           x, state_i, training=training, constants=constants
       )
       new_state.append(state_i)
-      utils.insert_with_unique_key(emits, child_layer.name, emits_i)
+      utils.insert_with_unique_key(emits, child_layer.name, emits_i)  # pyrefly: ignore[bad-argument-type]
     return x, tuple(new_state), emits
 
   def layer_with_emits(
@@ -320,7 +320,7 @@ class SerialCombinatorMixin:
       x, emits_i = child_layer.layer_with_emits(
           x, training=training, constants=constants
       )
-      utils.insert_with_unique_key(emits, child_layer.name, emits_i)
+      utils.insert_with_unique_key(emits, child_layer.name, emits_i)  # pyrefly: ignore[bad-argument-type]
     return x, emits
 
 
@@ -345,12 +345,12 @@ class Serial(SerialCombinatorMixin, types.Emitting):
       object.__setattr__(self, 'layers', tuple(self.layers))
 
     def make(self) -> 'Serial':
-      return Serial(self, name=self.name)
+      return Serial(self, name=self.name)  # pyrefly: ignore[bad-argument-type, bad-keyword-argument, missing-argument]
 
   config: Config
 
   def setup(self) -> None:
-    self.layers = [l.make() for l in self.config.layers]
+    self.layers = [l.make() for l in self.config.layers]  # pyrefly: ignore[bad-assignment]
 
     if self.config.share_scope:
       utils.setup_shared_scope(self, self.layers, self.config.share_scope)
@@ -598,7 +598,7 @@ class Parallel(types.Emitting):
       )
       ys.append(y)
       new_state.append(layer_state)
-      utils.insert_with_unique_key(emits, child_layer.name, layer_emits)
+      utils.insert_with_unique_key(emits, child_layer.name, layer_emits)  # pyrefly: ignore[bad-argument-type]
     y = utils.sequence_broadcast_combine(self.config.combination, *ys)
     return y, tuple(new_state), emits
 
@@ -621,7 +621,7 @@ class Parallel(types.Emitting):
           x, training=training, constants=constants
       )
       ys.append(y)
-      utils.insert_with_unique_key(emits, child_layer.name, layer_emits)
+      utils.insert_with_unique_key(emits, child_layer.name, layer_emits)  # pyrefly: ignore[bad-argument-type]
     y = utils.sequence_broadcast_combine(self.config.combination, *ys)
     return y, emits
 
@@ -831,7 +831,7 @@ class Residual(SerialCombinatorMixin, types.Emitting):
         object.__setattr__(self, 'shortcut_layers', tuple(self.shortcut_layers))
 
     def make(self) -> 'Residual':
-      return Residual(self, name=self.name)
+      return Residual(self, name=self.name)  # pyrefly: ignore[bad-argument-type, bad-keyword-argument, missing-argument]
 
   config: Config
 
@@ -977,7 +977,7 @@ class Residual(SerialCombinatorMixin, types.Emitting):
       training: bool,
       constants: types.Constants | None = None,
   ) -> tuple[types.Sequence, types.State, types.Emits]:
-    self._validate(x.channel_spec, constants)
+    self._validate(x.channel_spec, constants)  # pyrefly: ignore[bad-argument-type]
     body_state, shortcut_state = state
     constants = _copy_constants(constants)
     y_body, body_state, body_emits = super().step_with_emits(
@@ -1001,7 +1001,7 @@ class Residual(SerialCombinatorMixin, types.Emitting):
       training: bool,
       constants: types.Constants | None = None,
   ) -> tuple[types.Sequence, types.Emits]:
-    self._validate(x.channel_spec, constants)
+    self._validate(x.channel_spec, constants)  # pyrefly: ignore[bad-argument-type]
     constants = _copy_constants(constants)
     y_body, body_emits = super().layer_with_emits(
         x, training=training, constants=constants
@@ -1243,7 +1243,7 @@ class Repeat(types.Emitting):
     # TODO(rryan): Clean up logic.
     for _ in range(self.config.num_repeats):
       block_size = (
-          np.lcm(block_size * output_ratio, layer_block_size) / output_ratio
+          np.lcm(block_size * output_ratio, layer_block_size) / output_ratio  # pyrefly: ignore[no-matching-overload]
       )
       output_ratio *= layer_output_ratio
 
@@ -1659,7 +1659,7 @@ class CheckpointGradient(WrapperMixin, types.Emitting):
       training: bool,
       constants: types.Constants | None = None,
   ) -> types.Sequence:
-    @functools.partial(
+    @functools.partial(  # pyrefly: ignore[bad-specialization]
         nn.checkpoint,
         prevent_cse=self.config.prevent_cse,
         policy=self.config.policy,
@@ -1680,7 +1680,7 @@ class CheckpointGradient(WrapperMixin, types.Emitting):
       training: bool,
       constants: types.Constants | None = None,
   ) -> tuple[types.Sequence, types.Emits]:
-    @functools.partial(
+    @functools.partial(  # pyrefly: ignore[bad-specialization]
         nn.checkpoint,
         prevent_cse=self.config.prevent_cse,
         policy=self.config.policy,
@@ -1704,7 +1704,7 @@ class CheckpointGradient(WrapperMixin, types.Emitting):
       training: bool,
       constants: types.Constants | None = None,
   ) -> tuple[types.Sequence, types.State]:
-    @functools.partial(
+    @functools.partial(  # pyrefly: ignore[bad-specialization]
         nn.checkpoint,
         prevent_cse=self.config.prevent_cse,
         policy=self.config.policy,
@@ -1727,7 +1727,7 @@ class CheckpointGradient(WrapperMixin, types.Emitting):
       training: bool,
       constants: types.Constants | None = None,
   ) -> tuple[types.Sequence, types.State, types.Emits]:
-    @functools.partial(
+    @functools.partial(  # pyrefly: ignore[bad-specialization]
         nn.checkpoint,
         prevent_cse=self.config.prevent_cse,
         policy=self.config.policy,

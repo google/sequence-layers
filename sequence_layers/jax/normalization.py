@@ -959,7 +959,7 @@ class WeightNormalization(nn.Module):
   class Config(types.SequenceLayerConfig):
     """Base config for WeightNormalization."""
 
-    def make(self) -> 'WeightNormalization':
+    def make(self) -> 'WeightNormalization':  # pyrefly: ignore[bad-override]
       raise NotImplementedError()
 
   @nn.compact
@@ -1108,7 +1108,7 @@ class SpectralWeightNormalization(WeightNormalization):
       u0 = _l2_normalize(jnp.matmul(v0, value))
 
     u0 = jax.lax.stop_gradient(u0)
-    v0 = jax.lax.stop_gradient(v0)
+    v0 = jax.lax.stop_gradient(v0)  # pyrefly: ignore[unbound-name]
 
     sigma = jnp.matmul(jnp.matmul(v0, value), jnp.transpose(u0))[0, 0]
 

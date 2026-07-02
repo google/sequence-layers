@@ -55,5 +55,5 @@ runtime_type_checking_enabled = False
 def typed(function: _F) -> _F:
   """A decorator that enables runtime type checking."""
   if runtime_type_checking_enabled:
-    return jaxtyped(function, typechecker=typeguard.typechecked)
+    return jaxtyped(function, typechecker=typeguard.typechecked)  # pyrefly: ignore[bad-return]
   return function

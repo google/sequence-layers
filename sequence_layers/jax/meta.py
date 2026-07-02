@@ -51,6 +51,6 @@ def with_meta(
   @functools.wraps(fn)
   def wrapper(*args, **kwargs):
     value = fn(*args, **kwargs)
-    return flax.core.meta.Partitioned(value, names)
+    return flax.core.meta.Partitioned(value, names)  # pyrefly: ignore[bad-argument-type]
 
   return wrapper

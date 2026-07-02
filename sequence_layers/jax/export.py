@@ -124,9 +124,9 @@ def _get_shape(
 ) -> tuple[int | None, ...]:
   shape = list(input_shape)
   if unknown_batch:
-    shape[0] = None
+    shape[0] = None  # pyrefly: ignore[unsupported-operation]
   if unknown_time:
-    shape[1] = None
+    shape[1] = None  # pyrefly: ignore[unsupported-operation]
   return tuple(shape)
 
 

@@ -103,7 +103,7 @@ class LSTMTest(test_utils.SequenceLayerTest):
         l,
         x,
         training=False,
-        **test_utils.get_grad_tols(l, x, param_dtype, compute_dtype),
+        **test_utils.get_grad_tols(l, x, param_dtype, compute_dtype),  # pyrefly: ignore[bad-argument-type]
         jit=False,
     )
 
@@ -250,7 +250,7 @@ class RGLRUTest(test_utils.SequenceLayerTest):
           l,
           x,
           training=False,
-          **test_utils.get_grad_tols(l, x, param_dtype, None),
+          **test_utils.get_grad_tols(l, x, param_dtype, None),  # pyrefly: ignore[bad-argument-type]
       )
 
       # Compare to recurrentgemma reference implementation.

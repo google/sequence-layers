@@ -147,7 +147,7 @@ class LSTM(types.SequenceLayer):
         '...d,dh->...h',
         output_shape=(4 * self.config.units,),
         compute_dtype=self.config.compute_dtype,
-        param_dtype=self.config.param_dtype,
+        param_dtype=self.config.param_dtype,  # pyrefly: ignore[bad-argument-type]
         precision=self.config.precision,
         kernel_init=self.config.kernel_init,
         kernel_sharding=self.config.kernel_sharding,
@@ -158,7 +158,7 @@ class LSTM(types.SequenceLayer):
         '...u,uh->...h',
         output_shape=(4 * self.config.units,),
         compute_dtype=self.config.compute_dtype,
-        param_dtype=self.config.param_dtype,
+        param_dtype=self.config.param_dtype,  # pyrefly: ignore[bad-argument-type]
         precision=self.config.precision,
         kernel_init=self.config.recurrent_kernel_init,
         kernel_sharding=self.config.recurrent_kernel_sharding,
@@ -272,7 +272,7 @@ def _rnn_real_param_init(
       key: jax.Array,
       shape: types.Shape,
       dtype: types.DType = jnp.float32,
-  ) -> jt.Float[jt.ArrayT, 'e']:
+  ) -> jt.Float[jt.ArrayT, 'e']:  # pyrefly: ignore[unknown-name]
     unif = jax.random.uniform(key, shape=shape)
     # Proportional to area in a ring.
     a_real = 0.5 * jnp.log(unif * (max_rad**2 - min_rad**2) + min_rad**2 + eps)
@@ -295,7 +295,7 @@ def _rnn_imag_param_init(
       key: jax.Array,
       shape: types.ShapeLike,
       dtype: types.DType = jnp.float32,
-  ) -> jt.Float[jt.ArrayT, 'e']:
+  ) -> jt.Float[jt.ArrayT, 'e']:  # pyrefly: ignore[unknown-name]
     unif = jax.random.uniform(key, shape=shape)
     return (jnp.pi * max_rad * unif).astype(dtype)
 
@@ -455,9 +455,9 @@ class RGLRU(types.SequenceLayer):
       return real
 
     if self.use_custom_complex(real.dtype):
-      return recurrentgemma.complex_lib.Complex(real, imag)
+      return recurrentgemma.complex_lib.Complex(real, imag)  # pyrefly: ignore[bad-argument-type, bad-return]
     else:
-      return real + 1j * imag
+      return real + 1j * imag  # pyrefly: ignore[unsupported-operation]
 
   def use_custom_complex(self, real_dtype: jnp.dtype) -> bool:
     return (
@@ -543,7 +543,7 @@ class RGLRU(types.SequenceLayer):
         kernel_sharding=self.config.gate_kernel_sharding,
         bias_sharding=self.config.gate_bias_sharding,
         compute_dtype=self.config.compute_dtype,
-        param_dtype=self.config.param_dtype,
+        param_dtype=self.config.param_dtype,  # pyrefly: ignore[bad-argument-type]
         name='input_gate',
     )
     a_gate = utils.FlaxEinsumDense(
@@ -558,7 +558,7 @@ class RGLRU(types.SequenceLayer):
         kernel_sharding=self.config.gate_kernel_sharding,
         bias_sharding=self.config.gate_bias_sharding,
         compute_dtype=self.config.compute_dtype,
-        param_dtype=self.config.param_dtype,
+        param_dtype=self.config.param_dtype,  # pyrefly: ignore[bad-argument-type]
         name='a_gate',
     )
 
@@ -607,7 +607,7 @@ class RGLRU(types.SequenceLayer):
     h = self.merged_to_complex(h)
 
     # Gate the input.
-    gated_x = x * gate_x
+    gated_x = x * gate_x  # pyrefly: ignore[unsupported-operation]
 
     # Apply gamma normalization to the input. We need to clip the derivatives of
     # `sqrt` in order to prevent NaNs during training in bfloat16.
@@ -627,7 +627,7 @@ class RGLRU(types.SequenceLayer):
         a=a * (1 - reset[..., jnp.newaxis]),
         h0=h,
         scan_type=self._scan_type,
-        sharding_spec=self.config.scan_sharding,
+        sharding_spec=self.config.scan_sharding,  # pyrefly: ignore[bad-argument-type]
         unroll=128,
     )
 

@@ -235,7 +235,7 @@ class ExportTest(test_utils.SequenceLayerTest):
       [sl.Frame.Config(frame_length=5, frame_step=2, padding='causal')],
       [sl.GatedLinearUnit.Config()],
       [sl.GatedTanhUnit.Config()],
-      [sl.GatedUnit.Config(jax.nn.relu, jax.nn.gelu)],
+      [sl.GatedUnit.Config(jax.nn.relu, jax.nn.gelu)],  # pyrefly: ignore[bad-argument-type]
       [sl.Gelu.Config()],
       [
           sl.GmmAttention.Config(

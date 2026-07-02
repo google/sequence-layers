@@ -144,7 +144,7 @@ class SerialTest(test_utils.SequenceLayerTest):
             strides=2,
             padding='causal',
         ).make()
-        self.layers = [self.conv1, self.conv2, self.conv3]
+        self.layers = [self.conv1, self.conv2, self.conv3]  # pyrefly: ignore[bad-assignment]
 
     l = SerialModule(name='serial')
     batch_size, channels = 2, 1
@@ -837,7 +837,7 @@ class ResidualTest(test_utils.SequenceLayerTest):
       class Config(combinators.Residual.Config):
 
         def make(self):
-          return ResidualFunction(self)
+          return ResidualFunction(self)  # pyrefly: ignore[bad-argument-type, missing-argument]
 
       def residual_function(
           self, y_body: types.Sequence, y_shortcut: types.Sequence
@@ -1823,7 +1823,7 @@ class RepeatTest(test_utils.SequenceLayerTest, parameterized.TestCase):
           vars_i, y_manual, training=False, method=child.layer
       )
 
-    self.assertSequencesClose(y, y_manual.mask_invalid())
+    self.assertSequencesClose(y, y_manual.mask_invalid())  # pyrefly: ignore[missing-attribute]
 
   @parameterized.product(
       unroll_layer=(True, False),
