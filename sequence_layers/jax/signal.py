@@ -353,6 +353,29 @@ def frame(
         dtype=x.dtype,
     )
 
+  # Performance optimization: If frame_length and frame_step are equal, framing
+  # reduces to partitioning into non-overlapping contiguous blocks.
+  if frame_length == frame_step:
+    pad_left, pad_right = utils.convolution_explicit_padding(
+        pad_mode, frame_length, frame_step, dilation_rate=1
+    )
+    needed_length = num_frames * frame_length
+    pad_right = min(max(0, needed_length - x.shape[axis] - pad_left), pad_right)
+
+    if pad_left + pad_right:
+      paddings = [(0, 0)] * x.ndim
+      paddings[axis] = (pad_left, pad_right)
+      x = jnp.pad(
+          x, paddings, constant_values=jnp.array(pad_value, dtype=x.dtype)
+      )
+    if x.shape[axis] > needed_length:
+      x = jax.lax.slice_in_dim(
+          x, start_index=0, limit_index=needed_length, axis=axis
+      )
+    return x.reshape(
+        outer_dimensions + (num_frames, frame_length) + inner_dimensions
+    )
+
   # Performance optimization: If frame_length and frame_step have common
   # factors, we can reduce the number of gather indices by dividing frames into
   # "subframes". This can speed up framing by up by 10-20x if frame_length is
