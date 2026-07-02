@@ -113,7 +113,7 @@ class SequenceTest(test_util.SequenceLayerTest, parameterized.TestCase):
       y = x[:, 0]  # pytype: disable=unsupported-operands
     # Slicing more than batch/time is not allowed.
     with self.assertRaises(ValueError):
-      y = x[:, :, 1:]
+      y = x[:, :, 1:]  # pyrefly: ignore[bad-index]
 
   @parameterized.parameters(True, False)
   def test_pad_time(self, valid):

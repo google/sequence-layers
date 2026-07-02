@@ -237,7 +237,7 @@ class DotProductSelfAttentionTest(test_utils.SequenceLayerTest):
         l,
         x,
         training=False,
-        **test_utils.get_grad_tols(l, x, param_dtype, compute_dtype),
+        **test_utils.get_grad_tols(l, x, param_dtype, compute_dtype),  # pyrefly: ignore[bad-argument-type]
     )
 
   @parameterized.parameters(
@@ -358,7 +358,7 @@ class DotProductSelfAttentionTest(test_utils.SequenceLayerTest):
         l,
         x,
         training=False,
-        **test_utils.get_grad_tols(l, x, param_dtype, compute_dtype),
+        **test_utils.get_grad_tols(l, x, param_dtype, compute_dtype),  # pyrefly: ignore[bad-argument-type]
     )
 
   @parameterized.parameters(True, False)
@@ -381,9 +381,9 @@ class DotProductSelfAttentionTest(test_utils.SequenceLayerTest):
     y_no_dropout2 = l.apply(l.variables, x, training=False, rngs=rngs)
 
     chex.assert_trees_all_equal(
-        y_dropout.values, jnp.zeros_like(y_dropout.values)
+        y_dropout.values, jnp.zeros_like(y_dropout.values)  # pyrefly: ignore[missing-attribute]
     )
-    self.assertSequencesClose(y_no_dropout, y_no_dropout2)
+    self.assertSequencesClose(y_no_dropout, y_no_dropout2)  # pyrefly: ignore[bad-argument-type]
 
   def test_emit_outputs(self):
     key = jax.random.PRNGKey(1234)
@@ -555,7 +555,7 @@ class DotProductSelfAttentionTest(test_utils.SequenceLayerTest):
         l,
         x,
         training=False,
-        **test_utils.get_grad_tols(l, x, param_dtype, compute_dtype),
+        **test_utils.get_grad_tols(l, x, param_dtype, compute_dtype),  # pyrefly: ignore[bad-argument-type]
     )
 
   @parameterized.product(

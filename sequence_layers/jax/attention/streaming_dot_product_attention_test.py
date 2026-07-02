@@ -201,7 +201,7 @@ class StreamingDotProductAttentionTest(test_utils.SequenceLayerTest):
         constants=constants,
         stream_constants=True,
         pad_constants=True,
-        **test_utils.get_grad_tols(l, x, param_dtype, compute_dtype),
+        **test_utils.get_grad_tols(l, x, param_dtype, compute_dtype),  # pyrefly: ignore[bad-argument-type]
     )
 
   @parameterized.product(

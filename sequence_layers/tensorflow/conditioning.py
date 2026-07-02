@@ -166,7 +166,7 @@ class BaseConditioning(types.SequenceLayer):
   def _get_conditioning_channel_shape(
       self, constants: types.Constants
   ) -> tf.TensorShape:
-    conditioning = _get_conditioning(self, self._conditioning_name, constants)
+    conditioning = _get_conditioning(self, self._conditioning_name, constants)  # pyrefly: ignore[bad-argument-type]
     # PyType is confused by isinstance(conditioning, tf.Tensor).
     if isinstance(conditioning, types.Sequence):
       return conditioning.channel_shape
@@ -283,7 +283,7 @@ class Conditioning(BaseConditioning):
   def get_initial_state(
       self, x: types.Sequence, constants: Optional[types.Constants] = None
   ) -> types.State:
-    conditioning = _get_conditioning(self, self._conditioning_name, constants)
+    conditioning = _get_conditioning(self, self._conditioning_name, constants)  # pyrefly: ignore[bad-argument-type]
     if isinstance(conditioning, types.Sequence):
       return tf.convert_to_tensor(0, dtype=tf.int32)
     else:
@@ -297,7 +297,7 @@ class Conditioning(BaseConditioning):
       initial_state: Optional[types.State] = None,
       constants: Optional[types.Constants] = None,
   ) -> types.Sequence:
-    conditioning = _get_conditioning(self, self._conditioning_name, constants)
+    conditioning = _get_conditioning(self, self._conditioning_name, constants)  # pyrefly: ignore[bad-argument-type]
     # PyType is confused by isinstance(conditioning, tf.Tensor).
     if not isinstance(conditioning, types.Sequence):
       conditioning = _tensor_to_fake_sequence(conditioning)
@@ -317,7 +317,7 @@ class Conditioning(BaseConditioning):
       training: bool,
       constants: Optional[types.Constants] = None,
   ) -> Tuple[types.Sequence, types.State]:
-    conditioning = _get_conditioning(self, self._conditioning_name, constants)
+    conditioning = _get_conditioning(self, self._conditioning_name, constants)  # pyrefly: ignore[bad-argument-type]
     # PyType is confused by isinstance(conditioning, tf.Tensor).
     if not isinstance(conditioning, types.Sequence):
       conditioning_batch_shape = conditioning.shape[:1]
@@ -379,7 +379,7 @@ class UpsampleConditioning(BaseConditioning):
   def _get_conditioning(
       self, constants: Optional[types.Constants]
   ) -> types.Sequence:
-    conditioning = _get_conditioning(self, self._conditioning_name, constants)
+    conditioning = _get_conditioning(self, self._conditioning_name, constants)  # pyrefly: ignore[bad-argument-type]
     if isinstance(conditioning, tf.Tensor):
       raise ValueError(
           f'{self} expected a conditioning Sequence to upsample, '

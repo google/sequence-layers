@@ -132,7 +132,7 @@ class MultiSourceDotProductAttention(types.Emitting):
         'unused',
         self.config.num_heads,
         self.config.units_per_head,
-        self.name,
+        self.name,  # pyrefly: ignore[bad-argument-type]
     )
     if (
         self.config.attention_logits_soft_cap
@@ -163,7 +163,7 @@ class MultiSourceDotProductAttention(types.Emitting):
               units_per_head=self.config.units_per_head,
               use_bias=self.config.use_bias,
               precision=self.config.precision,
-              compute_dtype=self.config.compute_dtype,
+              compute_dtype=self.config.compute_dtype,  # pyrefly: ignore[bad-argument-type]
               param_dtype=self.config.param_dtype,
               # Not possible for cross attention.
               allow_combined_qkv=False,
@@ -178,7 +178,7 @@ class MultiSourceDotProductAttention(types.Emitting):
         units_per_head=self.config.units_per_head,
         use_bias=self.config.use_bias,
         precision=self.config.precision,
-        compute_dtype=self.config.compute_dtype,
+        compute_dtype=self.config.compute_dtype,  # pyrefly: ignore[bad-argument-type]
         param_dtype=self.config.param_dtype,
         # Not possible for cross attention.
         allow_combined_qkv=False,
@@ -243,7 +243,7 @@ class MultiSourceDotProductAttention(types.Emitting):
       self, constants: types.Constants | None
   ) -> types.Sequence:
     return common.get_source(
-        self, self.config.query_positions_name, constants, required_rank=2
+        self, self.config.query_positions_name, constants, required_rank=2  # pyrefly: ignore[bad-argument-type]
     )
 
   @jt.typed
@@ -304,7 +304,7 @@ class MultiSourceDotProductAttention(types.Emitting):
 
     if not self.config.use_separate_kv_projections:
       source_channel_shapes = {
-          common.get_source(self, source_name, constants).channel_shape
+          common.get_source(self, source_name, constants).channel_shape  # pyrefly: ignore[bad-argument-type]
           for source_name in self._source_names
       }
 
@@ -321,7 +321,7 @@ class MultiSourceDotProductAttention(types.Emitting):
         strict=True,
     ):
       # Pre-process sources with key/value projections and networks.
-      source = common.get_source(self, source_name, constants)
+      source = common.get_source(self, source_name, constants)  # pyrefly: ignore[bad-argument-type]
       if self.config.use_separate_kv_projections:
         keys, values = self.input_projections[source_name].get_kv(source)
       else:
@@ -338,14 +338,14 @@ class MultiSourceDotProductAttention(types.Emitting):
 
       if position_name:
         positions = common.get_source(
-            self, position_name, constants, required_rank=2
+            self, position_name, constants, required_rank=2  # pyrefly: ignore[bad-argument-type]
         )
       else:
         positions = jnp.arange(keys.shape[1])[jnp.newaxis, :]
 
       if segment_ids_name:
         segment_ids = common.get_source(
-            self, segment_ids_name, constants, required_rank=2
+            self, segment_ids_name, constants, required_rank=2  # pyrefly: ignore[bad-argument-type]
         )
       else:
         segment_ids = None
@@ -492,7 +492,7 @@ class MultiSourceDotProductAttention(types.Emitting):
       query_segment_ids = common.get_source(
           self,
           self.config.query_segment_ids_name,
-          constants,
+          constants,  # pyrefly: ignore[bad-argument-type]
           required_rank=2,
       )
     else:

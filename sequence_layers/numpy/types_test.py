@@ -44,7 +44,7 @@ def random_sequence(
   if is_complex:
     np_values = np.random.normal(size=dims) + 1j * np.random.normal(size=dims)
   elif is_integer:
-    np_values = np.random.randint(low, high, size=dims)
+    np_values = np.random.randint(low, high, size=dims)  # pyrefly: ignore[no-matching-overload]
   else:
     np_values = np.random.normal(size=dims)
 

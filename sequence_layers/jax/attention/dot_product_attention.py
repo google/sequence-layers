@@ -135,7 +135,7 @@ class DotProductAttention(types.Emitting):
         self.config.source_name,
         self.config.num_heads,
         self.config.units_per_head,
-        self.name,
+        self.name,  # pyrefly: ignore[bad-argument-type]
     )
     if (
         self.config.attention_logits_soft_cap
@@ -187,7 +187,7 @@ class DotProductAttention(types.Emitting):
         units_per_head=self.config.units_per_head,
         use_bias=self.config.use_bias,
         precision=self.config.precision,
-        compute_dtype=self.config.compute_dtype,
+        compute_dtype=self.config.compute_dtype,  # pyrefly: ignore[bad-argument-type]
         param_dtype=self.config.param_dtype,
         # Not possible for cross attention.
         allow_combined_qkv=False,
@@ -319,14 +319,14 @@ class DotProductAttention(types.Emitting):
 
   def _get_source(self, constants: types.Constants | None) -> types.Sequence:
     return common.get_source(
-        self, self.config.source_name, constants, required_rank=3
+        self, self.config.source_name, constants, required_rank=3  # pyrefly: ignore[bad-argument-type]
     )
 
   def _get_query_positions_from_constants(
       self, constants: types.Constants | None
   ) -> types.Sequence:
     return common.get_source(
-        self, self.config.query_positions_name, constants, required_rank=2
+        self, self.config.query_positions_name, constants, required_rank=2  # pyrefly: ignore[bad-argument-type]
     )
 
   @jt.typed

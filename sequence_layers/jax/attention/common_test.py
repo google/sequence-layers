@@ -126,16 +126,16 @@ class DotProductAttentionHelperTest(test_utils.SequenceLayerTest):
     valid_mask = jnp.ones((batch, num_heads, query_time, kv_time), jnp.bool_)
 
     if query_scale is None:
-      query_scale = 1 / jnp.sqrt(units_per_head)
+      query_scale = 1 / jnp.sqrt(units_per_head)  # pyrefly: ignore[bad-assignment]
 
     if use_per_dim_scale:
       per_dim_scale = jax.random.normal(k4, [units_per_head])
       queries_scaled = (
-          queries * query_scale * 1.442695041 * jax.nn.softplus(per_dim_scale)
+          queries * query_scale * 1.442695041 * jax.nn.softplus(per_dim_scale)  # pyrefly: ignore[unsupported-operation]
       )
     else:
       per_dim_scale = None
-      queries_scaled = queries * query_scale
+      queries_scaled = queries * query_scale  # pyrefly: ignore[unsupported-operation]
 
     _, probabilities = common.dot_product_attention(
         queries,
@@ -934,16 +934,16 @@ class LocalDotProductAttentionHelperTest(test_utils.SequenceLayerTest):
     keys_mask = jnp.ones((batch, kv_time), jnp.bool_)
 
     if query_scale is None:
-      query_scale = 1 / jnp.sqrt(units_per_head)
+      query_scale = 1 / jnp.sqrt(units_per_head)  # pyrefly: ignore[bad-assignment]
 
     if use_per_dim_scale:
       per_dim_scale = jax.random.normal(k4, [units_per_head])
       queries_scaled = (
-          queries * query_scale * 1.442695041 * jax.nn.softplus(per_dim_scale)
+          queries * query_scale * 1.442695041 * jax.nn.softplus(per_dim_scale)  # pyrefly: ignore[unsupported-operation]
       )
     else:
       per_dim_scale = None
-      queries_scaled = queries * query_scale
+      queries_scaled = queries * query_scale  # pyrefly: ignore[unsupported-operation]
 
     max_past_horizon = 3
     max_future_horizon = 0

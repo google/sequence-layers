@@ -164,7 +164,7 @@ class MultiSourceDotProductAttentionTest(test_utils.SequenceLayerTest):
         x,
         training=False,
         constants=constants,
-        **test_utils.get_grad_tols(l, x, param_dtype, compute_dtype),
+        **test_utils.get_grad_tols(l, x, param_dtype, compute_dtype),  # pyrefly: ignore[bad-argument-type]
     )
 
   @parameterized.product(

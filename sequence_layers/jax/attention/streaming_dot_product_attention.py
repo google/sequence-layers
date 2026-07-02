@@ -150,7 +150,7 @@ class StreamingDotProductAttention(types.Emitting):
         self.config.source_name,
         self.config.num_heads,
         self.config.units_per_head,
-        self.name,
+        self.name,  # pyrefly: ignore[bad-argument-type]
     )
     if self.config.max_past_horizon < 1:
       raise ValueError(
@@ -185,7 +185,7 @@ class StreamingDotProductAttention(types.Emitting):
         units_per_head=self.config.units_per_head,
         use_bias=self.config.use_bias,
         precision=self.config.precision,
-        compute_dtype=self.config.compute_dtype,
+        compute_dtype=self.config.compute_dtype,  # pyrefly: ignore[bad-argument-type]
         param_dtype=self.config.param_dtype,
         # Not possible for cross attention.
         allow_combined_qkv=False,
@@ -535,7 +535,7 @@ class StreamingDotProductAttention(types.Emitting):
     ) = state
     kv_buffer_size = kv_buffer_keys.shape[1]
 
-    source = common.get_source(self, self.config.source_name, constants)
+    source = common.get_source(self, self.config.source_name, constants)  # pyrefly: ignore[bad-argument-type]
 
     if x.shape[1] != source.shape[1]:
       raise ValueError(f'Expected {x.shape[1]=} to match {source.shape[1]=}')
@@ -765,7 +765,7 @@ class StreamingDotProductAttention(types.Emitting):
       training: bool,
       constants: types.Constants | None = None,
   ) -> tuple[types.Sequence, types.Emits]:
-    source = common.get_source(self, self.config.source_name, constants)
+    source = common.get_source(self, self.config.source_name, constants)  # pyrefly: ignore[bad-argument-type]
 
     # No mask required, since query timesteps are independent.
     queries = self.input_projection.get_q(x)

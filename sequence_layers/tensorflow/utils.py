@@ -439,12 +439,12 @@ def step_by_step_static(
   if initial_state is None:
     initial_state = l.get_initial_state(x, constants)
   input_block_size = l.block_size * blocks_per_step
-  x, _, num_blocks = _pad_to_multiple(x, input_block_size)
+  x, _, num_blocks = _pad_to_multiple(x, input_block_size)  # pyrefly: ignore[not-iterable]
   transition_fn = functools.partial(
       l.step_with_emits, training=training, constants=constants
   )
   outputs, state, emits = step_by_step_fn_static(
-      transition_fn, num_blocks, input_block_size, x, initial_state
+      transition_fn, num_blocks, input_block_size, x, initial_state  # pyrefly: ignore[bad-argument-type]
   )
   return outputs, state, emits
 
@@ -487,7 +487,7 @@ def step_by_step_dynamic(
   input_block_size = l.block_size * blocks_per_step
   output_block_size = int(input_block_size * l.output_ratio)
   # Pad to a multiple of block_size timesteps.
-  x, time, num_blocks = _pad_to_multiple(x, input_block_size)
+  x, time, num_blocks = _pad_to_multiple(x, input_block_size)  # pyrefly: ignore[not-iterable]
 
   transition_fn = functools.partial(
       l.step_with_emits, training=training, constants=constants

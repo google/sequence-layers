@@ -107,7 +107,7 @@ class StepByStepTestLayer(sl.SequenceLayer):
     return tf.convert_to_tensor(0, tf.int32)
 
   def step(self, x, state, training, constants=None):
-    y = x.apply_values(lambda v: v + state + constants['test'])
+    y = x.apply_values(lambda v: v + state + constants['test'])  # pyrefly: ignore[unsupported-operation]
     return y.mask_invalid(), state + 10
 
   def layer(self, x, training, initial_state=None, constants=None):

@@ -81,7 +81,7 @@ def compute_conv_mask(
     effective_kernel_size = utils.convolution_effective_kernel_size(
         kernel_size, dilation_rate
     )
-    padding = [(0, 0), (0, effective_kernel_size - 1), (0, 0), (0, 0)]
+    padding = [(0, 0), (0, effective_kernel_size - 1), (0, 0), (0, 0)]  # pyrefly: ignore[bad-assignment]
     # Use conv2d since conv1d doesn't support explicit padding.
     mask = tf.nn.conv2d(
         mask[:, :, tf.newaxis, tf.newaxis],
@@ -772,7 +772,7 @@ class _NormalizedDepthwiseConv1D(tf.keras.layers.Conv2D):
   def call(self, inputs, training=None):
     depthwise_kernel = tf.nn.softmax(self.depthwise_kernel, axis=1)
 
-    depthwise_kernel = self.depthwise_dropconnect(
+    depthwise_kernel = self.depthwise_dropconnect(  # pyrefly: ignore[not-callable]
         depthwise_kernel, training=training
     )
 
@@ -817,23 +817,23 @@ class _NormalizedDepthwiseConv1D(tf.keras.layers.Conv2D):
       out_filters = input_shape[3] * self.depth_multiplier
 
     rows = tf_keras.src.utils.conv_utils.conv_output_length(
-        rows,
+        rows,  # pyrefly: ignore[unbound-name]
         self.kernel_size[0],
         self.padding,
         self.strides[0],
         self.dilation_rate[0],
     )
     cols = tf_keras.src.utils.conv_utils.conv_output_length(
-        cols,
+        cols,  # pyrefly: ignore[unbound-name]
         self.kernel_size[1],
         self.padding,
         self.strides[1],
         self.dilation_rate[1],
     )
     if self.data_format == 'channels_first':
-      return (input_shape[0], out_filters, rows, cols)
+      return (input_shape[0], out_filters, rows, cols)  # pyrefly: ignore[unbound-name]
     elif self.data_format == 'channels_last':
-      return (input_shape[0], rows, cols, out_filters)
+      return (input_shape[0], rows, cols, out_filters)  # pyrefly: ignore[unbound-name]
 
   def get_config(self):
     config = super().get_config()

@@ -194,9 +194,9 @@ class DotProductAttentionTest(test_utils.SequenceLayerTest):
     )
 
     chex.assert_trees_all_equal(
-        y_dropout.values, jnp.zeros_like(y_dropout.values)
+        y_dropout.values, jnp.zeros_like(y_dropout.values)  # pyrefly: ignore[missing-attribute]
     )
-    self.assertSequencesClose(y_no_dropout, y_no_dropout2)
+    self.assertSequencesClose(y_no_dropout, y_no_dropout2)  # pyrefly: ignore[bad-argument-type]
 
   def test_logits_soft_cap(self):
     key = jax.random.PRNGKey(1234)
@@ -496,7 +496,7 @@ class DotProductAttentionTest(test_utils.SequenceLayerTest):
         x,
         training=False,
         constants=constants,
-        **test_utils.get_grad_tols(l, x, param_dtype, compute_dtype),
+        **test_utils.get_grad_tols(l, x, param_dtype, compute_dtype),  # pyrefly: ignore[bad-argument-type]
     )
 
   @parameterized.parameters(

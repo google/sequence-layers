@@ -201,7 +201,7 @@ class Sequence(internal.Sequence):
     _check_shape_constraints(self.values, self.mask)
 
   @classmethod
-  def concatenate_sequences(cls, sequences: Iterable['Sequence']) -> 'Sequence':
+  def concatenate_sequences(cls, sequences: Iterable['Sequence']) -> 'Sequence':  # pyrefly: ignore[bad-override]
     with tf.name_scope('Sequence.concatenate_sequences'):
       values = []
       masks = []
@@ -240,7 +240,7 @@ class Sequence(internal.Sequence):
     with tf.name_scope('Sequence.expanded_mask'):
       return expand_to_rank(self.mask, len(self.values.shape))
 
-  def concatenate(self, other: 'Sequence') -> 'Sequence':
+  def concatenate(self, other: 'Sequence') -> 'Sequence':  # pyrefly: ignore[bad-override]
     with tf.name_scope('Sequence.concatenate'):
       values = tf.concat([self.values, other.values], axis=1)
       mask = tf.concat([self.mask, other.mask], axis=1)
@@ -485,7 +485,7 @@ class SequenceLayer(tf.Module, internal.SequenceLayer, metaclass=abc.ABCMeta):
     return True
 
   @abc.abstractmethod
-  def step(
+  def step(  # pyrefly: ignore[bad-override]
       self,
       x: Sequence,
       state: State,
@@ -518,7 +518,7 @@ class SequenceLayer(tf.Module, internal.SequenceLayer, metaclass=abc.ABCMeta):
 
   # Despite calling the parent directly, the type annotations in this method
   # definition are more specific
-  def step_with_emits(  # pylint: disable=useless-parent-delegation
+  def step_with_emits(  # pylint: disable=useless-parent-delegation  # pyrefly: ignore[bad-override]
       self,
       x: Sequence,
       state: State,
@@ -551,10 +551,10 @@ class SequenceLayer(tf.Module, internal.SequenceLayer, metaclass=abc.ABCMeta):
       emits: A nest of emitted tensors or Sequences. The nest structure and
         tensor specs match `get_emit_specs`.
     """
-    return super().step_with_emits(x, state, training, constants)
+    return super().step_with_emits(x, state, training, constants)  # pyrefly: ignore[bad-return]
 
   @abc.abstractmethod
-  def layer(
+  def layer(  # pyrefly: ignore[bad-override]
       self,
       x: Sequence,
       training: bool,
@@ -582,7 +582,7 @@ class SequenceLayer(tf.Module, internal.SequenceLayer, metaclass=abc.ABCMeta):
 
   # Despite calling the parent directly, the type annotations in this method
   # definition are more specific
-  def layer_with_emits(  # pylint: disable=useless-parent-delegation
+  def layer_with_emits(  # pylint: disable=useless-parent-delegation  # pyrefly: ignore[bad-override]
       self,
       x: Sequence,
       training: bool,
@@ -613,10 +613,10 @@ class SequenceLayer(tf.Module, internal.SequenceLayer, metaclass=abc.ABCMeta):
       emits: A nest of emitted tensors or Sequences. The nest structure and
         tensor specs match `get_emit_specs`.
     """
-    return super().layer_with_emits(x, training, initial_state, constants)
+    return super().layer_with_emits(x, training, initial_state, constants)  # pyrefly: ignore[bad-return]
 
   @abc.abstractmethod
-  def get_initial_state(
+  def get_initial_state(  # pyrefly: ignore[bad-override]
       self, x: Sequence, constants: Constants | None = None
   ) -> State:
     """Returns the initial state for this SequenceLayer.
@@ -636,7 +636,7 @@ class SequenceLayer(tf.Module, internal.SequenceLayer, metaclass=abc.ABCMeta):
 
   # Despite calling the parent directly, the type annotations in this method
   # definition are more specific
-  def get_output_shape_for_sequence(  # pylint: disable=useless-parent-delegation
+  def get_output_shape_for_sequence(  # pylint: disable=useless-parent-delegation  # pyrefly: ignore[bad-override]
       self, x: Sequence, constants: Constants | None = None
   ) -> tf.TensorShape:
     """Returns the output shape this layer produces for the provided Sequence.
@@ -813,7 +813,7 @@ class Emitting(SequenceLayer, internal.Emitting, metaclass=abc.ABCMeta):
     return output, state
 
   @abc.abstractmethod
-  def step_with_emits(
+  def step_with_emits(  # pyrefly: ignore[bad-override]
       self,
       x: Sequence,
       state: State,
@@ -834,7 +834,7 @@ class Emitting(SequenceLayer, internal.Emitting, metaclass=abc.ABCMeta):
     return outputs
 
   @abc.abstractmethod
-  def layer_with_emits(
+  def layer_with_emits(  # pyrefly: ignore[bad-override]
       self,
       x: Sequence,
       training: bool,

@@ -65,7 +65,7 @@ class AdditiveAttentionTest(
           ],
       )
     # Use flex for Einsum.
-    self.verify_tflite_step(l, x, constants=constants, use_flex=True)
+    self.verify_tflite_step(l, x, constants=constants, use_flex=True)  # pyrefly: ignore[bad-argument-type]
 
   def test_additive_attention_emit_outputs(self):
     num_heads, units_per_head = 3, 5
@@ -179,7 +179,7 @@ class GmmAttentionTest(test_util.SequenceLayerTest, parameterized.TestCase):
       )
 
     # Use flex for Einsum.
-    self.verify_tflite_step(l, x, constants=constants, use_flex=True)
+    self.verify_tflite_step(l, x, constants=constants, use_flex=True)  # pyrefly: ignore[bad-argument-type]
 
   def test_gmm_attention_emit_outputs(self):
     num_heads, units_per_head, monotonic = 3, 5, True
@@ -296,7 +296,7 @@ class DotProductAttentionTest(
           ],
       )
     # Use flex for Einsum.
-    self.verify_tflite_step(l, x, constants=constants, use_flex=True)
+    self.verify_tflite_step(l, x, constants=constants, use_flex=True)  # pyrefly: ignore[bad-argument-type]
 
   def test_dot_product_attention_emit_outputs(self):
     num_heads, units_per_head = 3, 5
@@ -475,11 +475,11 @@ class DotProductAttentionTest(
           )
 
           y_layer_chunked = l.layer(x, training=False, constants=constants)
-          l._query_chunk_size = None
-          l._key_chunk_size = None
+          l._query_chunk_size = None  # pyrefly: ignore[bad-assignment]
+          l._key_chunk_size = None  # pyrefly: ignore[bad-assignment]
           y_layer_no_chunk = l.layer(x, training=False, constants=constants)
-          l._query_chunk_size = query_chunk_size
-          l._key_chunk_size = key_chunk_size
+          l._query_chunk_size = query_chunk_size  # pyrefly: ignore[bad-assignment]
+          l._key_chunk_size = key_chunk_size  # pyrefly: ignore[bad-assignment]
 
           self.assertEqual(
               y_layer_chunked.values.shape,
@@ -510,7 +510,7 @@ class DotProductAttentionTest(
           )
       # Use flex for Einsum.
       if policy == 'float32':
-        self.verify_tflite_step(l, x, constants=constants, use_flex=True)
+        self.verify_tflite_step(l, x, constants=constants, use_flex=True)  # pyrefly: ignore[bad-argument-type]
 
 
 class DotProductSelfAttentionTest(
@@ -563,7 +563,7 @@ class DotProductSelfAttentionTest(
           ],
       )
     # Use flex for Einsum.
-    self.verify_tflite_step(l, x, constants=constants, use_flex=True)
+    self.verify_tflite_step(l, x, constants=constants, use_flex=True)  # pyrefly: ignore[bad-argument-type]
 
   def test_dot_product_attention_query_key_value_network_supports_step(self):
     l = sl.DotProductAttention(
@@ -682,7 +682,7 @@ class DotProductSelfAttentionTest(
             ),
         )
     # Use flex for Einsum.
-    self.verify_tflite_step(l, x, use_flex=True)
+    self.verify_tflite_step(l, x, use_flex=True)  # pyrefly: ignore[bad-argument-type]
 
   def test_dot_product_self_attention_logits_soft_cap(self):
     batch_size, num_heads, units_per_head = 2, 3, 5
@@ -779,7 +779,7 @@ class DotProductSelfAttentionTest(
             ],
         )
     # Use flex for Einsum.
-    self.verify_tflite_step(l, x, use_flex=True)
+    self.verify_tflite_step(l, x, use_flex=True)  # pyrefly: ignore[bad-argument-type]
 
   @parameterized.parameters(True, False)
   def test_dot_product_self_attention_dropout(
@@ -936,7 +936,7 @@ class DotProductSelfAttentionTest(
         self.assertCountEqual([v.name for v in l.variables], expected_variables)
       # Use flex for Einsum.
       if policy == 'float32':
-        self.verify_tflite_step(l, x, use_flex=True)
+        self.verify_tflite_step(l, x, use_flex=True)  # pyrefly: ignore[bad-argument-type]
 
   @parameterized.parameters(
       (1, 2, False),
@@ -988,7 +988,7 @@ class DotProductSelfAttentionTest(
             ],
         )
     # Use flex for Einsum.
-    self.verify_tflite_step(l, x, use_flex=True)
+    self.verify_tflite_step(l, x, use_flex=True)  # pyrefly: ignore[bad-argument-type]
 
   def test_dot_product_self_attention_query_key_value_network_supports_step(
       self,
@@ -1105,7 +1105,7 @@ class LocationSensitiveAttentionTest(
           ],
       )
     # Use flex for Einsum.
-    self.verify_tflite_step(l, x, constants=constants, use_flex=True)
+    self.verify_tflite_step(l, x, constants=constants, use_flex=True)  # pyrefly: ignore[bad-argument-type]
 
   def test_location_sensitive_attention_emit_outputs(self):
     num_heads, units_per_head = 1, 5
@@ -1238,7 +1238,7 @@ class DynamicConvolutionAttentionTest(
       )
 
     # Use flex for Einsum.
-    self.verify_tflite_step(l, x, constants=constants, use_flex=True)
+    self.verify_tflite_step(l, x, constants=constants, use_flex=True)  # pyrefly: ignore[bad-argument-type]
 
   @parameterized.parameters(*test_util.SUPPORTED_PRECISION_POLICIES)
   def test_dynamic_convolution_attention_precision_policy(

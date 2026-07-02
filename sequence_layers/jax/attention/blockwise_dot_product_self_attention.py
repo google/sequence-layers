@@ -126,7 +126,7 @@ class BlockwiseDotProductSelfAttention(types.Emitting):
 
   def setup(self) -> None:
     common.validate_heads(
-        self.config.num_heads, self.config.units_per_head, self.name
+        self.config.num_heads, self.config.units_per_head, self.name  # pyrefly: ignore[bad-argument-type]
     )
     num_kv_heads = self.config.num_kv_heads or self.config.num_heads
     self.input_projection = self.config.input_projection.make(
@@ -135,7 +135,7 @@ class BlockwiseDotProductSelfAttention(types.Emitting):
         units_per_head=self.config.units_per_head,
         use_bias=self.config.use_bias,
         precision=self.config.precision,
-        compute_dtype=self.config.compute_dtype,
+        compute_dtype=self.config.compute_dtype,  # pyrefly: ignore[bad-argument-type]
         param_dtype=self.config.param_dtype,
     )
     nn.share_scope(self, self.input_projection)
@@ -455,7 +455,7 @@ class BlockwiseDotProductSelfAttention(types.Emitting):
 
     if self.config.segment_ids_name:
       x_segment_ids = common.get_source(
-          self, self.config.segment_ids_name, constants, required_rank=2
+          self, self.config.segment_ids_name, constants, required_rank=2  # pyrefly: ignore[bad-argument-type]
       )
     else:
       x_segment_ids = None
@@ -660,7 +660,7 @@ class BlockwiseDotProductSelfAttention(types.Emitting):
 
     if self.config.segment_ids_name:
       x_segment_ids = common.get_source(
-          self, self.config.segment_ids_name, constants, required_rank=2
+          self, self.config.segment_ids_name, constants, required_rank=2  # pyrefly: ignore[bad-argument-type]
       )
     else:
       x_segment_ids = None

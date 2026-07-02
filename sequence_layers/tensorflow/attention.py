@@ -164,7 +164,7 @@ class AdditiveAttention(types.StatelessEmitting):
       name: Optional[str] = None,
   ):
     super().__init__(name)
-    _validate_attention(source_name, num_heads, units_per_head, name)
+    _validate_attention(source_name, num_heads, units_per_head, name)  # pyrefly: ignore[bad-argument-type]
     self._source_name = source_name
     self._num_heads = num_heads
     self._units_per_head = units_per_head
@@ -313,7 +313,7 @@ class GmmAttention(types.Emitting):
       name: Optional[str] = None,
   ):
     super().__init__(name=name)
-    _validate_attention(source_name, num_heads, units_per_head, name)
+    _validate_attention(source_name, num_heads, units_per_head, name)  # pyrefly: ignore[bad-argument-type]
     if num_components <= 0:
       raise ValueError(
           f'Expected num_components > 0 for {name}. Got: {num_components}.'
@@ -1875,7 +1875,7 @@ class DotProductSelfAttention(types.Emitting):
       name: An optional name for the layer.
     """
     super().__init__(name=name)
-    _validate_heads(num_heads, units_per_head, name)
+    _validate_heads(num_heads, units_per_head, name)  # pyrefly: ignore[bad-argument-type]
     if max_horizon < -1:
       raise ValueError(
           f'Expected max_horizon >= -1 for {name}, got {max_horizon}.'
@@ -2405,7 +2405,7 @@ class DotProductSelfAttention(types.Emitting):
           num_heads=self._num_heads,
           units_per_head=self._units_per_head,
           attention_logits_soft_cap=self._attention_logits_soft_cap,
-          query_chunk_size=self._query_chunk_size,
+          query_chunk_size=self._query_chunk_size,  # pyrefly: ignore[bad-argument-type]
           key_chunk_size=self._key_chunk_size,
       )
       emits = ()
@@ -2504,7 +2504,7 @@ class DotProductAttention(types.Emitting):
       name: An optional name for the layer.
     """
     super().__init__(name=name)
-    _validate_attention(source_name, num_heads, units_per_head, name)
+    _validate_attention(source_name, num_heads, units_per_head, name)  # pyrefly: ignore[bad-argument-type]
     self._num_heads = num_heads
     self._units_per_head = units_per_head
     num_units = num_heads * units_per_head
@@ -2780,7 +2780,7 @@ class DotProductAttention(types.Emitting):
           num_heads=self._num_heads,
           units_per_head=self._units_per_head,
           attention_logits_soft_cap=self._attention_logits_soft_cap,
-          query_chunk_size=self._query_chunk_size,
+          query_chunk_size=self._query_chunk_size,  # pyrefly: ignore[bad-argument-type]
           key_chunk_size=self._key_chunk_size,
       )
       emits = ()
@@ -2834,7 +2834,7 @@ class LocationSensitiveAttention(types.Emitting):
   ):
     """Creates a location sensitive attention module."""
     super().__init__(name=name)
-    _validate_attention(source_name, num_heads, units_per_head, name)
+    _validate_attention(source_name, num_heads, units_per_head, name)  # pyrefly: ignore[bad-argument-type]
     if location_num_filters <= 0:
       raise ValueError(
           f'Expected location_num_filters > 0 for {name}. '

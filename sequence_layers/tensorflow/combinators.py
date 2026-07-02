@@ -106,7 +106,7 @@ class _SerialWithoutNameScopes(types.Emitting):
       layer_output_ratio = layer.output_ratio
       layer_block_size = layer.block_size
       block_size = (
-          np.lcm(block_size * output_ratio, layer_block_size) / output_ratio
+          np.lcm(block_size * output_ratio, layer_block_size) / output_ratio  # pyrefly: ignore[no-matching-overload]
       )
       output_ratio *= layer_output_ratio
 
@@ -580,7 +580,7 @@ class Residual(types.Emitting):
         self._shortcut_layer = simple.Identity()
 
     layer_dtype = self._layer.get_output_dtype(x.dtype)
-    shortcut_dtype = self._shortcut_layer.get_output_dtype(x.dtype)
+    shortcut_dtype = self._shortcut_layer.get_output_dtype(x.dtype)  # pyrefly: ignore[missing-attribute]
     if shortcut_dtype != layer_dtype:
       raise ValueError(
           'Residual connection must have same dtypes: '
@@ -601,7 +601,7 @@ class Residual(types.Emitting):
         x, layer_state, training=training, constants=constants
     )
     emits = collections.OrderedDict([[self._layer.name, emits]])
-    y_shortcut, shortcut_state = self._shortcut_layer.step(
+    y_shortcut, shortcut_state = self._shortcut_layer.step(  # pyrefly: ignore[missing-attribute]
         x, shortcut_state, training=training, constants=constants
     )
 
@@ -627,7 +627,7 @@ class Residual(types.Emitting):
         x, initial_state=initial_state, training=training, constants=constants
     )
     emits = collections.OrderedDict([[self._layer.name, emits]])
-    y_shortcut = self._shortcut_layer.layer(
+    y_shortcut = self._shortcut_layer.layer(  # pyrefly: ignore[missing-attribute]
         x,
         initial_state=initial_shortcut_state,
         training=training,
@@ -643,7 +643,7 @@ class Residual(types.Emitting):
   ) -> types.State:
     self.build(x, constants)
     state = self._layer.get_initial_state(x, constants)
-    shortcut_state = self._shortcut_layer.get_initial_state(x, constants)
+    shortcut_state = self._shortcut_layer.get_initial_state(x, constants)  # pyrefly: ignore[missing-attribute]
     return state, shortcut_state
 
   def get_output_shape(

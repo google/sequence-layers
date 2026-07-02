@@ -1004,7 +1004,7 @@ class AlignmentLayer(sl.Emitting, PreprocessConstants):
       constants: sl.Constants = None,
   ) -> tuple[sl.Sequence, sl.State, sl.Emits]:
 
-    alignment_position, sublayer_state = state
+    alignment_position, sublayer_state = state  # pyrefly: ignore[not-iterable]
 
     context = self._compute_context(x, alignment_position, training)
     sublayer_input = sl.Sequence(
@@ -1318,7 +1318,7 @@ class AlignmentBlock(sl.Residual, PreprocessConstants):
     )
 
   def get_alignment_position(self, emits: sl.Emits) -> sl.Sequence:
-    return emits['residual']['serial']['alignment_layer']
+    return emits['residual']['serial']['alignment_layer']  # pyrefly: ignore[bad-index]
 
   @tf.Module.with_name_scope
   def preprocess_constants(self, constants: sl.Constants) -> None:
@@ -1566,7 +1566,7 @@ class VATDecoder(sl.Emitting, PreprocessConstants):
     if initial_state is None:
       initial_state = self.get_initial_state(x, constants)
 
-    (
+    (  # pyrefly: ignore[not-iterable]
         prenet_state,
         alignment_block_state,
         decoder_block_stack_state,
@@ -1578,7 +1578,7 @@ class VATDecoder(sl.Emitting, PreprocessConstants):
     )
     alignment_position = self.alignment_block.get_alignment_position(emits)
     # Feed alignment_position to decoder_block_stack.
-    post_alignment_constants = constants | {
+    post_alignment_constants = constants | {  # pyrefly: ignore[unsupported-operation]
         ALIGNMENT_POSITION: alignment_position.values
     }
     outputs = self.decoder_block_stack.layer(
@@ -1597,7 +1597,7 @@ class VATDecoder(sl.Emitting, PreprocessConstants):
       constants: sl.Constants = None,
   ) -> tuple[sl.Sequence, sl.State, sl.Emits]:
 
-    (
+    (  # pyrefly: ignore[not-iterable]
         prenet_state,
         alignment_block_state,
         decoder_block_stack_state,
@@ -1609,7 +1609,7 @@ class VATDecoder(sl.Emitting, PreprocessConstants):
     )
     alignment_position = self.alignment_block.get_alignment_position(emits)
     # Feed alignment_position to decoder_block_stack.
-    post_alignment_constants = constants | {
+    post_alignment_constants = constants | {  # pyrefly: ignore[unsupported-operation]
         ALIGNMENT_POSITION: alignment_position.values
     }
     outputs, decoder_block_stack_state = self.decoder_block_stack.step(
@@ -1675,7 +1675,7 @@ class VATDecoder(sl.Emitting, PreprocessConstants):
       self, input_spec: tf.TensorSpec, constants: sl.Constants = None
   ) -> sl.EmitSpecs:
     # We emit AttentionEmits with soft alignment position.
-    source = constants[self.config.source_name]
+    source = constants[self.config.source_name]  # pyrefly: ignore[unsupported-operation]
     prenet_output_spec = self.prenet.get_output_spec(input_spec, constants)
     return sl.AttentionEmits(
         sl.Sequence(

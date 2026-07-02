@@ -105,7 +105,7 @@ class LayerNormalization(types.PreservesShape, types.Stateless):
     self.build(x.values.shape)
     # TODO(rryan): Investigate precision of Keras LayerNormalization. It
     # requires dropping layer/step equivalence tests to to 1e-5 tolerance.
-    values = self._layer(x.values, training=training)
+    values = self._layer(x.values, training=training)  # pyrefly: ignore[not-callable]
     return types.Sequence(values, x.mask).mask_invalid()
 
 
@@ -139,8 +139,8 @@ class RMSNormalization(types.PreservesShape, types.Stateless):
     if self._built:
       return
     with self.name_scope:
-      self._axis = _validate_and_normalize_axes(self._axis, input_shape)
-      param_shape = [input_shape[dim] for dim in self._axis]
+      self._axis = _validate_and_normalize_axes(self._axis, input_shape)  # pyrefly: ignore[bad-argument-type, bad-assignment]
+      param_shape = [input_shape[dim] for dim in self._axis]  # pyrefly: ignore[not-iterable]
 
       if self._should_scale:
         self.scale = tf.Variable(
@@ -179,7 +179,7 @@ class RMSNormalization(types.PreservesShape, types.Stateless):
         # Broadcasting only necessary for norm when the axis is not just
         # the last dimension
         broadcast_shape = [1] * values.shape.rank
-        for dim in self._axis:
+        for dim in self._axis:  # pyrefly: ignore[not-iterable]
           broadcast_shape[dim] = values.shape.dims[dim].value
         scale = tf.reshape(scale, broadcast_shape)
 
@@ -278,7 +278,7 @@ class _SequenceBatchNormalization(tf.keras.layers.Layer):
 
     for idx, x in enumerate(self.axis):
       if x < 0:
-        self.axis[idx] = ndims + x
+        self.axis[idx] = ndims + x  # pyrefly: ignore[unsupported-operation]
 
     # Validate axes
     for x in self.axis:
@@ -493,12 +493,12 @@ class _SequenceBatchNormalization(tf.keras.layers.Layer):
     # Compute the axes along which to reduce the mean / variance
     input_shape = inputs.shape
     ndims = len(input_shape)
-    reduction_axes = [i for i in range(ndims) if i not in self.axis]
+    reduction_axes = [i for i in range(ndims) if i not in self.axis]  # pyrefly: ignore[not-iterable]
 
     # Broadcasting only necessary for single-axis batch norm where the axis is
     # not the last dimension
     broadcast_shape = [1] * ndims
-    broadcast_shape[self.axis[0]] = input_shape.dims[self.axis[0]].value
+    broadcast_shape[self.axis[0]] = input_shape.dims[self.axis[0]].value  # pyrefly: ignore[bad-index]
 
     def _broadcast(v):
       if (
@@ -518,7 +518,7 @@ class _SequenceBatchNormalization(tf.keras.layers.Layer):
     else:
       # Some of the computations here are not necessary when training==False
       # but not a constant. However, this makes the code simpler.
-      keep_dims = len(self.axis) > 1
+      keep_dims = len(self.axis) > 1  # pyrefly: ignore[bad-argument-type]
       mean, variance = self._moments(
           tf.cast(inputs, self._param_dtype),
           expanded_mask,
@@ -736,7 +736,7 @@ class BatchNormalization(types.PreservesShape, types.Stateless):
   ) -> types.Sequence:
     self.build(x.values.shape)
     # _SequenceBatchNormalization masks the output.
-    values = self._layer((x.values, x.mask), training=training)
+    values = self._layer((x.values, x.mask), training=training)  # pyrefly: ignore[not-callable]
     return types.Sequence(values, x.mask)
 
 
@@ -852,7 +852,7 @@ class _SequenceInstanceNormalization(tf.keras.layers.Layer):
 
     for idx, x in enumerate(self.axis):
       if x < 0:
-        self.axis[idx] = ndims + x
+        self.axis[idx] = ndims + x  # pyrefly: ignore[unsupported-operation]
 
     # Validate axes
     for x in self.axis:
@@ -933,12 +933,12 @@ class _SequenceInstanceNormalization(tf.keras.layers.Layer):
     input_shape = inputs.shape
     ndims = len(input_shape)
     # Don't reduce over batch or axis dimensions.
-    reduction_axes = [i for i in range(1, ndims) if i not in self.axis]
+    reduction_axes = [i for i in range(1, ndims) if i not in self.axis]  # pyrefly: ignore[not-iterable]
 
     # Broadcasting only necessary for single-axis instance norm where the axis
     # is not the last dimension
     broadcast_shape = [1] * ndims
-    broadcast_shape[self.axis[0]] = input_shape.dims[self.axis[0]].value
+    broadcast_shape[self.axis[0]] = input_shape.dims[self.axis[0]].value  # pyrefly: ignore[bad-index]
 
     def _broadcast(v):
       if (
@@ -1071,7 +1071,7 @@ class InstanceNormalization(types.PreservesShape, types.Stateless):
   def build(self, input_shape: tf.TensorShape):
     if self._layer is None:
       self._layer_kwargs['axis'] = _validate_and_normalize_axes(
-          self._layer_kwargs['axis'], input_shape
+          self._layer_kwargs['axis'], input_shape  # pyrefly: ignore[bad-argument-type]
       )
       with self.name_scope as name_scope:
         self._layer = _SequenceInstanceNormalization(
@@ -1104,7 +1104,7 @@ class InstanceNormalization(types.PreservesShape, types.Stateless):
   ) -> types.Sequence:
     self.build(x.values.shape)
     # _SequenceInstanceNormalization masks the output.
-    values = self._layer((x.values, x.mask), training=training)
+    values = self._layer((x.values, x.mask), training=training)  # pyrefly: ignore[not-callable]
     return types.Sequence(values, x.mask)
 
 

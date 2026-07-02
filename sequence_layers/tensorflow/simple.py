@@ -595,7 +595,7 @@ class Slice(types.Stateless):
 
   def _validate_slice_for_input_shape(self, input_shape: tf.TensorShape):
     # None (tf.newaxis) dimensions are expansions.
-    non_none_dimensions = sum(1 for s in self._slice if s is not None)
+    non_none_dimensions = sum(1 for s in self._slice if s is not None)  # pyrefly: ignore[not-iterable]
     if non_none_dimensions != input_shape.rank:
       raise ValueError(
           'Slice has wrong size for input: input_shape=%s slice=%s'
@@ -620,7 +620,7 @@ class Slice(types.Stateless):
     # - int: Remove the current input dimension.
     # - slice: Compute the output dimension size using slice.indices.
     # - None (tf.newaxis): Add a dimension.
-    for the_slice in self._slice:
+    for the_slice in self._slice:  # pyrefly: ignore[not-iterable]
       if isinstance(the_slice, slice):
         # Use slice.indices(dim_size) to figure out the new length of the
         # dimension.
@@ -649,7 +649,7 @@ class Slice(types.Stateless):
       constants: Optional[types.Constants] = None,
   ) -> types.Sequence:
     # Slice the batch and time dimensions with [:, :].
-    full_slice = (
+    full_slice = (  # pyrefly: ignore[unsupported-operation]
         slice(None, None, None),
         slice(None, None, None),
     ) + self._slice
@@ -1159,9 +1159,9 @@ class Snake(types.StatelessPointwise):
     del initial_state
     self._build(x.channel_shape)
 
-    alpha = tf.math.exp(self._alpha[tf.newaxis, tf.newaxis, ...])
+    alpha = tf.math.exp(self._alpha[tf.newaxis, tf.newaxis, ...])  # pyrefly: ignore[unsupported-operation]
     if self._separate_beta:
-      beta = tf.math.exp(self._beta[tf.newaxis, tf.newaxis, ...])
+      beta = tf.math.exp(self._beta[tf.newaxis, tf.newaxis, ...])  # pyrefly: ignore[unsupported-operation]
     else:
       beta = alpha
 

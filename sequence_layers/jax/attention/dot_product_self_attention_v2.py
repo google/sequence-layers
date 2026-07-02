@@ -138,7 +138,7 @@ class DotProductSelfAttentionV2(types.Emitting):
 
   def setup(self) -> None:
     common.validate_heads(
-        self.config.num_heads, self.config.units_per_head, self.name
+        self.config.num_heads, self.config.units_per_head, self.name  # pyrefly: ignore[bad-argument-type]
     )
     num_kv_heads = self.config.num_kv_heads or self.config.num_heads
     self.input_projection = self.config.input_projection.make(
@@ -147,7 +147,7 @@ class DotProductSelfAttentionV2(types.Emitting):
         units_per_head=self.config.units_per_head,
         use_bias=self.config.use_bias,
         precision=self.config.precision,
-        compute_dtype=self.config.compute_dtype,
+        compute_dtype=self.config.compute_dtype,  # pyrefly: ignore[bad-argument-type]
         param_dtype=self.config.param_dtype,
     )
     nn.share_scope(self, self.input_projection)

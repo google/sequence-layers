@@ -131,7 +131,7 @@ class Sequence(Generic[ValuesT, MaskT]):
       cls, values: ValuesT, lengths: np.ndarray, is_masked: bool = False
   ) -> 'Sequence':
     """Returns a Sequence for values, with masking information from lengths."""
-    values = np.asarray(values)
+    values = np.asarray(values)  # pyrefly: ignore[bad-assignment]
     mask = sequence_mask(lengths, maxlen=values.shape[1])
     return MaskedSequence(values, mask) if is_masked else Sequence(values, mask)
 
@@ -316,4 +316,4 @@ def mask_invalid(sequence: Sequence, mask_value: Any = None) -> 'Sequence':
 
 
 # Defined outside to avoid circular dependency.
-Sequence.mask_invalid = mask_invalid
+Sequence.mask_invalid = mask_invalid  # pyrefly: ignore[bad-assignment]

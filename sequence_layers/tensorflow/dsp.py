@@ -160,7 +160,7 @@ class FFTBase(types.Stateless):
       name: An optional name for this layer.
     """
     super().__init__(name=name)
-    _validate(fft_length, padding)
+    _validate(fft_length, padding)  # pyrefly: ignore[bad-argument-type]
     self._fft_length = fft_length
     self._padding = padding
 
