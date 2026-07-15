@@ -117,6 +117,10 @@ scenarios (or a **Full Port** combining them):
     class should call `self.verify_contract(l, x, training=False)` to verify the
     SequenceLayer Contract (layer-step equivalence, padding invariance, batching
     invariance).
+7.  **`conftest.py` collection gating**: During incremental porting,
+    `mlx/conftest.py` excludes unported test files from `pytest` collection via
+    an `_UNPORTED_TESTS` set. When porting a module, remove its `*_test.py` from
+    the set. Delete `conftest.py` when the set is empty.
 
 ### ModuleSpec
 
