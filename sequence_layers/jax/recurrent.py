@@ -29,6 +29,8 @@ from sequence_layers.jax import utils
 
 __all__ = (
     # go/keep-sorted start
+    'CumulativeAverageAcrossTime',
+    'CumulativeSumAcrossTime',
     'LSTM',
     'RGLRU',
     # go/keep-sorted end
@@ -679,3 +681,160 @@ class RGLRU(types.SequenceLayer):
     h = jnp.zeros((batch_size, self.config.units), dtype=jnp.float32)
     start_index = jnp.zeros([batch_size], jnp.int32)
     return h, start_index
+
+
+class CumulativeSumAcrossTime(
+    types.PreservesShape, types.PreservesType, types.SequenceLayer
+):
+  """Cumulative sum across the time dimension."""
+
+  @dataclasses.dataclass(frozen=True)
+  class Config(types.SequenceLayerConfig):
+    """Config for CumulativeSumAcrossTime."""
+
+    name: str | None = None
+
+    def make(self) -> 'CumulativeSumAcrossTime':
+      return CumulativeSumAcrossTime(self, name=self.name)
+
+  config: Config
+
+  @property
+  def receptive_field_per_step(self) -> dict[int, types.ReceptiveField]:
+    return {0: (-np.inf, 0)}
+
+  @types.check_layer
+  def layer(
+      self,
+      x: types.Sequence,
+      *,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> types.Sequence:
+    del training, constants
+    x_valid = x.mask_invalid(0.0)
+    values = jnp.cumsum(x_valid.values, axis=1)
+    return types.Sequence(values, x.mask)
+
+  def get_initial_state(
+      self,
+      batch_size: int,
+      input_spec: types.ChannelSpec,
+      *,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> types.State:
+    del training, constants
+    return jnp.zeros((batch_size,) + input_spec.shape, dtype=input_spec.dtype)
+
+  @types.check_step
+  def step(
+      self,
+      x: types.Sequence,
+      state: types.State,
+      *,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> tuple[types.Sequence, types.State]:
+    del training, constants
+    running_sum = state
+    x_valid = x.mask_invalid(0.0)
+    running_sum_expanded = jnp.expand_dims(running_sum, axis=1)
+    cumsum_x = jnp.cumsum(x_valid.values, axis=1)
+    values = cumsum_x + running_sum_expanded
+    new_running_sum = values[:, -1, ...]
+    return types.Sequence(values, x.mask), new_running_sum
+
+
+def _div_no_nan(x: jax.Array, y: jax.Array) -> jax.Array:
+  is_zero = y == 0
+  if issubclass(x.dtype.type, jnp.integer):
+    return jnp.where(is_zero, jnp.zeros_like(x), x // jnp.where(is_zero, 1, y))
+  else:
+    return jnp.where(is_zero, jnp.zeros_like(x), x) / jnp.where(is_zero, 1.0, y)
+
+
+class CumulativeAverageAcrossTime(
+    types.PreservesShape, types.PreservesType, types.SequenceLayer
+):
+  """Cumulative average across the time dimension."""
+
+  @dataclasses.dataclass(frozen=True)
+  class Config(types.SequenceLayerConfig):
+    """Config for CumulativeAverageAcrossTime."""
+
+    name: str | None = None
+
+    def make(self) -> 'CumulativeAverageAcrossTime':
+      return CumulativeAverageAcrossTime(self, name=self.name)
+
+  config: Config
+
+  @property
+  def receptive_field_per_step(self) -> dict[int, types.ReceptiveField]:
+    return {0: (-np.inf, 0)}
+
+  @types.check_layer
+  def layer(
+      self,
+      x: types.Sequence,
+      *,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> types.Sequence:
+    del training, constants
+    x_valid = x.mask_invalid(0.0)
+    cumsum_x = jnp.cumsum(x_valid.values, axis=1)
+    cumcount_x = jnp.cumsum(x.mask.astype(jnp.int32), axis=1)
+    cumcount_expanded = jnp.expand_dims(
+        cumcount_x, axis=tuple(range(2, cumsum_x.ndim))
+    )
+    values = _div_no_nan(cumsum_x, cumcount_expanded)
+    return types.Sequence(values, x.mask)
+
+  def get_initial_state(
+      self,
+      batch_size: int,
+      input_spec: types.ChannelSpec,
+      *,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> types.State:
+    del training, constants
+    running_sum = jnp.zeros(
+        (batch_size,) + input_spec.shape, dtype=input_spec.dtype
+    )
+    running_count = jnp.zeros((batch_size,), dtype=jnp.int32)
+    return running_sum, running_count
+
+  @types.check_step
+  def step(
+      self,
+      x: types.Sequence,
+      state: types.State,
+      *,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> tuple[types.Sequence, types.State]:
+    del training, constants
+    running_sum, running_count = state
+
+    x_valid = x.mask_invalid(0.0)
+    cumsum_x = jnp.cumsum(x_valid.values, axis=1)
+    cumcount_x = jnp.cumsum(x.mask.astype(jnp.int32), axis=1)
+
+    running_sum_expanded = jnp.expand_dims(running_sum, axis=1)
+    total_sum = cumsum_x + running_sum_expanded
+
+    running_count_expanded = jnp.expand_dims(running_count, axis=1)
+    total_count = cumcount_x + running_count_expanded
+
+    total_count_expanded = jnp.expand_dims(
+        total_count, axis=tuple(range(2, total_sum.ndim))
+    )
+    values = _div_no_nan(total_sum, total_count_expanded)
+
+    new_running_sum = total_sum[:, -1, ...]
+    new_running_count = total_count[:, -1]
+
+    return types.Sequence(values, x.mask), (new_running_sum, new_running_count)

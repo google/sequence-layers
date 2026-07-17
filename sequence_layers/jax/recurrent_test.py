@@ -269,5 +269,131 @@ class RGLRUTest(test_utils.SequenceLayerTest):
       self.assertAllClose(y, y_expected)
 
 
+class CumulativeSumAcrossTimeTest(test_utils.SequenceLayerTest):
+
+  def test_cumsum(self):
+    key = jax.random.PRNGKey(1234)
+    l = recurrent.CumulativeSumAcrossTime.Config(name='cumsum').make()
+
+    batch_size, channels = 2, 3
+    x = test_utils.random_sequence(batch_size, 1, channels)
+    l = self.init_and_bind_layer(key, l, x)
+
+    self.assertTrue(l.supports_step)
+    self.assertEqual(l.block_size, 1)
+    self.assertEqual(l.output_ratio, 1)
+    self.assertEqual(l.input_latency, 0)
+    self.assertEqual(l.output_latency, 0)
+    self.assertEqual(l.name, 'cumsum')
+
+    self.assertEmpty(l.variables)
+
+    for time in range(8, 11):
+      x = test_utils.random_sequence(
+          batch_size, time, channels, random_mask=True
+      )
+      self.verify_contract(l, x, training=False)
+
+  @parameterized.parameters(jnp.float32, jnp.bfloat16)
+  def test_correctness(self, dtype):
+    key = jax.random.PRNGKey(1234)
+    l = recurrent.CumulativeSumAcrossTime.Config().make()
+
+    values = jnp.array(
+        [
+            [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0], [7.0, 8.0]],
+            [[2.0, 3.0], [4.0, 5.0], [6.0, 7.0], [8.0, 9.0]],
+        ],
+        dtype=dtype,
+    )
+    mask = jnp.array([
+        [True, True, False, True],
+        [True, False, True, True],
+    ])
+    x = types.Sequence(values, mask)
+    l = self.init_and_bind_layer(key, l, x)
+
+    y = l(x, training=False)
+
+    # Expected values with explicit 0.0 at invalid timesteps.
+    expected_values = jnp.array(
+        [
+            [[1.0, 2.0], [4.0, 6.0], [0.0, 0.0], [11.0, 14.0]],
+            [[2.0, 3.0], [0.0, 0.0], [8.0, 10.0], [16.0, 19.0]],
+        ],
+        dtype=dtype,
+    )
+
+    expected_y = types.Sequence(expected_values, mask)
+    self.assertSequencesClose(y, expected_y)
+
+
+class CumulativeAverageAcrossTimeTest(test_utils.SequenceLayerTest):
+
+  def test_cumavg(self):
+    key = jax.random.PRNGKey(1234)
+    l = recurrent.CumulativeAverageAcrossTime.Config(name='cumavg').make()
+
+    batch_size, channels = 2, 3
+    x = test_utils.random_sequence(batch_size, 1, channels)
+    l = self.init_and_bind_layer(key, l, x)
+
+    self.assertTrue(l.supports_step)
+    self.assertEqual(l.block_size, 1)
+    self.assertEqual(l.output_ratio, 1)
+    self.assertEqual(l.input_latency, 0)
+    self.assertEqual(l.output_latency, 0)
+    self.assertEqual(l.name, 'cumavg')
+
+    self.assertEmpty(l.variables)
+
+    for time in range(8, 11):
+      x = test_utils.random_sequence(
+          batch_size, time, channels, random_mask=True
+      )
+      self.verify_contract(l, x, training=False)
+
+  @parameterized.parameters(jnp.float32, jnp.bfloat16, jnp.int32)
+  def test_correctness(self, dtype):
+    key = jax.random.PRNGKey(1234)
+    l = recurrent.CumulativeAverageAcrossTime.Config().make()
+
+    values = jnp.array(
+        [
+            [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0], [7.0, 8.0]],
+            [[2.0, 3.0], [4.0, 5.0], [6.0, 7.0], [8.0, 9.0]],
+        ],
+        dtype=dtype,
+    )
+    mask = jnp.array([
+        [True, True, False, True],
+        [True, False, True, True],
+    ])
+    x = types.Sequence(values, mask)
+    l = self.init_and_bind_layer(key, l, x)
+
+    y = l(x, training=False)
+
+    if jnp.issubdtype(dtype, jnp.integer):
+      expected_values = jnp.array(
+          [
+              [[1, 2], [2, 3], [0, 0], [11 // 3, 14 // 3]],
+              [[2, 3], [0, 0], [4, 5], [16 // 3, 19 // 3]],
+          ],
+          dtype=dtype,
+      )
+    else:
+      expected_values = jnp.array(
+          [
+              [[1.0, 2.0], [2.0, 3.0], [0.0, 0.0], [11.0 / 3.0, 14.0 / 3.0]],
+              [[2.0, 3.0], [0.0, 0.0], [4.0, 5.0], [16.0 / 3.0, 19.0 / 3.0]],
+          ],
+          dtype=dtype,
+      )
+
+    expected_y = types.Sequence(expected_values, mask)
+    self.assertSequencesClose(y, expected_y)
+
+
 if __name__ == '__main__':
   test_utils.main()
