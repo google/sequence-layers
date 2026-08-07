@@ -228,6 +228,48 @@ class Signature:
   tf_postprocessor: Callable[..., Any] | None = None
 
 
+def prepare_flat_signature(
+    signature: Signature,
+) -> tuple[Callable[..., Any], dict[str, Any], typing.PyTree[str]]:
+  """Returns a flat JAX wrapped function, flat input signature, and polymorphic shapes.
+
+  This transforms a conventional JAX function, which expects nested PyTrees and
+  Sequence object, into a "flat function" that takes a single flat dictionary.
+  The wrapper automatically repacks the flat dictionary back into the required
+  nested structures before calling the original function, and then recursively
+  flattens the returned outputs back into a dictionary of array components.
+
+  Args:
+    signature: The `Signature` object to wrap.
+
+  Returns:
+    fn_wrapper: The adapted flat JAX function. It expects the model parameters
+      as its first argument, and `args` (a flat dictionary of arrays) as its
+      second parameter.
+    input_signature_flat: A flat dictionary containing the `tf.TensorSpec`s
+      defining the expected inputs required by `fn_wrapper`.
+    input_polymorphic_shape: A nested PyTree defining the polymorphic shape
+      constraints in jax2tf syntax (e.g. for dynamic batch/time dimensions).
+  """
+  input_kwargs = _tree_to_tf_sequence(signature.input_kwargs)
+  input_signature = _tree_to_input_signature(
+      input_kwargs,
+      unknown_batch=signature.unknown_batch,
+      unknown_time=signature.unknown_time,
+  )
+  input_signature_flat = _tree_to_flat_dict(input_signature)
+  input_polymorphic_shape = _tf_spec_to_polymorphic_shape(input_signature_flat)
+
+  def fn_wrapper(params, args, fn=signature.fn, input_kwargs=input_kwargs):
+    args = _result_dict_to_tree(args, input_kwargs)
+    args = _tree_from_tf_sequence(args)
+    result = fn(params, **args)
+    result = _tree_to_tf_sequence(result)
+    return _tree_to_flat_dict(result)
+
+  return fn_wrapper, input_signature_flat, input_polymorphic_shape
+
+
 def export_to_tf_saved_model(
     params: typing.PyTree[jax.Array],
     signatures: Mapping[str, Signature],
@@ -246,23 +288,9 @@ def export_to_tf_saved_model(
   polymorphic_shapes = {}
 
   for key, signature in signatures.items():
-    input_kwargs = _tree_to_tf_sequence(signature.input_kwargs)
-    input_signature = _tree_to_input_signature(
-        input_kwargs,
-        unknown_batch=signature.unknown_batch,
-        unknown_time=signature.unknown_time,
+    fn_wrapper, input_signature_flat, input_polymorphic_shape = (
+        prepare_flat_signature(signature)
     )
-    input_signature_flat = _tree_to_flat_dict(input_signature)
-    input_polymorphic_shape = _tf_spec_to_polymorphic_shape(
-        input_signature_flat
-    )
-
-    def fn_wrapper(params, args, fn=signature.fn, input_kwargs=input_kwargs):
-      args = _result_dict_to_tree(args, input_kwargs)
-      args = _tree_from_tf_sequence(args)
-      result = fn(params, **args)
-      result = _tree_to_tf_sequence(result)
-      return _tree_to_flat_dict(result)
 
     functions[key] = fn_wrapper
     polymorphic_shapes[key] = input_polymorphic_shape
