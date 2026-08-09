@@ -19,7 +19,9 @@ import flax
 import flax.linen as nn
 import jax
 import jax.numpy as jnp
+import numpy as np
 from sequence_layers.jax import dense
+from sequence_layers.jax import normalization
 from sequence_layers.jax import test_utils
 from sequence_layers.jax import types
 
@@ -139,6 +141,26 @@ class DenseTest(test_utils.SequenceLayerTest):
                 )
             )
         },
+    )
+
+  def test_kernel_constraint(self):
+    key = jax.random.PRNGKey(1234)
+    constraint_config = normalization.L2WeightNormalization.Config(
+        scale_init=nn.initializers.constant(2.0)
+    )
+    l = dense.Dense.Config(
+        3,
+        kernel_constraint=constraint_config,
+        name='dense_constrained',
+    ).make()
+    x = test_utils.random_sequence(2, 5, 4)
+    l = self.init_and_bind_layer(key, l, x)
+
+    variables = flax.core.meta.unbox(l.variables)
+    self.assertIn('kernel_constraint', variables['params'])
+    self.assertIn('scale', variables['params']['kernel_constraint'])
+    np.testing.assert_allclose(
+        variables['params']['kernel_constraint']['scale'], [2.0, 2.0, 2.0]
     )
 
 

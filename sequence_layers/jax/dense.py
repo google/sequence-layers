@@ -21,9 +21,9 @@ import flax.linen as nn
 import jax
 import jax.numpy as jnp
 from sequence_layers.jax import meta
+from sequence_layers.jax import normalization
 from sequence_layers.jax import types
 from sequence_layers.jax import utils
-
 
 __all__ = (
     # go/keep-sorted start
@@ -55,6 +55,8 @@ class Dense(types.Stateless, utils.EinsumCommon):
     precision: nn.linear.PrecisionLike = None
     # Initializer for the kernel.
     kernel_init: nn.initializers.Initializer = nn.linear.default_kernel_init
+    # Optional weight constraint to apply to the kernel.
+    kernel_constraint: normalization.WeightNormalization.Config | None = None
     # Optional sharding for the kernel. Any axes that are present in the input
     # spec are marked as FANIN.
     kernel_sharding: types.Sharding | None = None
@@ -74,6 +76,10 @@ class Dense(types.Stateless, utils.EinsumCommon):
       return Dense(self, name=self.name)
 
   config: Config
+
+  def setup(self):
+    if self.config.kernel_constraint:
+      self.kernel_constraint = self.config.kernel_constraint.make()
 
   @nn.nowrap
   def get_output_dtype(
@@ -129,6 +135,10 @@ class Dense(types.Stateless, utils.EinsumCommon):
         param_dtype=self.config.param_dtype,
         precision=self.config.precision,
         kernel_init=self.config.kernel_init,
+        kernel_constraint=self.kernel_constraint
+        if self.config.kernel_constraint
+        else None,
+        training=training,
         kernel_sharding=self.config.kernel_sharding,
         bias_init=self.config.bias_init,
         bias_sharding=self.config.bias_sharding,
@@ -254,6 +264,7 @@ class DenseShaped(types.Stateless, utils.EinsumCommon):
         equation,
         kernel_shape,
         bias_shape=output_kernel_shape if self.config.use_bias else None,
+        training=training,
         activation=self.config.activation,
         compute_dtype=self.config.compute_dtype,
         param_dtype=self.config.param_dtype,
@@ -464,6 +475,7 @@ class EinsumDense(types.Stateless, utils.EinsumCommon):
         self.config.equation,
         kernel_shape,
         bias_shape,
+        training=training,
         activation=self.config.activation,
         compute_dtype=self.config.compute_dtype,
         param_dtype=self.config.param_dtype,

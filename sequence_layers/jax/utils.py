@@ -748,11 +748,13 @@ class EinsumCommon(Protocol):
       equation: str,
       kernel_shape: types.ShapeLike,
       bias_shape: types.ShapeLike | None,
+      training: bool,
       activation: Callable[[jax.Array], jax.Array] | None = None,
       compute_dtype: types.DType | None = None,
       param_dtype: types.DType = jnp.float32,
       precision: nn.linear.PrecisionLike = None,
       kernel_init: nn.initializers.Initializer = nn.linear.default_kernel_init,
+      kernel_constraint: nn.Module | None = None,
       kernel_sharding: types.Sharding | None = None,
       bias_init: nn.initializers.Initializer = nn.initializers.zeros_init(),
       bias_sharding: types.Sharding | None = None,
@@ -780,6 +782,8 @@ class EinsumCommon(Protocol):
       )
     else:
       kernel = self.param('kernel', kernel_init, kernel_shape, param_dtype)  # pyrefly: ignore[bad-argument-type]
+    if kernel_constraint is not None:
+      kernel = kernel_constraint(kernel, training=training)
     if bias_shape is not None:
       bias_init = shard_initializer(bias_init, bias_sharding)
       bias = self.param('bias', bias_init, bias_shape, param_dtype)  # pyrefly: ignore[bad-argument-type]
@@ -875,6 +879,7 @@ class FlaxEinsumDense(nn.Module, EinsumCommon):
         self.equation,
         kernel_shape,
         bias_shape,
+        training=False,  # Unclear what to pass here.
         activation=self.activation,
         compute_dtype=self.compute_dtype,
         param_dtype=self.param_dtype,
@@ -2233,6 +2238,7 @@ def layer_with_emits_spec(
       values_spec,
       types.ShapeDType(values_spec.shape[:2], dtype=types.MASK_DTYPE),
   )
+
   def layer_fn(
       layer: types.SequenceLayer,
       x: types.Sequence,
