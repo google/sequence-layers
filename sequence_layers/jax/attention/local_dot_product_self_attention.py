@@ -52,6 +52,12 @@ class LocalDotProductSelfAttention(types.Emitting):
     ) = None
     # The dropout rate for the attention probabilities.
     attention_probabilities_dropout_rate: float = 0.0
+    # If set, used to construct the attention probabilities dropout layer
+    # instead of the built-in fields above. Allows downstream layers to
+    # inject custom dropout variants (e.g., distance-aware dropout).
+    experimental_attention_probabilities_dropout_config: (
+        simple.Dropout.Config | None
+    ) = None
     # Whether to broadcast the dropout across the query time dimension as is
     # done in T5.
     broadcast_dropout_across_queries: bool = False
@@ -302,11 +308,19 @@ class LocalDotProductSelfAttention(types.Emitting):
       broadcast_dims = (2,)
     else:
       broadcast_dims = ()
-    self._attention_probabilities_dropout = simple.Dropout.Config(
-        self.config.attention_probabilities_dropout_rate,
-        broadcast_dims=broadcast_dims,
-        name='attention_probabilities_dropout',
-    ).make()
+    if (
+        self.config.experimental_attention_probabilities_dropout_config
+        is not None
+    ):
+      self._attention_probabilities_dropout = (
+          self.config.experimental_attention_probabilities_dropout_config.make()
+      )
+    else:
+      self._attention_probabilities_dropout = simple.Dropout.Config(
+          rate=self.config.attention_probabilities_dropout_rate,
+          broadcast_dims=broadcast_dims,
+          name='attention_probabilities_dropout',
+      ).make()
 
     self.relative_position_embedding = (
         self.config.relative_position_embedding.make()
