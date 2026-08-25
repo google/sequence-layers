@@ -378,7 +378,7 @@ class SequenceDense(types.SequenceLayer):
         self.config.kernel_init,
         self.config.kernel_sharding,
         projectable=True,
-        axes_types=(meta.AxisType.FANIN, meta.AxisType.FANIN, None),
+        axes_types=(meta.AxisType.CHANNEL, meta.AxisType.FANIN, None),
     )
     kernel = self.param(
         'kernel', kernel_init, kernel_shape, self.config.param_dtype
