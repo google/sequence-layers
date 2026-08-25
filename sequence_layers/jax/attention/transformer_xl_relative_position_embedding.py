@@ -45,6 +45,7 @@ class TransformerXLRelativePositionEmbedding(common.RelativePositionEmbedding):
     pos_proj_sharding: types.Sharding | None = None
     param_dtype: types.DType = jnp.float32
     einsum_factory: types.EinsumFactoryT | None = None
+    quantization_provider: types.QuantizationProviderT | None = None
 
     def make(self) -> 'TransformerXLRelativePositionEmbedding':
       return TransformerXLRelativePositionEmbedding(self)
@@ -63,6 +64,7 @@ class TransformerXLRelativePositionEmbedding(common.RelativePositionEmbedding):
         ),
         param_dtype=self.config.param_dtype,
         einsum_factory=self.config.einsum_factory,
+        quantization_provider=self.config.quantization_provider,
         name='pos_proj',
     )
     if self.config.use_bias:
