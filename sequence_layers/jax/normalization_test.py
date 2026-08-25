@@ -592,10 +592,10 @@ class GroupNormalizationTest(test_utils.SequenceLayerTest):
     expanded_mask = types.Sequence(y_grouped, x.mask).expanded_mask()
 
     # Check each group is mean zero and unit variance.
-    mean = np.mean(
+    mean = np.mean(  # pyrefly: ignore[no-matching-overload]
         y_grouped, axis=reduction_dims, keepdims=True, where=expanded_mask
     )
-    var = np.var(
+    var = np.var(  # pyrefly: ignore[no-matching-overload]
         y_grouped, axis=reduction_dims, keepdims=True, where=expanded_mask
     )
 
