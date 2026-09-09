@@ -623,15 +623,15 @@ def _gradient_receptive_field(
   x_real_fn = lambda x_: types.Sequence(x_ + 1j * jnp.imag(x.values), x.mask)
   x_imag_fn = lambda x_: types.Sequence(jnp.real(x.values) + 1j * x_, x.mask)
   jac_fn_real_y = functools.partial(
-      fn, x_fn=lambda x_: types.Sequence(x_, x.mask), y_fn=jnp.real
+      fn, x_fn=lambda x_: types.Sequence(x_, x.mask), y_fn=jnp.real  # pyrefly: ignore[bad-argument-type]
   )
   jac_fn_imag_y = functools.partial(
-      fn, x_fn=lambda x_: types.Sequence(x_, x.mask), y_fn=jnp.real
+      fn, x_fn=lambda x_: types.Sequence(x_, x.mask), y_fn=jnp.real  # pyrefly: ignore[bad-argument-type]
   )
-  jac_fn_real_x_real_y = functools.partial(fn, x_fn=x_real_fn, y_fn=jnp.real)
-  jac_fn_imag_x_real_y = functools.partial(fn, x_fn=x_imag_fn, y_fn=jnp.real)
-  jac_fn_real_x_imag_y = functools.partial(fn, x_fn=x_real_fn, y_fn=jnp.imag)
-  jac_fn_imag_x_imag_y = functools.partial(fn, x_fn=x_imag_fn, y_fn=jnp.imag)
+  jac_fn_real_x_real_y = functools.partial(fn, x_fn=x_real_fn, y_fn=jnp.real)  # pyrefly: ignore[bad-argument-type]
+  jac_fn_imag_x_real_y = functools.partial(fn, x_fn=x_imag_fn, y_fn=jnp.real)  # pyrefly: ignore[bad-argument-type]
+  jac_fn_real_x_imag_y = functools.partial(fn, x_fn=x_real_fn, y_fn=jnp.imag)  # pyrefly: ignore[bad-argument-type]
+  jac_fn_imag_x_imag_y = functools.partial(fn, x_fn=x_imag_fn, y_fn=jnp.imag)  # pyrefly: ignore[bad-argument-type]
 
   x_dtype = x.values.dtype
   y_dtype = l.get_output_dtype(x_dtype)
