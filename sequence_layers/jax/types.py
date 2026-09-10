@@ -266,8 +266,9 @@ class Sequence(
     mask_arraylike = isinstance(self.mask, ARRAY_LIKE_TYPES)
 
     # NOTE: We can't have `tuple` in the bad types, as e.g. PartitionSpec
-    #   inherits from it.
-    bad_types = (int, list, set, Sequence, MaskedSequence)
+    #   inherits from it. We can't have `int` because `bool` inherits from `int`
+    #   and JAX passes booleans during pytree unflattening passes.
+    bad_types = (list, set, Sequence, MaskedSequence)
     if isinstance(self.values, bad_types) or isinstance(self.mask, bad_types):
       raise jaxtyping.TypeCheckError(
           'Sequence values and mask must be array-like. Got values:'

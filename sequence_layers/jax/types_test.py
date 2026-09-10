@@ -71,6 +71,13 @@ class SequenceTest(test_utils.SequenceLayerTest, types_test_base.SequenceTest):
         types.Sequence(jnp.zeros((2, 3, 5)), jnp.zeros((2, 3), dtype=bool))
     )
 
+    # Allowed: boolean leaves (e.g. from JAX pytree unflattening passes).
+    types.Sequence(True, False)
+    jax.tree.map(
+        lambda _: True,
+        types.Sequence(jnp.zeros((2, 3, 5)), jnp.zeros((2, 3), dtype=bool)),
+    )
+
     # Disallowed: Only one ShapeDType.
     with self.assertRaises(jaxtyping.TypeCheckError):
       types.Sequence(jnp.zeros((2, 3, 5)), types.ShapeDType([], jnp.bool_))
