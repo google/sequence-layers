@@ -44,7 +44,7 @@ class T5RelativePositionEmbedding(common.RelativePositionEmbedding):
     max_distance: int = 128
     bias_matrix_init: nn.initializers.Initializer = nn.linear.default_embed_init
     bias_matrix_sharding: types.Sharding | None = None
-    param_dtype: types.DType = jnp.float32
+    param_dtype: types.DType = jnp.float32  # pyrefly: ignore[bad-assignment]
     compute_dtype: types.DType | None = None
 
     def make(self) -> 'T5RelativePositionEmbedding':

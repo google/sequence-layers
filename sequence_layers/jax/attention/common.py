@@ -2143,7 +2143,7 @@ def local_dot_product_attention(
       context_size,
       num_upper=max_past_horizon + max_future_horizon,
       num_lower=0,
-      out_dtype=jnp.bool_,
+      out_dtype=jnp.bool_,  # pyrefly: ignore[bad-argument-type]
   )
 
   # Combine valid timesteps with and.
@@ -2313,7 +2313,7 @@ def self_attention_step_visibility_mask(
         num_lower=0,
         num_upper=max_past_horizon + max_future_horizon,
         out_shape=[1, 1, query_time, key_time],
-        out_dtype=jnp.bool_,
+        out_dtype=jnp.bool_,  # pyrefly: ignore[bad-argument-type]
     )
 
 
@@ -2366,7 +2366,7 @@ def self_attention_layer_visibility_mask(
         # [1, 1, queries_time, keys_time] so it broadcasts across batch size
         # and heads.
         out_shape=[1, 1, time, time],
-        out_dtype=jnp.bool_,
+        out_dtype=jnp.bool_,  # pyrefly: ignore[bad-argument-type]
     )
     utils.assert_is_compatible_with(visibility_mask.shape, [1, 1, time, time])
   else:
@@ -2412,7 +2412,7 @@ def _extract_block_context(
     block_size: int,
     left_context: int,
     right_context: int,
-    padding_val: float | jnp.bool_ = 0.0,
+    padding_val: float | jnp.bool_ = 0.0,  # pyrefly: ignore[not-a-type]
 ) -> jax.Array:
   """Extracts temporal context for every block.
 

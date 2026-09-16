@@ -90,7 +90,7 @@ class BlockwiseDotProductSelfAttention(types.Emitting):
     # The dtype of the layer's computations.
     compute_dtype: types.DType | None = None
     # The dtype of the layer's parameters.
-    param_dtype: types.DType = jnp.float32
+    param_dtype: types.DType = jnp.float32  # pyrefly: ignore[bad-assignment]
 
     # If enabled, the name of the segment IDs in the constants. Only timesteps
     # with the same segment ID will be allowed to attend to each other.

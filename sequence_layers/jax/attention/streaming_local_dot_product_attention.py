@@ -112,7 +112,7 @@ class StreamingLocalDotProductAttention(types.Emitting):
     # The dtype of the layer's computations.
     compute_dtype: types.DType | None = None
     # DType of parameters.
-    param_dtype: types.DType = jnp.float32
+    param_dtype: types.DType = jnp.float32  # pyrefly: ignore[bad-assignment]
     # The number of sink embeddings to include in the key and value.
     # Paper: https://arxiv.org/pdf/2309.17453.pdf.
     num_sink_embeddings: int = 0

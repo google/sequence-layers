@@ -99,7 +99,7 @@ class MultiSourceDotProductAttention(types.Emitting):
     # The dtype of the layer's computations.
     compute_dtype: types.DType | None = None
     # The dtype of the layer's parameters.
-    param_dtype: types.DType = jnp.float32
+    param_dtype: types.DType = jnp.float32  # pyrefly: ignore[bad-assignment]
     # If True, when training in mixed precision (e.g. query and keys in
     # bfloat16), sets logits einsum `preferred_element_dtype` to float32 to
     # accumulate the logits in float32 instead of simply upcasting the output of

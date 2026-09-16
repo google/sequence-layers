@@ -492,7 +492,7 @@ class LocalCausalMaskTest(test_utils.SequenceLayerTest):
         key_time,
         num_lower=num_lower,
         num_upper=num_upper,
-        out_dtype=jnp.bool_,
+        out_dtype=jnp.bool_,  # pyrefly: ignore[bad-argument-type]
         out_shape=(1, query_time, key_time),
     )
 
@@ -1001,7 +1001,7 @@ class LocalDotProductAttentionHelperTest(test_utils.SequenceLayerTest):
         context_size,
         num_upper=max_past_horizon + max_future_horizon,
         num_lower=0,
-        out_dtype=jnp.bool_,
+        out_dtype=jnp.bool_,  # pyrefly: ignore[bad-argument-type]
         out_shape=[1, 1, 1, block_size, context_size],
     )
 

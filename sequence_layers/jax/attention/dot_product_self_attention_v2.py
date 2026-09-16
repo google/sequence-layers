@@ -91,7 +91,7 @@ class DotProductSelfAttentionV2(types.Emitting):
     # The dtype of the layer's computations.
     compute_dtype: types.DType | None = None
     # The dtype of the layer's parameters.
-    param_dtype: types.DType = jnp.float32
+    param_dtype: types.DType = jnp.float32  # pyrefly: ignore[bad-assignment]
 
     # Whether to use an experimental ring buffer implementation for the KV cache
     # updates. This implementation is more compute and memory efficient than the

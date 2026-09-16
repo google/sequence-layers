@@ -598,7 +598,7 @@ class DotProductSelfAttentionTest(test_utils.SequenceLayerTest):
     l = self.init_and_bind_layer(key, l, x)
 
     bf16_params = test_utils.cast_from_to(
-        l.variables, jnp.float32, jnp.bfloat16
+        l.variables, jnp.float32, jnp.bfloat16  # pyrefly: ignore[bad-argument-type]
     )
     l = l.bind(bf16_params)
 
