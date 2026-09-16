@@ -258,7 +258,7 @@ class SerialTest(test_utils.SequenceLayerTest):
     key = jax.random.PRNGKey(1234)
     l = combinators.Serial.Config([
         dense.DenseShaped.Config([7, 11]),
-        simple.Cast.Config(jnp.float16),
+        simple.Cast.Config(jnp.float16),  # pyrefly: ignore[bad-argument-type]
     ]).make()
 
     x = test_utils.random_sequence(2, 3, 5)
@@ -990,11 +990,11 @@ class ResidualTest(test_utils.SequenceLayerTest):
     l = combinators.Residual.Config(
         [
             dense.DenseShaped.Config([7, 11]),
-            simple.Cast.Config(jnp.float16),
+            simple.Cast.Config(jnp.float16),  # pyrefly: ignore[bad-argument-type]
         ],
         shortcut_layers=[
             dense.DenseShaped.Config([7, 11]),
-            simple.Cast.Config(jnp.float16),
+            simple.Cast.Config(jnp.float16),  # pyrefly: ignore[bad-argument-type]
         ],
     ).make()
 
@@ -1297,11 +1297,11 @@ class BidirectionalTest(test_utils.SequenceLayerTest):
     l = combinators.Bidirectional.Config(
         forward=combinators.Serial.Config([
             dense.DenseShaped.Config([7, 11]),
-            simple.Cast.Config(jnp.float16),
+            simple.Cast.Config(jnp.float16),  # pyrefly: ignore[bad-argument-type]
         ]),
         backward=combinators.Serial.Config([
             dense.DenseShaped.Config([7, 11]),
-            simple.Cast.Config(jnp.float16),
+            simple.Cast.Config(jnp.float16),  # pyrefly: ignore[bad-argument-type]
         ]),
     ).make()
 

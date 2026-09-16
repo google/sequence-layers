@@ -205,7 +205,7 @@ class LayerNormalization(types.PreservesType, types.StatelessPointwise):
     scale_init: nn.initializers.Initializer = nn.initializers.ones_init()
     sharding: types.Sharding | None = None
     reductions_in_at_least_fp32: bool = True
-    param_dtype: types.DType = jnp.float32
+    param_dtype: types.DType = jnp.float32  # pyrefly: ignore[bad-assignment]
     # If true, guards against "excess precision" introduced by XLA fusions in
     # the backward pass. Equivalent to --noxla_allow_excess_precision but only
     # for the input to this layer.
@@ -322,7 +322,7 @@ class RMSNormalization(types.PreservesType, types.StatelessPointwise):
     scale_init: nn.initializers.Initializer = nn.initializers.ones_init()
     sharding: types.Sharding | None = None
     reductions_in_at_least_fp32: bool = True
-    param_dtype: types.DType = jnp.float32
+    param_dtype: types.DType = jnp.float32  # pyrefly: ignore[bad-assignment]
     # If true, guards against "excess precision" introduced by XLA fusions in
     # the backward pass. Equivalent to --noxla_allow_excess_precision but only
     # for the input to this layer.
@@ -429,7 +429,7 @@ class BatchNormalization(types.PreservesType, types.StatelessPointwise):
     scale_init: nn.initializers.Initializer = nn.initializers.ones_init()
     sharding: types.Sharding | None = None
     use_fast_variance: bool = True
-    param_dtype: types.DType = jnp.float32
+    param_dtype: types.DType = jnp.float32  # pyrefly: ignore[bad-assignment]
     # If true, guards against "excess precision" introduced by XLA fusions in
     # the backward pass. Equivalent to --noxla_allow_excess_precision but only
     # for the input to this layer.
@@ -663,7 +663,7 @@ class GroupNormalization(types.PreservesType, types.StatelessPointwise):
     bias_init: nn.initializers.Initializer = nn.initializers.zeros_init()
     scale_init: nn.initializers.Initializer = nn.initializers.ones_init()
     sharding: types.Sharding | None = None
-    param_dtype: types.DType = jnp.float32
+    param_dtype: types.DType = jnp.float32  # pyrefly: ignore[bad-assignment]
     # If true, guards against "excess precision" introduced by XLA fusions in
     # the backward pass. Equivalent to --noxla_allow_excess_precision but only
     # for the input to this layer.
@@ -978,7 +978,7 @@ class L2WeightNormalization(WeightNormalization):
     scale_init: nn.initializers.Initializer = nn.initializers.ones_init()
     sharding: types.Sharding | None = None
     reductions_in_at_least_fp32: bool = False
-    param_dtype: types.DType = jnp.float32
+    param_dtype: types.DType = jnp.float32  # pyrefly: ignore[bad-assignment]
     name: str | None = None
 
     def make(self) -> 'L2WeightNormalization':
@@ -1025,7 +1025,7 @@ class SpectralWeightNormalization(WeightNormalization):
     u_init: nn.initializers.Initializer = nn.initializers.normal()
     epsilon: float = 1e-12
     reductions_in_at_least_fp32: bool = False
-    param_dtype: types.DType = jnp.float32
+    param_dtype: types.DType = jnp.float32  # pyrefly: ignore[bad-assignment]
     error_on_non_matrix: bool = False
     collection_name: str = 'batch_stats'
     name: str | None = None

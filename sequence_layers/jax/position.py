@@ -47,7 +47,7 @@ class AddTimingSignal(
     # Channel axes over which the timing signal's entries should vary.
     axes: int | tuple[int, ...] | None = None
     sharding: types.Sharding | None = None
-    param_dtype: types.DType = jnp.float32
+    param_dtype: types.DType = jnp.float32  # pyrefly: ignore[bad-assignment]
     # If true, only advances position counter for valid timesteps. If false, the
     # position is determined by the physical length of the inputs.
     only_advance_position_for_valid_timesteps: bool = True
@@ -392,7 +392,7 @@ class AddPositionEmbedding(
     # Channel axes over which the position embedding's entries should vary.
     axes: int | tuple[int, ...] | None = None
     sharding: types.Sharding | None = None
-    param_dtype: types.DType = jnp.float32
+    param_dtype: types.DType = jnp.float32  # pyrefly: ignore[bad-assignment]
     # By default, initialize embeddings to have a norm of 1.
     embedding_init: nn.initializers.Initializer = nn.linear.default_embed_init
     # If true, only advances position counter for valid timesteps. If false, the

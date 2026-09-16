@@ -89,7 +89,7 @@ class LSTM(types.SequenceLayer):
 
     units: int
     compute_dtype: types.DType | None = None
-    param_dtype: types.DType | None = jnp.float32
+    param_dtype: types.DType | None = jnp.float32  # pyrefly: ignore[bad-assignment]
     precision: nn.linear.PrecisionLike = None
     activation: Callable[[jax.Array], jax.Array] = jax.nn.tanh
     recurrent_activation: Callable[[jax.Array], jax.Array] = jax.nn.sigmoid
@@ -273,7 +273,7 @@ def _rnn_real_param_init(
   def init(
       key: jax.Array,
       shape: types.Shape,
-      dtype: types.DType = jnp.float32,
+      dtype: types.DType = jnp.float32,  # pyrefly: ignore[bad-function-definition]
   ) -> jt.Float[jt.ArrayT, 'e']:  # pyrefly: ignore[unknown-name]
     unif = jax.random.uniform(key, shape=shape)
     # Proportional to area in a ring.
@@ -296,7 +296,7 @@ def _rnn_imag_param_init(
   def init(
       key: jax.Array,
       shape: types.ShapeLike,
-      dtype: types.DType = jnp.float32,
+      dtype: types.DType = jnp.float32,  # pyrefly: ignore[bad-function-definition]
   ) -> jt.Float[jt.ArrayT, 'e']:  # pyrefly: ignore[unknown-name]
     unif = jax.random.uniform(key, shape=shape)
     return (jnp.pi * max_rad * unif).astype(dtype)
@@ -344,7 +344,7 @@ class RGLRU(types.SequenceLayer):
     # (2 * units_per_head)] if complex.
     gate_bias_sharding: types.Sharding | None = None
     compute_dtype: types.DType | None = None
-    param_dtype: types.DType | None = jnp.float32
+    param_dtype: types.DType | None = jnp.float32  # pyrefly: ignore[bad-assignment]
     # An optional name for the layer.
     name: str | None = None
 

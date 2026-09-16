@@ -224,7 +224,7 @@ class Affine(types.PreservesType, types.Stateless):
     use_bias: bool = True
     use_scale: bool = True
     shape: types.ShapeLike | None = None
-    param_dtype: types.DType = jnp.float32
+    param_dtype: types.DType = jnp.float32  # pyrefly: ignore[bad-assignment]
     scale_init: nn.initializers.Initializer = nn.initializers.ones_init()
     bias_init: nn.initializers.Initializer = nn.initializers.zeros_init()
     scale_sharding: types.Sharding | None = None
@@ -648,9 +648,9 @@ class Abs(types.StatelessPointwiseFunctor):
     # The absolute value of complex numbers is a real magnitude.
     match input_dtype:
       case jnp.complex64:
-        return jnp.float32
+        return jnp.float32  # pyrefly: ignore[bad-return]
       case jnp.complex128:
-        return jnp.float64
+        return jnp.float64  # pyrefly: ignore[bad-return]
       case _:
         return input_dtype
 
@@ -1128,7 +1128,7 @@ class Snake(types.PreservesType, types.StatelessPointwiseFunctor):
     """Config for Snake."""
 
     separate_beta: bool
-    param_dtype: types.DType = jnp.float32
+    param_dtype: types.DType = jnp.float32  # pyrefly: ignore[bad-assignment]
     name: str | None = None
 
     def make(self) -> 'Snake':
@@ -1249,7 +1249,7 @@ class PRelu(types.PreservesType, types.StatelessPointwiseFunctor):
   @dataclasses.dataclass(frozen=True)
   class Config(types.SequenceLayerConfig):
     negative_slope_init: float = 0.01
-    param_dtype: types.DType = jnp.float32
+    param_dtype: types.DType = jnp.float32  # pyrefly: ignore[bad-assignment]
     name: str | None = None
 
     def make(self) -> 'PRelu':
@@ -1636,7 +1636,7 @@ class OneHot(types.Stateless):
   @dataclasses.dataclass(frozen=True)
   class Config(types.SequenceLayerConfig):
     depth: int
-    compute_dtype: types.DType = jnp.float32
+    compute_dtype: types.DType = jnp.float32  # pyrefly: ignore[bad-assignment]
     name: str | None = None
 
     def make(self) -> 'OneHot':
@@ -1705,7 +1705,7 @@ class Embedding(types.Stateless):
     # The dtype of the embeddings output by the layer.
     compute_dtype: types.DType | None = None
     # The dtype to use for layer parameters.
-    param_dtype: types.DType = jnp.float32
+    param_dtype: types.DType = jnp.float32  # pyrefly: ignore[bad-assignment]
     # By default, initialize embeddings to have a norm of 1.
     embedding_init: nn.initializers.Initializer = nn.linear.default_embed_init
     # Optional sharding for the embedding table.
@@ -2853,7 +2853,7 @@ class Argmax(types.Stateless):
       *,
       constants: types.Constants | None = None,
   ) -> types.DType:
-    return jnp.int32
+    return jnp.int32  # pyrefly: ignore[bad-return]
 
 
 class EinopsRearrange(types.PreservesType, types.Stateless):

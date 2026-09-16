@@ -63,7 +63,7 @@ class SequenceEmbedding(types.SequenceLayer):
     # The dtype of the embeddings output by the layer.
     compute_dtype: types.DType | None = None
     # The dtype to use for layer parameters.
-    param_dtype: types.DType = jnp.float32
+    param_dtype: types.DType = jnp.float32  # pyrefly: ignore[bad-assignment]
     # By default, initialize embeddings to have a norm of 1.
     embedding_init: nn.initializers.Initializer = nn.linear.default_embed_init
     # Optional sharding for the embedding table.
@@ -274,7 +274,7 @@ class SequenceDense(types.SequenceLayer):
     # The dtype to use for layer compute.
     compute_dtype: types.DType | None = None
     # The dtype to use for layer parameters.
-    param_dtype: types.DType = jnp.float32
+    param_dtype: types.DType = jnp.float32  # pyrefly: ignore[bad-assignment]
     # An optional precision to use for the einsum.
     precision: nn.linear.PrecisionLike = None
     # Initializer for the kernel.
@@ -469,7 +469,7 @@ class MaskedDense(types.SequenceLayer):
     # The dtype to use for layer compute.
     compute_dtype: types.DType | None = None
     # The dtype to use for layer parameters.
-    param_dtype: types.DType = jnp.float32
+    param_dtype: types.DType = jnp.float32  # pyrefly: ignore[bad-assignment]
     # An optional precision to use for the einsum.
     precision: nn.linear.PrecisionLike = None
     # Initializer for the kernel.

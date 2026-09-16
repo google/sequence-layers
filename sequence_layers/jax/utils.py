@@ -751,7 +751,7 @@ class EinsumCommon(Protocol):
       training: bool,
       activation: Callable[[jax.Array], jax.Array] | None = None,
       compute_dtype: types.DType | None = None,
-      param_dtype: types.DType = jnp.float32,
+      param_dtype: types.DType = jnp.float32,  # pyrefly: ignore[bad-function-definition]
       precision: nn.linear.PrecisionLike = None,
       kernel_init: nn.initializers.Initializer = nn.linear.default_kernel_init,
       kernel_constraint: nn.Module | None = None,
@@ -831,7 +831,7 @@ class FlaxEinsumDense(nn.Module, EinsumCommon):
   bias_axes: str | None = None
   activation: Callable[[jax.Array], jax.Array] | None = None
   compute_dtype: types.DType | None = None
-  param_dtype: types.DType = jnp.float32
+  param_dtype: types.DType = jnp.float32  # pyrefly: ignore[bad-assignment]
   precision: nn.linear.PrecisionLike = None
   kernel_init: nn.initializers.Initializer = nn.linear.default_kernel_init
   kernel_sharding: types.Sharding | None = None
@@ -854,7 +854,7 @@ class FlaxEinsumDense(nn.Module, EinsumCommon):
     else:
       param_dtype = jax.tree_util.tree_leaves(self.scope.variables())[0].dtype  # pyrefly: ignore[missing-attribute]
     return get_promoted_dtype(
-        input_dtype, param_dtype, dtype=self.compute_dtype
+        input_dtype, param_dtype, dtype=self.compute_dtype  # pyrefly: ignore[bad-argument-type]
     )
 
   def project_sequence(self, inputs: types.Sequence) -> types.Sequence:
@@ -1346,7 +1346,7 @@ def run_in_at_least_fp32(
       promoted with float32, a result could not be cast back to an input DType,
       or `fn` did not return the same number of arguments as it received.
   """
-  decorator = _run_with_min_dtype(jnp.float32, restore_dtypes=restore_dtypes)
+  decorator = _run_with_min_dtype(jnp.float32, restore_dtypes=restore_dtypes)  # pyrefly: ignore[bad-argument-type]
   return decorator(fn) if fn else decorator
 
 
@@ -1355,7 +1355,7 @@ def maybe_in_at_least_fp32(
 ) -> PreservesDTypeFnDecorator[PreservesDTypeFn]:
   """Variant of `run_in_at_least_fp32` that is conditional on promote=True."""
   return (
-      _run_with_min_dtype(jnp.float32, restore_dtypes=restore_dtypes)
+      _run_with_min_dtype(jnp.float32, restore_dtypes=restore_dtypes)  # pyrefly: ignore[bad-argument-type]
       if promote
       else lambda fn: fn
   )
@@ -1535,7 +1535,7 @@ def get_timing_signal_1d_pos(
     channels: int,
     min_timescale: float = 1.0,
     max_timescale: float = 1.0e4,
-    dtype: types.DType = jnp.float32,
+    dtype: types.DType = jnp.float32,  # pyrefly: ignore[bad-function-definition]
 ) -> jax.Array:
   """Sinusoidal position embeddings with explicit positions.
 
@@ -1598,7 +1598,7 @@ def ones_matrix_band_part(
     cols: int,
     num_lower: int,
     num_upper: int,
-    out_dtype: types.DType = jnp.float32,
+    out_dtype: types.DType = jnp.float32,  # pyrefly: ignore[bad-function-definition]
     out_shape: types.ShapeLike | None = None,
 ):
   """Matrix band part of ones.

@@ -1194,7 +1194,7 @@ def embedding_layer_from_weights(
     weights: jax.Array,
     query: jax.Array,
     compute_dtype: types.DType | None = None,
-    param_dtype: types.DType = jnp.float32,
+    param_dtype: types.DType = jnp.float32,  # pyrefly: ignore[bad-function-definition]
 ) -> simple.Embedding:
   num_embeddings, dimension = weights.shape
   key = jax.random.PRNGKey(1234)
@@ -1349,7 +1349,7 @@ class EmbeddingTest(test_utils.SequenceLayerTest):
     )
 
     layer = embedding_layer_from_weights(
-        embeddings, query, compute_dtype=None, param_dtype=default_dtype
+        embeddings, query, compute_dtype=None, param_dtype=default_dtype  # pyrefly: ignore[bad-argument-type]
     )
 
     outputs = layer.attend(
@@ -1409,8 +1409,8 @@ class EmbeddingTransposeTest(test_utils.SequenceLayerTest):
     embedding = embedding_layer_from_weights(
         embeddings,
         jnp.zeros((batch_size, 1), dtype=jnp.int32),
-        compute_dtype=default_dtype,
-        param_dtype=default_dtype,
+        compute_dtype=default_dtype,  # pyrefly: ignore[bad-argument-type]
+        param_dtype=default_dtype,  # pyrefly: ignore[bad-argument-type]
     )
 
     layer = simple.EmbeddingTranspose.Config(
@@ -1540,7 +1540,7 @@ class AffineTest(test_utils.SequenceLayerTest):
               use_bias=True,
               scale_init=nn.initializers.constant(0.1),
               bias_init=nn.initializers.constant(0.5),
-              param_dtype=jnp.float32,
+              param_dtype=jnp.float32,  # pyrefly: ignore[bad-argument-type]
           )
       ),
       (
@@ -1549,7 +1549,7 @@ class AffineTest(test_utils.SequenceLayerTest):
               use_bias=True,
               scale_init=nn.initializers.constant(0.1 + 0.2j),
               bias_init=nn.initializers.constant(0.5 - 0.1j),
-              param_dtype=jnp.complex64,
+              param_dtype=jnp.complex64,  # pyrefly: ignore[bad-argument-type]
           )
       ),
       (
@@ -1557,7 +1557,7 @@ class AffineTest(test_utils.SequenceLayerTest):
               use_scale=True,
               use_bias=False,
               scale_init=nn.initializers.constant(0.1 + 0.2j),
-              param_dtype=jnp.complex64,
+              param_dtype=jnp.complex64,  # pyrefly: ignore[bad-argument-type]
           )
       ),
       (
@@ -1566,7 +1566,7 @@ class AffineTest(test_utils.SequenceLayerTest):
               use_bias=False,
               shape=(4, 3),
               scale_init=nn.initializers.constant(0.1),
-              param_dtype=jnp.float32,
+              param_dtype=jnp.float32,  # pyrefly: ignore[bad-argument-type]
           )
       ),
       (
@@ -1576,7 +1576,7 @@ class AffineTest(test_utils.SequenceLayerTest):
               shape=(4, 3),
               scale_init=nn.initializers.constant(0.5),
               bias_init=nn.initializers.constant(-0.1),
-              param_dtype=jnp.float32,
+              param_dtype=jnp.float32,  # pyrefly: ignore[bad-argument-type]
           )
       ),
       (
@@ -1585,7 +1585,7 @@ class AffineTest(test_utils.SequenceLayerTest):
               use_bias=False,
               shape=(3,),
               scale_init=nn.initializers.constant(0.1),
-              param_dtype=jnp.float32,
+              param_dtype=jnp.float32,  # pyrefly: ignore[bad-argument-type]
           )
       ),
       (
@@ -1595,7 +1595,7 @@ class AffineTest(test_utils.SequenceLayerTest):
               shape=(3,),
               scale_init=nn.initializers.constant(0.5),
               bias_init=nn.initializers.constant(-0.1),
-              param_dtype=jnp.float32,
+              param_dtype=jnp.float32,  # pyrefly: ignore[bad-argument-type]
           )
       ),
       (
@@ -1604,7 +1604,7 @@ class AffineTest(test_utils.SequenceLayerTest):
               use_bias=True,
               shape=(3,),
               bias_init=nn.initializers.constant(-0.1),
-              param_dtype=jnp.float32,
+              param_dtype=jnp.float32,  # pyrefly: ignore[bad-argument-type]
           )
       ),
       (
@@ -1613,7 +1613,7 @@ class AffineTest(test_utils.SequenceLayerTest):
               use_bias=True,
               shape=(4, 3),
               bias_init=nn.initializers.constant(-0.1),
-              param_dtype=jnp.float32,
+              param_dtype=jnp.float32,  # pyrefly: ignore[bad-argument-type]
           )
       ),
   )
@@ -1674,7 +1674,7 @@ class AffineTest(test_utils.SequenceLayerTest):
             shape=(3, 5, 1),
             scale_init=nn.initializers.constant(0.5),
             bias_init=nn.initializers.constant(-0.1),
-            param_dtype=jnp.float32,
+            param_dtype=jnp.float32,  # pyrefly: ignore[bad-argument-type]
         )
         .make()
         .bind(variables)
@@ -1699,7 +1699,7 @@ class AffineTest(test_utils.SequenceLayerTest):
             shape=(5, 5),
             scale_init=nn.initializers.constant(0.5),
             bias_init=nn.initializers.constant(-0.1),
-            param_dtype=jnp.float32,
+            param_dtype=jnp.float32,  # pyrefly: ignore[bad-argument-type]
         )
         .make()
         .bind(variables)
@@ -1720,7 +1720,7 @@ class PointwiseMathTest(test_utils.SequenceLayerTest):
       (simple.Gelu.Config(), jax.nn.gelu, (jnp.float32,), None),
       (simple.LeakyRelu.Config(), jax.nn.leaky_relu, (jnp.float32,), None),
       (
-          simple.PRelu.Config(param_dtype=jnp.float32),
+          simple.PRelu.Config(param_dtype=jnp.float32),  # pyrefly: ignore[bad-argument-type]
           jax.nn.leaky_relu,
           (jnp.float32,),
           {'negative_slope': {'shape': [], 'dtype': jnp.float32}},

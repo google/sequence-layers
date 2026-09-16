@@ -843,13 +843,13 @@ class RFFT(FFTBase):
   ) -> types.DType:
     match input_dtype:
       case jnp.bfloat16:
-        return jnp.complex64
+        return jnp.complex64  # pyrefly: ignore[bad-return]
       case jnp.float16:
-        return jnp.complex64
+        return jnp.complex64  # pyrefly: ignore[bad-return]
       case jnp.float32:
-        return jnp.complex64
+        return jnp.complex64  # pyrefly: ignore[bad-return]
       case jnp.float64:
-        return jnp.complex128
+        return jnp.complex128  # pyrefly: ignore[bad-return]
       case _:
         raise ValueError(f'Unsupported input dtype: {input_dtype}')
 
@@ -894,9 +894,9 @@ class IRFFT(FFTBase):
   ) -> types.DType:
     match input_dtype:
       case jnp.complex64:
-        return jnp.float32
+        return jnp.float32  # pyrefly: ignore[bad-return]
       case jnp.complex128:
-        return jnp.float64
+        return jnp.float64  # pyrefly: ignore[bad-return]
       case _:
         raise ValueError(f'Unsupported input dtype: {input_dtype}')
 
@@ -1073,9 +1073,9 @@ class STFT(types.SequenceLayer):
     if self.config.output_magnitude:
       match fft_output_type:
         case jnp.complex64:
-          return jnp.float32
+          return jnp.float32  # pyrefly: ignore[bad-return]
         case jnp.complex128:
-          return jnp.float64
+          return jnp.float64  # pyrefly: ignore[bad-return]
         case _:
           raise ValueError(
               f'Unsupported FFT output dtype: {input_dtype=} {fft_output_type=}'

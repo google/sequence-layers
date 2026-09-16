@@ -824,7 +824,7 @@ class Conv1D(BaseConv):
     use_weight_norm: bool = False
     activation: Callable[[jax.Array], jax.Array] | None = None
     compute_dtype: types.DType | None = None
-    param_dtype: types.DType = jnp.float32
+    param_dtype: types.DType = jnp.float32  # pyrefly: ignore[bad-assignment]
     precision: nn.linear.PrecisionLike = None
     kernel_init: nn.initializers.Initializer = nn.linear.default_kernel_init
     kernel_constraint: normalization.WeightNormalization.Config | None = None
@@ -977,7 +977,7 @@ class DepthwiseConv1D(BaseConv):
     use_weight_norm: bool = False
     activation: Callable[[jax.Array], jax.Array] | None = None
     compute_dtype: types.DType | None = None
-    param_dtype: types.DType = jnp.float32
+    param_dtype: types.DType = jnp.float32  # pyrefly: ignore[bad-assignment]
     precision: nn.linear.PrecisionLike = None
     kernel_init: nn.initializers.Initializer = nn.linear.default_kernel_init
     kernel_constraint: normalization.WeightNormalization.Config | None = None
@@ -1148,7 +1148,7 @@ class Conv2D(BaseConv):
     use_weight_norm: bool = False
     activation: Callable[[jax.Array], jax.Array] | None = None
     compute_dtype: types.DType | None = None
-    param_dtype: types.DType = jnp.float32
+    param_dtype: types.DType = jnp.float32  # pyrefly: ignore[bad-assignment]
     precision: nn.linear.PrecisionLike = None
     kernel_init: nn.initializers.Initializer = nn.linear.default_kernel_init
     kernel_constraint: normalization.WeightNormalization.Config | None = None
@@ -1394,7 +1394,7 @@ class Conv3D(BaseConv):
     use_weight_norm: bool = False
     activation: Callable[[jax.Array], jax.Array] | None = None
     compute_dtype: types.DType | None = None
-    param_dtype: types.DType = jnp.float32
+    param_dtype: types.DType = jnp.float32  # pyrefly: ignore[bad-assignment]
     precision: nn.linear.PrecisionLike = None
     kernel_init: nn.initializers.Initializer = nn.linear.default_kernel_init
     kernel_constraint: normalization.WeightNormalization.Config | None = None
@@ -1617,7 +1617,7 @@ class Conv1DTranspose(types.SequenceLayer):
     use_weight_norm: bool = False
     activation: Callable[[jax.Array], jax.Array] | None = None
     compute_dtype: types.DType | None = None
-    param_dtype: types.DType = jnp.float32
+    param_dtype: types.DType = jnp.float32  # pyrefly: ignore[bad-assignment]
     precision: nn.linear.PrecisionLike = None
     kernel_init: nn.initializers.Initializer = nn.linear.default_kernel_init
     kernel_constraint: normalization.WeightNormalization.Config | None = None
@@ -1910,7 +1910,7 @@ class Conv2DTranspose(types.SequenceLayer):
     use_weight_norm: bool = False
     activation: Callable[[jax.Array], jax.Array] | None = None
     compute_dtype: types.DType | None = None
-    param_dtype: types.DType = jnp.float32
+    param_dtype: types.DType = jnp.float32  # pyrefly: ignore[bad-assignment]
     precision: nn.linear.PrecisionLike = None
     kernel_init: nn.initializers.Initializer = nn.linear.default_kernel_init
     kernel_constraint: normalization.WeightNormalization.Config | None = None

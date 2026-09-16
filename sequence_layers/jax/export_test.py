@@ -146,7 +146,7 @@ class ExportTest(test_utils.SequenceLayerTest):
               max_future_horizon_blocks=0,
           ),
       ],
-      [sl.Cast.Config(jnp.int32)],
+      [sl.Cast.Config(jnp.int32)],  # pyrefly: ignore[bad-argument-type]
       [sl.CheckpointName.Config('test')],
       [sl.Conv1D.Config(8, kernel_size=3, strides=2, padding='causal')],
       [

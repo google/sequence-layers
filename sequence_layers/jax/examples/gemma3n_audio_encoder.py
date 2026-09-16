@@ -93,7 +93,7 @@ class Gemma3nAudioEncoderConfig(sl.SequenceLayerConfig):
   # Default to regular dtype promotion rules based on inputs and parameters.
   compute_dtype: sl.DType | None = None
   # By default store all model weights as float32.
-  param_dtype: sl.DType = jnp.float32
+  param_dtype: sl.DType = jnp.float32  # pyrefly: ignore[bad-assignment]
 
   # Only available to be changed for testing.
   num_layers: int = 12

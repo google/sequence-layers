@@ -1272,12 +1272,12 @@ class SplitDimensionTest(test_utils.SequenceLayerTest):
 class DTypeTest(test_utils.SequenceLayerTest):
 
   def test_is_floating(self):
-    self.assertTrue(utils.is_floating(jnp.bfloat16))
-    self.assertTrue(utils.is_floating(jnp.float16))
-    self.assertTrue(utils.is_floating(jnp.float32))
-    self.assertTrue(utils.is_floating(jnp.float64))
-    self.assertFalse(utils.is_floating(jnp.int32))
-    self.assertFalse(utils.is_floating(jnp.bool_))
+    self.assertTrue(utils.is_floating(jnp.bfloat16))  # pyrefly: ignore[bad-argument-type]
+    self.assertTrue(utils.is_floating(jnp.float16))  # pyrefly: ignore[bad-argument-type]
+    self.assertTrue(utils.is_floating(jnp.float32))  # pyrefly: ignore[bad-argument-type]
+    self.assertTrue(utils.is_floating(jnp.float64))  # pyrefly: ignore[bad-argument-type]
+    self.assertFalse(utils.is_floating(jnp.int32))  # pyrefly: ignore[bad-argument-type]
+    self.assertFalse(utils.is_floating(jnp.bool_))  # pyrefly: ignore[bad-argument-type]
 
     self.assertTrue(utils.is_floating(jnp.zeros((), jnp.bfloat16).dtype))
     self.assertTrue(utils.is_floating(jnp.zeros((), jnp.float16).dtype))
@@ -1287,15 +1287,15 @@ class DTypeTest(test_utils.SequenceLayerTest):
     self.assertFalse(utils.is_floating(jnp.zeros((), jnp.bool_).dtype))
 
   def test_is_integral(self):
-    self.assertFalse(utils.is_integral(jnp.bfloat16))
-    self.assertFalse(utils.is_integral(jnp.float16))
-    self.assertFalse(utils.is_integral(jnp.float32))
-    self.assertFalse(utils.is_integral(jnp.float64))
-    self.assertTrue(utils.is_integral(jnp.int8))
-    self.assertTrue(utils.is_integral(jnp.int16))
-    self.assertTrue(utils.is_integral(jnp.int32))
-    self.assertTrue(utils.is_integral(jnp.int64))
-    self.assertFalse(utils.is_integral(jnp.bool_))
+    self.assertFalse(utils.is_integral(jnp.bfloat16))  # pyrefly: ignore[bad-argument-type]
+    self.assertFalse(utils.is_integral(jnp.float16))  # pyrefly: ignore[bad-argument-type]
+    self.assertFalse(utils.is_integral(jnp.float32))  # pyrefly: ignore[bad-argument-type]
+    self.assertFalse(utils.is_integral(jnp.float64))  # pyrefly: ignore[bad-argument-type]
+    self.assertTrue(utils.is_integral(jnp.int8))  # pyrefly: ignore[bad-argument-type]
+    self.assertTrue(utils.is_integral(jnp.int16))  # pyrefly: ignore[bad-argument-type]
+    self.assertTrue(utils.is_integral(jnp.int32))  # pyrefly: ignore[bad-argument-type]
+    self.assertTrue(utils.is_integral(jnp.int64))  # pyrefly: ignore[bad-argument-type]
+    self.assertFalse(utils.is_integral(jnp.bool_))  # pyrefly: ignore[bad-argument-type]
 
     self.assertFalse(utils.is_integral(jnp.zeros((), jnp.bfloat16).dtype))
     self.assertFalse(utils.is_integral(jnp.zeros((), jnp.float16).dtype))
@@ -1340,7 +1340,7 @@ class GetConstantTest(test_utils.SequenceLayerTest):
     constants = {'foo': foo}
     self.assertAllEqual(
         utils.get_constant_array(
-            layer, constants, 'foo', (2, 3, 5), jnp.float32
+            layer, constants, 'foo', (2, 3, 5), jnp.float32  # pyrefly: ignore[bad-argument-type]
         ),
         foo,
     )
@@ -1355,7 +1355,7 @@ class GetConstantTest(test_utils.SequenceLayerTest):
             constants,
             'foo_seq',
             (2, 3, 5),
-            jnp.float32,
+            jnp.float32,  # pyrefly: ignore[bad-argument-type]
             unpack_sequence=True,
         ),
         foo_seq.values,
@@ -1367,7 +1367,7 @@ class GetConstantTest(test_utils.SequenceLayerTest):
     constants = {'foo_seq': foo_seq}
     self.assertSequencesEqual(
         utils.get_constant_sequence(
-            layer, constants, 'foo_seq', (2, 3, 5), jnp.float32
+            layer, constants, 'foo_seq', (2, 3, 5), jnp.float32  # pyrefly: ignore[bad-argument-type]
         ),
         foo_seq,
     )
@@ -1380,13 +1380,13 @@ class GetConstantTest(test_utils.SequenceLayerTest):
     constants = {'foo': foo, 'foo_seq': foo_seq}
     self.assertIsInstance(
         utils.get_constant_array(
-            layer, constants, 'foo', (2, 3, 5), jnp.float32
+            layer, constants, 'foo', (2, 3, 5), jnp.float32  # pyrefly: ignore[bad-argument-type]
         ),
         jax.Array,
     )
     self.assertIsInstance(
         utils.get_constant_sequence(
-            layer, constants, 'foo_seq', (2, 3, 5), jnp.float32
+            layer, constants, 'foo_seq', (2, 3, 5), jnp.float32  # pyrefly: ignore[bad-argument-type]
         ),
         types.Sequence,
     )
@@ -1407,10 +1407,10 @@ class GetConstantTest(test_utils.SequenceLayerTest):
       utils.get_constant_sequence(layer, constants, 'foo_seq', (2, 3, 6), None)
 
     with self.assertRaises(ValueError):
-      utils.get_constant_array(layer, constants, 'foo', (2, 3, 5), jnp.int32)
+      utils.get_constant_array(layer, constants, 'foo', (2, 3, 5), jnp.int32)  # pyrefly: ignore[bad-argument-type]
     with self.assertRaises(ValueError):
       utils.get_constant_sequence(
-          layer, constants, 'foo_seq', (2, 3, 5), jnp.int32
+          layer, constants, 'foo_seq', (2, 3, 5), jnp.int32  # pyrefly: ignore[bad-argument-type]
       )
 
 

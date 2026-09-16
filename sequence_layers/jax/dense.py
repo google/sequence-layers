@@ -50,7 +50,7 @@ class Dense(types.Stateless, utils.EinsumCommon):
     # The dtype to use for layer compute.
     compute_dtype: types.DType | None = None
     # The dtype to use for layer parameters.
-    param_dtype: types.DType = jnp.float32
+    param_dtype: types.DType = jnp.float32  # pyrefly: ignore[bad-assignment]
     # An optional precision to use for the einsum.
     precision: nn.linear.PrecisionLike = None
     # Initializer for the kernel.
@@ -166,7 +166,7 @@ class DenseShaped(types.Stateless, utils.EinsumCommon):
     # The dtype to use for layer compute.
     compute_dtype: types.DType | None = None
     # The dtype to use for layer parameters.
-    param_dtype: types.DType = jnp.float32
+    param_dtype: types.DType = jnp.float32  # pyrefly: ignore[bad-assignment]
     # An optional precision to use for the einsum.
     precision: nn.linear.PrecisionLike = None
     # Initializer for the kernel.
@@ -323,7 +323,7 @@ class EinsumDense(types.Stateless, utils.EinsumCommon):
     # The dtype to use for layer compute.
     compute_dtype: types.DType | None = None
     # The dtype to use for layer parameters.
-    param_dtype: types.DType = jnp.float32
+    param_dtype: types.DType = jnp.float32  # pyrefly: ignore[bad-assignment]
     # An optional precision to use for the einsum.
     precision: nn.linear.PrecisionLike = None
     # Initializer for the kernel.

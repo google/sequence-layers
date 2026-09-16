@@ -383,7 +383,7 @@ class Conditioning(BaseConditioning):
     # The dtype to use for layer compute.
     compute_dtype: types.DType | None = None
     # The dtype to use for layer parameters.
-    param_dtype: types.DType = jnp.float32
+    param_dtype: types.DType = jnp.float32  # pyrefly: ignore[bad-assignment]
     # Initializer for the kernel.
     kernel_init: nn.initializers.Initializer = nn.linear.default_kernel_init
     # Optional sharding for the kernel. Any axes that are present in the input
