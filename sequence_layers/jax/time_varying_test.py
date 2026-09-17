@@ -18,6 +18,7 @@ import flax.linen as nn
 import jax
 import jax.numpy as jnp
 import numpy as np
+from sequence_layers.jax import meta
 from sequence_layers.jax import test_utils
 from sequence_layers.jax import time_varying
 from sequence_layers.jax import types
@@ -429,6 +430,27 @@ class SequenceDenseTest(test_utils.SequenceLayerTest):
         },
     )
 
+  def test_kernel_init(self):
+    key = jax.random.PRNGKey(1234)
+    num_steps, input_dim, output_dim = 16, 128, 256
+    l = time_varying.SequenceDense.Config(
+        features=output_dim,
+        num_steps=num_steps,
+    ).make()
+    x = test_utils.random_sequence(2, 4, input_dim)
+    l = self.init_and_bind_layer(key, l, x)
+    kernel_boxed = l.variables['params']['kernel']
+    if hasattr(kernel_boxed, 'axes_types'):
+      self.assertEqual(
+          kernel_boxed.axes_types,
+          (meta.AxisType.CHANNEL, meta.AxisType.FANIN, None),
+      )
+    kernel = flax.core.meta.unbox(kernel_boxed)
+    expected_var = 1.0 / input_dim
+    self.assertAlmostEqual(
+        float(jnp.var(kernel)), expected_var, delta=expected_var * 0.1
+    )
+
 
 class MaskedDenseTest(test_utils.SequenceLayerTest):
 
@@ -590,6 +612,32 @@ class MaskedDenseTest(test_utils.SequenceLayerTest):
                 )
             )
         },
+    )
+
+  def test_kernel_init(self):
+    key = jax.random.PRNGKey(1234)
+    num_steps, input_dim, output_dim = 16, 128, 256
+    l = time_varying.MaskedDense.Config(
+        features=output_dim,
+        num_steps=num_steps,
+    ).make()
+    x = test_utils.random_sequence(2, 4, input_dim)
+    l = self.init_and_bind_layer(key, l, x)
+    kernel_boxed = l.variables['params']['kernel']
+    if hasattr(kernel_boxed, 'axes_types'):
+      self.assertEqual(
+          kernel_boxed.axes_types,
+          (
+              meta.AxisType.FANIN,
+              meta.AxisType.CHANNEL,
+              meta.AxisType.FANIN,
+              None,
+          ),
+      )
+    kernel = flax.core.meta.unbox(kernel_boxed)
+    expected_var = 1.0 / (num_steps * input_dim)
+    self.assertAlmostEqual(
+        float(jnp.var(kernel)), expected_var, delta=expected_var * 0.1
     )
 
 

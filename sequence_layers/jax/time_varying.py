@@ -33,6 +33,21 @@ __all__ = (
     # go/keep-sorted end
 )
 
+# Step-dependent projection from [in_features] to [out_features].
+# Kernel matrix is [num_steps, in_features, out_features].
+sequence_dense_default_kernel_init = nn.initializers.lecun_normal(
+    in_axis=-2, out_axis=-1, batch_axis=-3
+)
+
+# Step-dependent causal projection from [num_steps, in_features] to
+# [out_features].
+# Kernel matrix is [num_steps, num_steps, in_features, out_features], where axis
+# 0 (-4) is the input time dimension and axis 1 (-3) is the output time
+# dimension.
+masked_dense_default_kernel_init = nn.initializers.lecun_normal(
+    in_axis=(-4, -2), out_axis=-1, batch_axis=-3
+)
+
 
 def _round_up_to_multiple_of(x: int, multiple_of: int) -> int:
   return (x + multiple_of - 1) // multiple_of * multiple_of
@@ -278,7 +293,9 @@ class SequenceDense(types.SequenceLayer):
     # An optional precision to use for the einsum.
     precision: nn.linear.PrecisionLike = None
     # Initializer for the kernel.
-    kernel_init: nn.initializers.Initializer = nn.linear.default_kernel_init
+    kernel_init: nn.initializers.Initializer = (
+        sequence_dense_default_kernel_init
+    )
     # Optional sharding for the kernel. Any axes that are present in the input
     # spec are marked as FANIN.
     kernel_sharding: types.Sharding | None = None
@@ -473,7 +490,7 @@ class MaskedDense(types.SequenceLayer):
     # An optional precision to use for the einsum.
     precision: nn.linear.PrecisionLike = None
     # Initializer for the kernel.
-    kernel_init: nn.initializers.Initializer = nn.linear.default_kernel_init
+    kernel_init: nn.initializers.Initializer = masked_dense_default_kernel_init
     # Optional sharding for the kernel. Any axes that are present in the input
     # spec are marked as FANIN.
     kernel_sharding: types.Sharding | None = None
@@ -596,7 +613,7 @@ class MaskedDense(types.SequenceLayer):
         projectable=True,
         axes_types=(
             meta.AxisType.FANIN,
-            meta.AxisType.FANIN,
+            meta.AxisType.CHANNEL,
             meta.AxisType.FANIN,
             None,
         ),
