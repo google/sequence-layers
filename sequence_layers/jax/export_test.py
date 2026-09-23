@@ -289,6 +289,7 @@ class ExportTest(test_utils.SequenceLayerTest):
       [sl.Lookahead.Config(3)],
       [sl.LSTM.Config(8)],
       [sl.MaskedDense.Config(8, 16)],
+      [sl.MaskedDenseV2.Config(8, 16)],
       [sl.MaskInvalid.Config()],
       [sl.Maximum.Config(1.0)],
       {

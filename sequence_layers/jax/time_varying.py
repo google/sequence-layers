@@ -28,6 +28,7 @@ from sequence_layers.jax import utils
 __all__ = (
     # go/keep-sorted start
     'MaskedDense',
+    'MaskedDenseV2',
     'SequenceDense',
     'SequenceEmbedding',
     # go/keep-sorted end
@@ -338,7 +339,7 @@ class SequenceDense(types.SequenceLayer):
       constants: types.Constants | None = None,
   ) -> types.Shape:
     del constants
-    # TODO(rryan): Support rank > 3 inputs.
+    # TODO(b/563517607): Support rank > 3 inputs.
     if len(input_shape) != 1:
       raise ValueError(
           f'SequenceDense requires rank 3 input. Got: {input_shape=}'
@@ -390,7 +391,7 @@ class SequenceDense(types.SequenceLayer):
     end_time = start_time + time_delta
     _check_step_bounds(start_time, end_time, num_steps)
 
-    # TODO(rryan): Support rank > 3 inputs.
+    # TODO(b/563517607): Support rank > 3 inputs.
     if x.ndim != 3:
       raise ValueError(f'SequenceDense requires rank 3 input. Got: {x.shape=}')
 
@@ -533,7 +534,7 @@ class MaskedDense(types.SequenceLayer):
       constants: types.Constants | None = None,
   ) -> types.Shape:
     del constants
-    # TODO(rryan): Support rank > 3 inputs.
+    # TODO(b/563517607): Support rank > 3 inputs.
     if len(input_shape) != 1:
       raise ValueError(
           f'MaskedDense requires rank 3 input. Got: {input_shape=}'
@@ -549,7 +550,7 @@ class MaskedDense(types.SequenceLayer):
       constants: types.Constants | None = None,
   ) -> types.State:
     del constants
-    # TODO(rryan): Support rank > 3 inputs.
+    # TODO(b/563517607): Support rank > 3 inputs.
     if len(input_spec.shape) != 1:
       raise ValueError(f'MaskedDense requires rank 3 input. Got: {input_spec=}')
 
@@ -581,7 +582,7 @@ class MaskedDense(types.SequenceLayer):
     """Steps forward, input shape: [..., block_size, num_groups]."""
     del training, constants
 
-    # TODO(rryan): Support rank > 3 inputs.
+    # TODO(b/563517607): Support rank > 3 inputs.
     if x.ndim != 3:
       raise ValueError(f'MaskedDense requires rank 3 input. Got: {x.shape=}')
 
@@ -598,10 +599,6 @@ class MaskedDense(types.SequenceLayer):
     # Roll buffer so padding is at the end:
     # e.g., [0, x0, x1, x2] -> [x0, x1, x2, 0]
     step_input = jnp.roll(input_buffer.values, shift=end_time, axis=1)
-
-    # TODO(ebattenberg): Consider ways to eliminate unused (masked off)
-    # weights (e.g., construct a masked kernel Tensor from smaller
-    # sub-variables.)
 
     # Construct a [T, T', I, O] kernel tensor to project [B, T, I] input to
     # [B, T', O] output, where T represents the input time dimension and T'
@@ -699,6 +696,301 @@ class MaskedDense(types.SequenceLayer):
     )
     y, _ = self.step(x, state, training=training, constants=constants)
     return y
+
+
+class MaskedDenseV2(types.SequenceLayer):
+  """Step-dependent causal masked Dense layers (V2).
+
+  Provides step-dependent masked Dense layers up to num_steps, where the
+  sequence step determines which masked Dense layer is used. This layer can be
+  used with fixed length sequences, where num_steps is set to the fixed length.
+  For variable length sequences, set num_steps to the maximum sequence length.
+
+  Masked Dense layers are causally structured so that y[t] (the output at
+  time=t) is a Dense transformation of x[0:t+1] (the input from time=0 up to
+  time=t, inclusive); i.e., y[t] = Dense_t(x[0,...,t]), where Dense_t is the
+  Dense layer used for timestep t.
+
+  Unlike MaskedDense which masks a 4D kernel tensor, MaskedDenseV2 maintains
+  separate kernel parameters for each timestep with exact fan-in shapes (t+1, I,
+  O), eliminating unused weights and preserving optimizer statistics (e.g.
+  Adafactor).
+  """
+
+  @dataclasses.dataclass(frozen=True)
+  class Config(types.SequenceLayerConfig):
+    """Config for MaskedDenseV2."""
+
+    features: int
+    num_steps: int
+    # Whether to use a bias.
+    use_bias: bool = True
+    # An optional activation to apply after the dense layer.
+    activation: Callable[[jax.Array], jax.Array] | None = None
+    # The dtype to use for layer compute.
+    compute_dtype: types.DType | None = None
+    # The dtype to use for layer parameters.
+    param_dtype: types.DType = jnp.float32  # pyrefly: ignore[bad-assignment]
+    # An optional precision to use for the einsum.
+    precision: nn.linear.PrecisionLike = None
+    # Initializer for the kernel.
+    kernel_init: nn.initializers.Initializer = nn.linear.default_kernel_init
+    # Optional sharding for the kernel. Any axes that are present in the input
+    # spec are marked as FANIN.
+    kernel_sharding: types.Sharding | None = None
+    # Initializer for the bias, if used and not gated by another config option.
+    bias_init: nn.initializers.Initializer = nn.initializers.zeros_init()
+    # Optional sharding for the bias.
+    bias_sharding: types.Sharding | None = None
+    # Optional name for the layer.
+    name: str | None = None
+
+    def make(self) -> 'MaskedDenseV2':
+      return MaskedDenseV2(self, name=self.name)
+
+  config: Config
+
+  @nn.nowrap
+  def get_output_dtype(
+      self,
+      input_dtype: types.DType,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.DType:
+    return utils.get_promoted_dtype(
+        input_dtype, self.config.param_dtype, dtype=self.config.compute_dtype
+    )
+
+  @property
+  def receptive_field_per_step(self) -> dict[int, types.ReceptiveField]:
+    return {0: (-self.config.num_steps + 1, 0)}
+
+  @nn.nowrap
+  def get_output_shape(
+      self,
+      input_shape: types.ShapeLike,
+      constants: types.Constants | None = None,
+  ) -> types.Shape:
+    del constants
+    # TODO(b/563517607): Support rank > 3 inputs.
+    if len(input_shape) != 1:
+      raise ValueError(
+          f'MaskedDenseV2 requires rank 3 input. Got: {input_shape=}'
+      )
+    return tuple(input_shape[:-1]) + (self.config.features,)
+
+  def get_initial_state(
+      self,
+      batch_size: int,
+      input_spec: types.ChannelSpec,
+      *,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> types.State:
+    del constants
+    # TODO(b/563517607): Support rank > 3 inputs.
+    if len(input_spec.shape) != 1:
+      raise ValueError(
+          f'MaskedDenseV2 requires rank 3 input. Got: {input_spec=}'
+      )
+
+    input_dim = input_spec.shape[0]
+
+    # When executing step-by-step, we need a buffer for tracking past inputs.
+    # TODO(b/338656992): Support continuous batching by removing the unbatched
+    # state.
+    t0 = jnp.array(0, dtype=jnp.int32)
+    input_buffer = types.MaskedSequence(
+        jnp.zeros(
+            (batch_size, self.config.num_steps, input_dim),
+            dtype=input_spec.dtype,
+        ),
+        jnp.zeros((batch_size, self.config.num_steps), dtype=types.MASK_DTYPE),
+    )
+    return t0, input_buffer
+
+  def _get_params(
+      self, input_dim: int
+  ) -> tuple[list[jax.Array], jax.Array | None]:
+    kernels = []
+    for t in range(self.config.num_steps):
+      kernel_shape = (
+          t + 1,
+          input_dim,
+          self.config.features,
+      )
+      kernel_init = utils.shard_initializer(
+          self.config.kernel_init,
+          self.config.kernel_sharding,
+          projectable=True,
+          axes_types=(
+              meta.AxisType.FANIN,
+              meta.AxisType.FANIN,
+              None,
+          ),
+      )
+      kernel = self.param(
+          f'kernel_{t}', kernel_init, kernel_shape, self.config.param_dtype
+      )
+      kernels.append(kernel)
+
+    if self.config.use_bias:
+      bias_shape = (self.config.num_steps, self.config.features)
+      bias_init = utils.shard_initializer(
+          self.config.bias_init, self.config.bias_sharding
+      )
+      bias = self.param('bias', bias_init, bias_shape, self.config.param_dtype)
+    else:
+      bias = None
+
+    return kernels, bias
+
+  @types.check_layer
+  @nn.compact
+  def layer(
+      self,
+      x: types.Sequence,
+      *,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> types.Sequence:
+    del training, constants
+
+    # TODO(b/563517607): Support rank > 3 inputs.
+    if x.ndim != 3:
+      raise ValueError(f'MaskedDenseV2 requires rank 3 input. Got: {x.shape=}')
+
+    time_delta = x.shape[1]
+    if time_delta > self.config.num_steps:
+      raise ValueError(
+          f'Sequence length {time_delta} exceeds num_steps '
+          f'{self.config.num_steps}.'
+      )
+
+    kernels, bias = self._get_params(x.shape[-1])
+
+    inputs = x.mask_invalid().values
+    inputs, *kernels, bias = nn.dtypes.promote_dtype(
+        inputs, *kernels, bias, dtype=self.config.compute_dtype, inexact=False
+    )
+
+    outputs = []
+    for t in range(time_delta):
+      x_slice = inputs[:, : t + 1, :]
+      y_t = jnp.einsum(
+          'bti,tio->bo',
+          x_slice,
+          kernels[t],
+          precision=self.config.precision,
+      )
+      if bias is not None:
+        y_t = utils.bias_add(y_t, bias[t])
+      outputs.append(y_t)
+
+    ret = jnp.stack(outputs, axis=1)
+
+    if self.config.activation is not None:
+      ret = self.config.activation(ret)
+
+    # Never preserve x's masked state, matching causal dense semantics.
+    return types.Sequence(ret, x.mask)
+
+  @types.check_step
+  @nn.compact
+  def step(
+      self,
+      x: types.Sequence,
+      state: types.State,
+      *,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> tuple[types.Sequence, types.State]:
+    """Steps forward, input shape: [..., block_size, num_groups]."""
+    del training, constants
+
+    # TODO(b/563517607): Support rank > 3 inputs.
+    if x.ndim != 3:
+      raise ValueError(f'MaskedDenseV2 requires rank 3 input. Got: {x.shape=}')
+
+    num_steps = self.config.num_steps
+    start_time, input_buffer = state
+    time_delta = x.shape[1]
+    end_time = start_time + time_delta
+    _check_step_bounds(start_time, end_time, num_steps)
+
+    # Append new input to end of buffer and truncate at the front:
+    # e.g., [0, 0, x0, x1] -> [0, x0, x1, x2], where new input is [x2].
+    input_buffer = input_buffer.concatenate(x.mask_invalid())
+    input_buffer = input_buffer[:, -num_steps:]
+    # Roll buffer so padding is at the end:
+    # e.g., [0, x0, x1, x2] -> [x0, x1, x2, 0]
+    step_input = jnp.roll(input_buffer.values, shift=end_time, axis=1)
+
+    kernels, bias = self._get_params(x.shape[-1])
+
+    step_input, *kernels, bias = nn.dtypes.promote_dtype(
+        step_input,
+        *kernels,
+        bias,
+        dtype=self.config.compute_dtype,
+        inexact=False,
+    )
+
+    if time_delta == 1:
+      # For single step decoding, dispatch directly to the relevant kernel
+      # without materializing a padded 4D tensor.
+      def make_branch(t: int):
+        def branch_fn(buf: jax.Array) -> jax.Array:
+          x_slice = buf[:, : t + 1, :]
+          y_t = jnp.einsum(
+              'bti,tio->bo',
+              x_slice,
+              kernels[t],
+              precision=self.config.precision,
+          )
+          if bias is not None:
+            y_t = utils.bias_add(y_t, bias[t])
+          return y_t
+
+        return branch_fn
+
+      branches = [make_branch(t) for t in range(num_steps)]
+      ret = jax.lax.switch(start_time, branches, step_input)
+      ret = jnp.expand_dims(ret, axis=1)
+    else:
+      # Construct a [T, T', I, O] tensor from per-step kernels for dynamic
+      # slicing.
+      padded_kernels = jnp.stack(
+          [
+              jnp.pad(k, ((0, num_steps - (t + 1)), (0, 0), (0, 0)))
+              for t, k in enumerate(kernels)
+          ],
+          axis=1,
+      )
+
+      # Slice kernel for current output timesteps [num_steps, time_delta, I, O]
+      step_kernel = jax.lax.dynamic_slice_in_dim(
+          padded_kernels, start_time, time_delta, axis=1
+      )
+
+      ret = jnp.einsum(
+          'BTI,TtIO->BtO',
+          step_input,
+          step_kernel,
+          precision=self.config.precision,
+      )
+      if bias is not None:
+        step_bias = jax.lax.dynamic_slice_in_dim(
+            bias, start_time, time_delta, axis=0
+        )
+        ret = utils.bias_add(ret, step_bias)
+
+    if self.config.activation is not None:
+      ret = self.config.activation(ret)
+
+    y = types.Sequence(ret, x.mask)
+    state = (end_time, input_buffer)
+    return y, state
 
 
 @checkify.checkify

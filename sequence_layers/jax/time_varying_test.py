@@ -641,5 +641,203 @@ class MaskedDenseTest(test_utils.SequenceLayerTest):
     )
 
 
+class MaskedDenseV2Test(test_utils.SequenceLayerTest):
+
+  def test_v1_v2_equivalence(self):
+    key = jax.random.PRNGKey(1234)
+    batch_size = 2
+    num_steps = 4
+    input_dim, output_dim = 3, 5
+
+    input_shape = (batch_size, num_steps, input_dim)
+    x = test_utils.random_sequence(*input_shape, random_lengths=False)
+
+    l_v1 = time_varying.MaskedDense.Config(
+        features=output_dim,
+        num_steps=num_steps,
+        bias_init=nn.initializers.normal(),
+    ).make()
+    l_v1 = self.init_and_bind_layer(key, l_v1, x)
+    v1_params = flax.core.meta.unbox(l_v1.variables)['params']
+
+    v2_params = {'params': {}}
+    for t in range(num_steps):
+      v2_params['params'][f'kernel_{t}'] = v1_params['kernel'][: t + 1, t, :, :]
+    v2_params['params']['bias'] = v1_params['bias']
+
+    l_v2 = (
+        time_varying.MaskedDenseV2.Config(
+            features=output_dim,
+            num_steps=num_steps,
+        )
+        .make()
+        .bind(v2_params)
+    )
+
+    # Compare layer() mode
+    y_v1 = l_v1.layer(x, training=False)
+    y_v2 = l_v2.layer(x, training=False)
+    chex.assert_trees_all_close(y_v1.values, y_v2.values, rtol=1e-6, atol=1e-6)
+
+    # Compare step() mode
+    state_v1 = l_v1.get_initial_state(
+        batch_size, x.channel_spec, training=False
+    )
+    state_v2 = l_v2.get_initial_state(
+        batch_size, x.channel_spec, training=False
+    )
+    for i in range(num_steps):
+      x_i = x[:, i : i + 1]
+      y_v1_step, state_v1 = l_v1.step(x_i, state_v1, training=False)
+      y_v2_step, state_v2 = l_v2.step(x_i, state_v2, training=False)
+      chex.assert_trees_all_close(
+          y_v1_step.values, y_v2_step.values, rtol=1e-6, atol=1e-6
+      )
+
+  def test_causality(self):
+    key = jax.random.PRNGKey(1234)
+    batch_size = 2
+    num_steps = 3
+    input_dim, output_dim = 4, 5
+
+    input_shape = (batch_size, num_steps, input_dim)
+    output_shape = (batch_size, num_steps, output_dim)
+
+    l = time_varying.MaskedDenseV2.Config(
+        features=output_dim,
+        num_steps=num_steps,
+        bias_init=nn.initializers.normal(),
+    ).make()
+    x = test_utils.random_sequence(*input_shape, random_lengths=False)
+    l = self.init_and_bind_layer(key, l, x)
+
+    @jax.jit
+    def forward_fn(x):
+      # We can't pass mask through jacfwd.
+      x = types.Sequence.from_values(x)
+      return l.layer(x, training=False).values
+
+    y = forward_fn(x.values)
+    self.assertEqual(y.shape, output_shape)
+
+    # Confirm that autoregressive causality is obeyed.
+    # Take Jacobian of y=[By, Ty, O] wrt x=[Bx, Tx, I].
+    jac = jax.jacfwd(forward_fn)(x.values)  # [By, Ty, O, Bx, Tx, I]
+
+    self.assertEqual(jac.shape, output_shape + input_shape)
+
+    # Reduce Jacobian across channel dim to get boolean connectedness.
+    # [By, Ty, O, Bx, Tx, I] -> [By, Ty, Bx, Tx]
+    connected = jnp.any(jnp.not_equal(jac, 0.0), axis=[2, 5])
+
+    for by in range(batch_size):
+      for bx in range(batch_size):
+        for ty in range(num_steps):  # y[by, ty]
+          if bx == by:
+            # For matching batch index, y[n] is only connected to x[<=n].
+            for tx in range(ty + 1):  # x[bx=by, tx<=ty]
+              self.assertTrue(connected[by, ty, bx, tx])
+            for tx in range(ty + 1, num_steps):  # x[bx=by, tx>ty]
+              self.assertFalse(connected[by, ty, bx, tx])
+          else:
+            # For non-matching batch index, nothing is connected.
+            for tx in range(num_steps):  # x[bx!=by, tx]
+              self.assertFalse(connected[by, ty, bx, tx])
+
+  def test_masked_dense_v2(self):
+    key = jax.random.PRNGKey(1234)
+    batch_size = 2
+    # We need to support more steps than the input time dim because
+    # verify_contract() pads the input in various ways.
+    input_time, num_steps = 4, 8
+    input_dim, output_dim = 5, 6
+
+    l = time_varying.MaskedDenseV2.Config(
+        features=output_dim,
+        num_steps=num_steps,
+        bias_init=nn.initializers.normal(),
+    ).make()
+    x = test_utils.random_sequence(batch_size, input_time, input_dim)
+    l = self.init_and_bind_layer(key, l, x)
+    self.assertTrue(l.supports_step)
+    self.assertEqual(l.block_size, 1)
+    self.assertEqual(l.output_ratio, 1)
+    self.assertEqual(l.get_output_shape_for_sequence(x), (output_dim,))
+
+    # Don't use NaN for padding invariance checks since they can pass through
+    # the causality mask.
+    self.verify_contract(
+        l,
+        x,
+        training=False,
+        padding_invariance_pad_value=1e9,
+        test_receptive_field=False,
+    )
+
+    variables = flax.core.meta.unbox(l.variables)
+    expected_params = {
+        f'kernel_{t}': jnp.zeros((t + 1, input_dim, output_dim))
+        for t in range(num_steps)
+    }
+    expected_params['bias'] = jnp.zeros((num_steps, output_dim))
+    chex.assert_trees_all_equal_shapes_and_dtypes(
+        variables,
+        {'params': expected_params},
+    )
+
+  @parameterized.product(
+      test_utils.standard_dtype_configs(),
+      use_bias=(True, False),
+  )
+  def test_dtypes(self, param_dtype, input_dtype, compute_dtype, use_bias):
+    key = jax.random.PRNGKey(1234)
+    batch_size = 2
+    # We need to support more steps than the input time dim because
+    # verify_contract() pads the input in various ways.
+    input_time, num_steps = 4, 8
+    input_dim, output_dim = 5, 6
+    l = time_varying.MaskedDenseV2.Config(
+        output_dim,
+        num_steps=num_steps,
+        use_bias=use_bias,
+        bias_init=nn.initializers.normal(),
+        compute_dtype=compute_dtype,
+        param_dtype=param_dtype,
+        name='masked_dense_v2',
+    ).make()
+    x = test_utils.random_sequence(
+        batch_size, input_time, input_dim, random_mask=True, dtype=input_dtype
+    )
+    l = self.init_and_bind_layer(key, l, x)
+    # Don't use NaN for padding invariance checks since they can pass through
+    # the causality mask.
+    y = self.verify_contract(
+        l,
+        x,
+        training=False,
+        padding_invariance_pad_value=1e9,
+        test_receptive_field=False,
+        **test_utils.get_grad_tols(l, x, param_dtype, compute_dtype),  # pyrefly: ignore[bad-argument-type]
+    )
+    if compute_dtype:
+      self.assertEqual(y.dtype, compute_dtype)
+
+    expected_params = {
+        f'kernel_{t}': jnp.zeros(
+            (t + 1, input_dim, output_dim), dtype=param_dtype
+        )
+        for t in range(num_steps)
+    }
+    if use_bias:
+      expected_params['bias'] = jnp.zeros(
+          (num_steps, output_dim), dtype=param_dtype
+      )
+
+    chex.assert_trees_all_equal_shapes_and_dtypes(
+        flax.core.meta.unbox(l.variables),
+        {'params': expected_params},
+    )
+
+
 if __name__ == '__main__':
   test_utils.main()
