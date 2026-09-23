@@ -1713,6 +1713,7 @@ class Embedding(types.Stateless):
     # Optional name for the layer.
     name: str | None = None
     embedding_param_name: str = 'embedding'
+    projectable: bool = True
 
     def make(self) -> 'Embedding':
       return Embedding(self, name=self.name)
@@ -1725,6 +1726,8 @@ class Embedding(types.Stateless):
         utils.shard_initializer(
             self.config.embedding_init,
             self.config.embedding_sharding,
+            projectable=self.config.projectable,
+            axes_types=(meta.AxisType.CHANNEL, meta.AxisType.FANIN),
             labels=frozenset([meta.IS_EMBEDDING]),
         ),
         (self.config.num_embeddings, self.config.dimension),

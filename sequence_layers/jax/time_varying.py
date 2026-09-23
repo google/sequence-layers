@@ -88,6 +88,7 @@ class SequenceEmbedding(types.SequenceLayer):
     round_num_embeddings_to_multiple_of: int | None = None
     # Optional name for the layer.
     name: str | None = None
+    projectable: bool = True
 
     def __post_init__(self):
       # Ensure hashable sequence type.
@@ -130,7 +131,11 @@ class SequenceEmbedding(types.SequenceLayer):
     self.embedding = self.param(
         'embedding',
         utils.shard_initializer(
-            self.config.embedding_init, self.config.embedding_sharding
+            self.config.embedding_init,
+            self.config.embedding_sharding,
+            projectable=self.config.projectable,
+            axes_types=(meta.AxisType.CHANNEL, meta.AxisType.FANIN),
+            labels=frozenset([meta.IS_EMBEDDING]),
         ),
         (
             num_embeddings,
