@@ -29,6 +29,7 @@ __all__ = (
     # go/keep-sorted start
     'MaskedDense',
     'MaskedDenseV2',
+    'SequenceAffine',
     'SequenceDense',
     'SequenceEmbedding',
     # go/keep-sorted end
@@ -991,6 +992,147 @@ class MaskedDenseV2(types.SequenceLayer):
     y = types.Sequence(ret, x.mask)
     state = (end_time, input_buffer)
     return y, state
+
+
+class SequenceAffine(
+    types.PreservesShape, types.PreservesType, types.SequenceLayer
+):
+  """Step-dependent affine transformation layer.
+
+  Provides step-dependent scale and bias parameters up to num_steps, where
+  the sequence step determines which scale and shift parameters are used.
+  The parameter shape is automatically inferred from the input sequence's
+  channel shape.
+  """
+
+  @dataclasses.dataclass(frozen=True)
+  class Config(types.SequenceLayerConfig):
+    """Config for SequenceAffine."""
+
+    # The number of valid timesteps for the SequenceAffine layer.
+    num_steps: int
+    # Whether to use step-dependent multiplicative scale.
+    use_scale: bool = True
+    # Whether to use step-dependent additive bias/shift.
+    use_bias: bool = True
+    # Initializer for scale parameters.
+    scale_init: nn.initializers.Initializer = nn.initializers.ones_init()
+    # Initializer for bias parameters.
+    bias_init: nn.initializers.Initializer = nn.initializers.zeros_init()
+    # Optional sharding for layer parameters (shared across scale and bias).
+    sharding: types.Sharding | None = None
+    # Dtype for layer parameters.
+    param_dtype: types.DType = jnp.float32  # pyrefly: ignore[bad-assignment]
+    # Optional layer name.
+    name: str | None = None
+
+    def make(self) -> 'SequenceAffine':
+      return SequenceAffine(self, name=self.name)
+
+  config: Config
+
+  @property
+  def receptive_field_per_step(self) -> dict[int, types.ReceptiveField]:
+    return {0: (0, 0)}
+
+  def get_initial_state(
+      self,
+      batch_size: int,
+      input_spec: types.ChannelSpec,
+      *,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> types.State:
+    del batch_size
+    del input_spec
+    del constants
+    # TODO(b/338656992): Support continuous batching by removing the unbatched
+    # state.
+    return jnp.array(0, dtype=jnp.int32)
+
+  @types.check_layer
+  def layer(
+      self,
+      x: types.Sequence,
+      *,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> types.Sequence:
+    y, _ = self.step(x, 0, training=training, constants=constants)
+    return y
+
+  @types.check_step
+  @nn.compact
+  def step(
+      self,
+      x: types.Sequence,
+      step: types.State,
+      *,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> tuple[types.Sequence, types.State]:
+    del training
+    del constants
+
+    num_steps = self.config.num_steps
+    start_time = step
+    time_delta = x.shape[1]
+    end_time = start_time + time_delta
+    _check_step_bounds(start_time, end_time, num_steps)
+
+    channel_shape = x.channel_shape
+    param_shape = (num_steps, *channel_shape)
+    slice_size = min(num_steps, time_delta)
+
+    ret = x.values
+
+    if self.config.use_scale:
+      scale_init = utils.shard_initializer(
+          self.config.scale_init, self.config.sharding
+      )
+      scale = self.param(
+          'scale', scale_init, param_shape, self.config.param_dtype
+      )
+      step_scale = jax.lax.dynamic_slice_in_dim(
+          scale, start_index=start_time, slice_size=slice_size, axis=0
+      )
+      if pad_amount := max(0, time_delta - step_scale.shape[0]):
+        step_scale = jnp.pad(
+            step_scale,
+            ((0, pad_amount),) + ((0, 0),) * len(channel_shape),
+        )
+      step_scale = jnp.reshape(
+          step_scale.astype(ret.dtype), (1, time_delta) + channel_shape
+      )
+      ret = ret * step_scale
+
+    if self.config.use_bias:
+      bias_init = utils.shard_initializer(
+          self.config.bias_init, self.config.sharding
+      )
+      bias = self.param('bias', bias_init, param_shape, self.config.param_dtype)
+      step_bias = jax.lax.dynamic_slice_in_dim(
+          bias, start_index=start_time, slice_size=slice_size, axis=0
+      )
+      if pad_amount := max(0, time_delta - step_bias.shape[0]):
+        step_bias = jnp.pad(
+            step_bias,
+            ((0, pad_amount),) + ((0, 0),) * len(channel_shape),
+        )
+      step_bias = jnp.reshape(
+          step_bias.astype(ret.dtype), (1, time_delta) + channel_shape
+      )
+      ret = ret + step_bias
+
+    steps_valid = (start_time + jnp.arange(time_delta)) < num_steps
+    steps_valid = steps_valid.reshape(
+        (1,) + steps_valid.shape + (1,) * (ret.ndim - 2)
+    )
+    ret = jnp.where(steps_valid, ret, jnp.full_like(ret, jnp.nan))
+
+    # Preserve masked state if no bias is in use.
+    apply_fn = x.apply_values if self.config.use_bias else x.apply_values_masked
+    return apply_fn(lambda _: ret), end_time
 
 
 @checkify.checkify

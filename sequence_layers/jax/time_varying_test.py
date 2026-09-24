@@ -839,5 +839,156 @@ class MaskedDenseV2Test(test_utils.SequenceLayerTest):
     )
 
 
+class SequenceAffineTest(test_utils.SequenceLayerTest):
+
+  @parameterized.product(
+      training=(False, True),
+      shape=((2, 4, 6), (2, 4, 3, 5)),
+  )
+  def test_sequence_affine(self, training, shape):
+    key = jax.random.PRNGKey(1234)
+    num_steps = 8
+    channel_shape = shape[2:]
+    l = time_varying.SequenceAffine.Config(
+        num_steps=num_steps,
+        scale_init=nn.initializers.normal(),
+        bias_init=nn.initializers.normal(),
+        name='sequence_affine',
+    ).make()
+    x = test_utils.random_sequence(*shape)
+    l = self.init_and_bind_layer(key, l, x)
+
+    self.assertTrue(l.supports_step)
+    self.assertEqual(l.block_size, 1)
+    self.assertEqual(l.output_ratio, 1)
+    self.assertEqual(l.name, 'sequence_affine')
+    self.assertEqual(l.get_output_shape_for_sequence(x), channel_shape)
+
+    self.verify_contract(l, x, training=training)
+    chex.assert_trees_all_equal_shapes_and_dtypes(
+        flax.core.meta.unbox(l.variables),
+        {
+            'params': {
+                'scale': jnp.zeros((num_steps, *channel_shape)),
+                'bias': jnp.zeros((num_steps, *channel_shape)),
+            }
+        },
+    )
+
+  def test_matches_per_step(self):
+    key = jax.random.PRNGKey(1234)
+    batch_size, seqlen, input_dim = 2, 4, 6
+    num_steps = 8
+    l = time_varying.SequenceAffine.Config(
+        num_steps=num_steps,
+        scale_init=nn.initializers.normal(),
+        bias_init=nn.initializers.normal(),
+        name='sequence_affine',
+    ).make()
+    x = test_utils.random_sequence(batch_size, seqlen, input_dim)
+    l = self.init_and_bind_layer(key, l, x)
+
+    params = flax.core.meta.unbox(l.variables)['params']
+    scale = params['scale']
+    bias = params['bias']
+
+    y = l.layer(x, training=False)
+
+    # Calculate expected output by applying per-step scale and bias.
+    ys = []
+    for i in range(seqlen):
+      x_i = x[:, i : i + 1]
+      scaled = x_i.values * scale[i] + bias[i]
+      ys.append(x_i.apply_values(lambda _, s=scaled: s))
+
+    expected = types.Sequence.concatenate_sequences(ys).mask_invalid()
+    self.assertSequencesClose(y, expected)
+
+  def test_out_of_range(self):
+    key = jax.random.PRNGKey(1234)
+    num_steps = 8
+    # Include one out of range step.
+    x = types.Sequence.from_values(
+        jnp.arange(1, num_steps + 2, dtype=jnp.float32)[
+            jnp.newaxis, :, jnp.newaxis
+        ]
+    )
+
+    l = time_varying.SequenceAffine.Config(
+        num_steps=num_steps,
+        name='sequence_affine',
+    ).make()
+    l = self.init_and_bind_layer(key, l, x)
+
+    y = l.layer(x, training=False)
+    y_step, _, _ = utils.step_by_step_dynamic(l, x, training=False)
+
+    # The final step is all NaN since it's out of range.
+    self.assertAllEqual(jnp.isnan(y.values[0, -1, :]), True)
+    self.assertAllEqual(jnp.isnan(y_step.values[0, -1, :]), True)
+
+    # Steps in range are not NaN.
+    self.assertAllEqual(jnp.isnan(y.values[0, :-1, :]), False)
+    self.assertAllEqual(jnp.isnan(y_step.values[0, :-1, :]), False)
+
+  @parameterized.product(
+      test_utils.standard_dtype_configs(param=True, input=True, compute=False),
+      use_bias=(True, False),
+      use_scale=(True, False),
+  )
+  def test_dtypes(self, param_dtype, input_dtype, use_bias, use_scale):
+    key = jax.random.PRNGKey(1234)
+    shape = (2, 4, 4, 8)
+    channel_shape = shape[2:]
+    num_steps = 8
+    layer = time_varying.SequenceAffine.Config(
+        num_steps=num_steps,
+        use_bias=use_bias,
+        use_scale=use_scale,
+        param_dtype=param_dtype,
+    ).make()
+    inputs = test_utils.random_sequence(*shape, dtype=input_dtype)
+    layer = self.init_and_bind_layer(key, layer, inputs)
+
+    self.verify_contract(
+        layer,
+        inputs,
+        training=False,
+        **test_utils.get_grad_tols(layer, inputs, param_dtype, input_dtype),  # pyrefly: ignore[bad-argument-type]
+    )
+
+    expected_params = {}
+    if use_scale:
+      expected_params['scale'] = jnp.zeros(
+          (num_steps, *channel_shape), dtype=param_dtype
+      )
+    if use_bias:
+      expected_params['bias'] = jnp.zeros(
+          (num_steps, *channel_shape), dtype=param_dtype
+      )
+
+    expected_variables = {'params': expected_params} if expected_params else {}
+    chex.assert_trees_all_equal_shapes_and_dtypes(
+        flax.core.meta.unbox(layer.variables),
+        expected_variables,
+    )
+
+  def test_zero_init_scale(self):
+    key = jax.random.PRNGKey(1234)
+    num_steps = 8
+    x = test_utils.random_sequence(2, 4, 5)
+    layer = time_varying.SequenceAffine.Config(
+        num_steps=num_steps,
+        use_scale=True,
+        use_bias=False,
+        scale_init=nn.initializers.zeros_init(),
+    ).make()
+    layer = self.init_and_bind_layer(key, layer, x)
+    y = layer.layer(x, training=False)
+    chex.assert_trees_all_close(
+        y.values, jnp.zeros_like(y.values), rtol=1e-6, atol=1e-6
+    )
+
+
 if __name__ == '__main__':
   test_utils.main()
