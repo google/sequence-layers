@@ -1100,6 +1100,18 @@ class Repeat(types.Emitting):
   def _get_child_property(
       self, property_fn: Callable[[types.SequenceLayer], T]
   ) -> T:
+    """Returns `property_fn` applied to the child layer inside `nn.scan`.
+
+    `nn.scan` may call its body more than once, so `property_fn` must not have
+    side effects and must return the same hashable value on every call.
+
+    Args:
+      property_fn: Computes a value from the child layer.
+
+    Raises:
+      ValueError: If `property_fn` does not return the same value on every
+        call.
+    """
     results = []
 
     def scan_fn(
@@ -1202,34 +1214,24 @@ class Repeat(types.Emitting):
     return overall_rf_per_step
 
   def get_accumulated_input_latency(self, input_latency: int) -> int:
-    result = [input_latency]
 
-    def scan_fn(
-        child_layer: types.SequenceLayer,
-        scan_carry,
-        scan_input,
-    ):
-      result[0] = child_layer.get_accumulated_input_latency(result[0])
-      return scan_carry, scan_input
+    def accumulate(child_layer: types.SequenceLayer) -> int:
+      latency = input_latency
+      for _ in range(self.config.num_repeats):
+        latency = child_layer.get_accumulated_input_latency(latency)
+      return latency
 
-    self._build_child_layer_scanner(scan_fn)(self.child_layer, (), ())
-    input_latency = result[0]
-    return input_latency
+    return self._get_child_property(accumulate)
 
   def get_accumulated_output_latency(self, output_latency: int) -> int:
-    result = [output_latency]
 
-    def scan_fn(
-        child_layer: types.SequenceLayer,
-        scan_carry,
-        scan_input,
-    ):
-      result[0] = child_layer.get_accumulated_output_latency(result[0])
-      return scan_carry, scan_input
+    def accumulate(child_layer: types.SequenceLayer) -> int:
+      latency = output_latency
+      for _ in range(self.config.num_repeats):
+        latency = child_layer.get_accumulated_output_latency(latency)
+      return latency
 
-    self._build_child_layer_scanner(scan_fn)(self.child_layer, (), ())
-    output_latency = result[0]
-    return output_latency
+    return self._get_child_property(accumulate)
 
   @property
   def block_size(self) -> int:

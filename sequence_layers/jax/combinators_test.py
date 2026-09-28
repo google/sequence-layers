@@ -1399,7 +1399,8 @@ class RepeatTest(test_utils.SequenceLayerTest, parameterized.TestCase):
       )
     self.assertSequencesClose(y, y_manual.mask_invalid())
 
-  def test_conv1d(self):
+  @parameterized.parameters(2, 3)
+  def test_conv1d(self, num_repeats):
     key = jax.random.PRNGKey(1234)
 
     # Repeat a (stateful) strided conv layer.
@@ -1412,7 +1413,7 @@ class RepeatTest(test_utils.SequenceLayerTest, parameterized.TestCase):
             bias_init=nn.initializers.normal(),
             name='conv',
         ),
-        num_repeats=2,
+        num_repeats=num_repeats,
         name='repeat',
     ).make()
 
@@ -1422,8 +1423,9 @@ class RepeatTest(test_utils.SequenceLayerTest, parameterized.TestCase):
     self.assertEqual(l.block_size, 1)
     self.assertEqual(l.output_ratio, 1)
     self.assertTrue(l.supports_step)
-    self.assertEqual(l.input_latency, 4)
-    self.assertEqual(l.output_latency, 4)
+    # Each repeat adds the conv's latency of kernel_size - 1.
+    self.assertEqual(l.input_latency, 2 * num_repeats)
+    self.assertEqual(l.output_latency, 2 * num_repeats)
     self.assertEqual(l.name, 'repeat')
 
     variables = flax.core.meta.unbox(l.variables)
@@ -1432,8 +1434,8 @@ class RepeatTest(test_utils.SequenceLayerTest, parameterized.TestCase):
         {
             'params': {
                 'conv': {
-                    'bias': jnp.zeros((2, 5)),
-                    'kernel': jnp.zeros((2, 3, 5, 5)),
+                    'bias': jnp.zeros((num_repeats, 5)),
+                    'kernel': jnp.zeros((num_repeats, 3, 5, 5)),
                 }
             },
         },
@@ -1459,6 +1461,25 @@ class RepeatTest(test_utils.SequenceLayerTest, parameterized.TestCase):
           vars_i, y_manual, training=False, method=child.layer
       )
     self.assertSequencesClose(y, y_manual.mask_invalid())
+
+  @parameterized.product(
+      num_repeats=(1, 2, 3, 4),
+      # Conv1D (input, output) latencies of (2, 2) and (2, 0).
+      padding=('reverse_causal_valid', 'semicausal_full'),
+  )
+  def test_latency_matches_serial(
+      self, num_repeats: int, padding: types.PaddingModeString
+  ):
+    child = convolution.Conv1D.Config(5, kernel_size=3, padding=padding)
+    # Latencies do not depend on variables, so skip initialization.
+    repeat = (
+        combinators.Repeat.Config(child, num_repeats=num_repeats)
+        .make()
+        .bind({})
+    )
+    serial = combinators.Serial.Config([child] * num_repeats).make().bind({})
+    self.assertEqual(repeat.input_latency, serial.input_latency)
+    self.assertEqual(repeat.output_latency, serial.output_latency)
 
   def test_dot_product_self_attention(self):
     key = jax.random.PRNGKey(1234)
