@@ -457,7 +457,7 @@ class Sequence(
   @override
   def __getitem__(
       self: SequenceSelf,
-      the_slice: slice | tuple[int | slice | None | type(Ellipsis), ...],
+      the_slice: slice | tuple[int | slice | None | type(Ellipsis), ...],  # pyrefly: ignore[invalid-annotation]
   ) -> SequenceSelf:
     """Slices the Sequence values and mask with the provided slice."""
     if isinstance(the_slice, slice):
