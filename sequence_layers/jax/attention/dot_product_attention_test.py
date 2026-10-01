@@ -728,14 +728,32 @@ class DotProductAttentionTest(test_utils.SequenceLayerTest):
           {
               'input_projection': common.SeparateQueryKeyValueProjection(),
               'num_heads': 3,
+              'num_kv_heads': None,
+          },
+          {
+              'input_projection': common.SeparateQueryKeyValueProjection(),
+              'num_heads': 6,
+              'num_kv_heads': 3,
           },
           {
               'input_projection': common.QueryAndKeyValueProjection(),
               'num_heads': 3,
+              'num_kv_heads': None,
+          },
+          {
+              'input_projection': common.QueryAndKeyValueProjection(),
+              'num_heads': 6,
+              'num_kv_heads': 3,
           },
           {
               'input_projection': common.QueryAndSharedKeyValueProjection(),
               'num_heads': 3,
+              'num_kv_heads': None,
+          },
+          {
+              'input_projection': common.QueryAndSharedKeyValueProjection(),
+              'num_heads': 6,
+              'num_kv_heads': 3,
           },
       ),
       attention_sinks=('none', 'embeddings', 'scalars'),
@@ -748,6 +766,7 @@ class DotProductAttentionTest(test_utils.SequenceLayerTest):
           | common.QueryAndSharedKeyValueProjection
       ),
       num_heads: int,
+      num_kv_heads: int | None,
       attention_sinks: Literal['none', 'embeddings', 'scalars'],
   ):
     key = jax.random.PRNGKey(1234)
@@ -759,6 +778,7 @@ class DotProductAttentionTest(test_utils.SequenceLayerTest):
     l = dot_product_attention.DotProductAttention.Config(
         source_name,
         num_heads=num_heads,
+        num_kv_heads=num_kv_heads,
         input_projection=input_projection,
         units_per_head=units_per_head,
         per_dim_scale=True,
@@ -801,6 +821,57 @@ class DotProductAttentionTest(test_utils.SequenceLayerTest):
         grad_atol=1e-5,
         grad_rtol=1e-5,
     )
+
+  @parameterized.product(
+      input_projection=(
+          common.SeparateQueryKeyValueProjection(),
+          common.QueryAndKeyValueProjection(),
+          common.QueryAndSharedKeyValueProjection(),
+      ),
+      num_kv_heads=(1, 2),
+  )
+  def test_gqa_matches_mha_with_tiled_kv(self, input_projection, num_kv_heads):
+    key = jax.random.PRNGKey(1234)
+    batch_size, source_time, source_channels, channels = 2, 11, 2, 3
+    num_heads, units_per_head = 4, 5
+    source_name = 'source'
+    constants = {
+        source_name: test_utils.random_sequence(
+            batch_size, source_time, source_channels
+        )
+    }
+    x = test_utils.random_sequence(batch_size, 7, channels)
+
+    def make(n_kv):
+      return dot_product_attention.DotProductAttention.Config(
+          source_name,
+          num_heads=num_heads,
+          num_kv_heads=n_kv,
+          units_per_head=units_per_head,
+          input_projection=input_projection,
+          per_dim_scale=True,
+          precision=jax.lax.Precision.HIGHEST,
+          name='dot_product_attention',
+      ).make()
+
+    gqa = self.init_and_bind_layer(
+        key, make(num_kv_heads), x, randomize_weights=True, constants=constants
+    )
+    mha = make(None)
+    mha_variables = mha.init(key, x, training=False, constants=constants)
+
+    # Query head n attends to KV head n // (num_heads // num_kv_heads).
+    def tile(g, m):
+      if g.shape == m.shape:
+        return g
+      return jnp.repeat(g, num_heads // num_kv_heads, axis=-2)
+
+    mha = mha.bind(jax.tree.map(tile, gqa.variables, mha_variables))
+    self.assertSequencesClose(
+        gqa.layer(x, training=False, constants=constants).mask_invalid(),
+        mha.layer(x, training=False, constants=constants).mask_invalid(),
+    )
+    self.verify_contract(gqa, x, training=False, constants=constants)
 
   def test_recompute_kv_per_step(self):
     """Tests that recompute_kv_per_step re-reads source from constants."""

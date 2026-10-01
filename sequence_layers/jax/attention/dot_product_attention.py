@@ -33,7 +33,8 @@ class DotProductAttention(types.Emitting):
 
     # The key to lookup source sequence from constants dictionary.
     source_name: str
-    # The number of attention heads.
+    # The number of attention heads. If num_kv_heads is set, num_heads must be
+    # divisible by num_kv_heads.
     num_heads: int
     # The number of units per head.
     units_per_head: int
@@ -122,6 +123,9 @@ class DotProductAttention(types.Emitting):
     # the encoder is bidirectional and therefore needs to be re-computed after
     # each block.
     recompute_kv_per_step: bool = False
+    # If set, the number of heads to use for key/value projections. If
+    # num_kv_heads is set, num_heads must be divisible by num_kv_heads.
+    num_kv_heads: int | None = None
     # An optional name for the layer.
     name: str | None = None
 
@@ -178,8 +182,7 @@ class DotProductAttention(types.Emitting):
         name='attention_probabilities_dropout',
     ).make()
 
-    # TODO(b/394829779): Support GQA for DotProductAttention.
-    num_kv_heads = self.config.num_heads
+    num_kv_heads = self.config.num_kv_heads or self.config.num_heads
 
     self.input_projection = self.config.input_projection.make(
         num_query_heads=self.config.num_heads,
@@ -226,7 +229,7 @@ class DotProductAttention(types.Emitting):
           ),
           (
               self.config.num_sink_embeddings,
-              self.config.num_heads,
+              num_kv_heads,
               self.config.units_per_head,
           ),
           self.config.param_dtype,
@@ -244,7 +247,7 @@ class DotProductAttention(types.Emitting):
       self._sink_value_embeddings = jnp.zeros(
           (
               1,
-              self.config.num_heads,
+              num_kv_heads,
               self.config.units_per_head,
           ),
           dtype=self.config.param_dtype,
