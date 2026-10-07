@@ -772,7 +772,7 @@ class _NormalizedDepthwiseConv1D(tf.keras.layers.Conv2D):
   def call(self, inputs, training=None):
     depthwise_kernel = tf.nn.softmax(self.depthwise_kernel, axis=1)
 
-    depthwise_kernel = self.depthwise_dropconnect(  # pyrefly: ignore[not-callable]
+    depthwise_kernel = self.depthwise_dropconnect(
         depthwise_kernel, training=training
     )
 

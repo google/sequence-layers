@@ -319,19 +319,19 @@ class Sequence(
   @override
   def shape(self) -> Shape:
     """Returns the shape of the sequence values."""
-    return self.values.shape  # pyrefly: ignore[missing-attribute]
+    return self.values.shape
 
   @property
   @override
   def ndim(self) -> int:
     """Returns the rank of the sequence values."""
-    return self.values.ndim  # pyrefly: ignore[missing-attribute]
+    return self.values.ndim
 
   @property
   @override
   def channel_shape(self) -> Shape:
     """Returns the channel shape (the shape without batch and time)."""
-    return self.values.shape[2:]  # pyrefly: ignore[missing-attribute]
+    return self.values.shape[2:]
 
   @property
   def channel_spec(self) -> ChannelSpec:
@@ -342,7 +342,7 @@ class Sequence(
   @override
   def dtype(self) -> DType:
     """Returns the dtype of the sequence values."""
-    return self.values.dtype  # pyrefly: ignore[missing-attribute]
+    return self.values.dtype
 
   @classmethod
   def from_lengths(
@@ -350,16 +350,16 @@ class Sequence(
   ) -> 'Sequence':
     """Returns a Sequence for values, with masking information from lengths."""
     values = jnp.asarray(values)  # pyrefly: ignore[bad-assignment]
-    mask = sequence_mask(lengths, maxlen=values.shape[1])  # pyrefly: ignore[missing-attribute]
+    mask = sequence_mask(lengths, maxlen=values.shape[1])
     return MaskedSequence(values, mask) if is_masked else Sequence(values, mask)
 
   @classmethod
   @override
   def from_values(cls, values: ValuesT) -> 'MaskedSequence':
     """Returns a MaskedSequence for values, assuming every timestep is valid."""
-    if values.ndim < 2:  # pyrefly: ignore[missing-attribute]
-      raise ValueError(f'Expected {values.ndim=} to be at least 2.')  # pyrefly: ignore[missing-attribute]
-    return MaskedSequence(values, jnp.ones(values.shape[:2], jnp.bool_))  # pyrefly: ignore[missing-attribute]
+    if values.ndim < 2:
+      raise ValueError(f'Expected {values.ndim=} to be at least 2.')
+    return MaskedSequence(values, jnp.ones(values.shape[:2], jnp.bool_))
 
   @classmethod
   @override
@@ -384,7 +384,7 @@ class Sequence(
   @override
   def expanded_mask(self) -> ExpandedMaskT:
     """Returns the Sequence mask with dimensions expanded to match values."""
-    return self.mask.reshape(self.mask.shape + (1,) * (self.values.ndim - 2))  # pyrefly: ignore[missing-attribute]
+    return self.mask.reshape(self.mask.shape + (1,) * (self.values.ndim - 2))
 
   @override
   def concatenate(self, other: 'Sequence') -> 'Sequence':  # pyrefly: ignore[bad-override]
@@ -452,7 +452,7 @@ class Sequence(
   @override
   def lengths(self) -> jt.Int[jt.ArrayT, 'B']:
     """Returns the number of valid timesteps per batch item."""
-    return jnp.sum(self.mask.astype(jnp.int32), axis=1)  # pyrefly: ignore[missing-attribute]
+    return jnp.sum(self.mask.astype(jnp.int32), axis=1)
 
   @override
   def __getitem__(

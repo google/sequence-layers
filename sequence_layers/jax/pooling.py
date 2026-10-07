@@ -638,7 +638,7 @@ class MinPooling2D(Pooling2DMixin, BaseMinPooling):
           self, 'dilation_rate', utils.normalize_ntuple(self.dilation_rate, 2)
       )
 
-    def make(self) -> 'MinPooling2D':  # pytype: disable=invalid-annotation
+    def make(self) -> 'MinPooling2D':
       return MinPooling2D(self, name=self.name)
 
   config: Config
@@ -691,7 +691,7 @@ class MaxPooling2D(Pooling2DMixin, BaseMaxPooling):
           self, 'dilation_rate', utils.normalize_ntuple(self.dilation_rate, 2)
       )
 
-    def make(self) -> 'MaxPooling2D':  # pytype: disable=invalid-annotation
+    def make(self) -> 'MaxPooling2D':
       return MaxPooling2D(self, name=self.name)
 
   config: Config
@@ -748,7 +748,7 @@ class AveragePooling2D(Pooling2DMixin, BaseAveragePooling):
           self, 'dilation_rate', utils.normalize_ntuple(self.dilation_rate, 2)
       )
 
-    def make(self) -> 'AveragePooling2D':  # pytype: disable=invalid-annotation
+    def make(self) -> 'AveragePooling2D':
       return AveragePooling2D(self, name=self.name)
 
   config: Config
@@ -803,7 +803,7 @@ class MinPooling3D(Pooling3DMixin, BaseMinPooling):
           self, 'dilation_rate', utils.normalize_ntuple(self.dilation_rate, 3)
       )
 
-    def make(self) -> 'MinPooling3D':  # pytype: disable=invalid-annotation
+    def make(self) -> 'MinPooling3D':
       return MinPooling3D(self, name=self.name)
 
   config: Config
@@ -858,7 +858,7 @@ class MaxPooling3D(Pooling3DMixin, BaseMaxPooling):
           self, 'dilation_rate', utils.normalize_ntuple(self.dilation_rate, 3)
       )
 
-    def make(self) -> 'MaxPooling3D':  # pytype: disable=invalid-annotation
+    def make(self) -> 'MaxPooling3D':
       return MaxPooling3D(self, name=self.name)
 
   config: Config
@@ -917,7 +917,7 @@ class AveragePooling3D(Pooling3DMixin, BaseAveragePooling):
           self, 'dilation_rate', utils.normalize_ntuple(self.dilation_rate, 3)
       )
 
-    def make(self) -> 'AveragePooling3D':  # pytype: disable=invalid-annotation
+    def make(self) -> 'AveragePooling3D':
       return AveragePooling3D(self, name=self.name)
 
   config: Config

@@ -104,13 +104,13 @@ class SequenceTest(test_util.SequenceLayerTest, parameterized.TestCase):
 
     # Slicing time with an integer or ellipsis is not allowed.
     with self.assertRaises(ValueError):
-      y = x[..., :]  # pytype: disable=unsupported-operands
+      y = x[..., :]  # pyrefly: ignore[bad-index]
     with self.assertRaises(ValueError):
-      y = x[:, ...]  # pytype: disable=unsupported-operands
+      y = x[:, ...]  # pyrefly: ignore[bad-index]
     with self.assertRaises(ValueError):
-      y = x[0, :]  # pytype: disable=unsupported-operands
+      y = x[0, :]  # pyrefly: ignore[bad-index]
     with self.assertRaises(ValueError):
-      y = x[:, 0]  # pytype: disable=unsupported-operands
+      y = x[:, 0]  # pyrefly: ignore[bad-index]
     # Slicing more than batch/time is not allowed.
     with self.assertRaises(ValueError):
       y = x[:, :, 1:]  # pyrefly: ignore[bad-index]

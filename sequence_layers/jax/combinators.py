@@ -1661,7 +1661,7 @@ class CheckpointGradient(WrapperMixin, types.Emitting):
       training: bool,
       constants: types.Constants | None = None,
   ) -> types.Sequence:
-    @functools.partial(  # pyrefly: ignore[bad-specialization]
+    @functools.partial(
         nn.checkpoint,
         prevent_cse=self.config.prevent_cse,
         policy=self.config.policy,
@@ -1682,7 +1682,7 @@ class CheckpointGradient(WrapperMixin, types.Emitting):
       training: bool,
       constants: types.Constants | None = None,
   ) -> tuple[types.Sequence, types.Emits]:
-    @functools.partial(  # pyrefly: ignore[bad-specialization]
+    @functools.partial(
         nn.checkpoint,
         prevent_cse=self.config.prevent_cse,
         policy=self.config.policy,
@@ -1706,7 +1706,7 @@ class CheckpointGradient(WrapperMixin, types.Emitting):
       training: bool,
       constants: types.Constants | None = None,
   ) -> tuple[types.Sequence, types.State]:
-    @functools.partial(  # pyrefly: ignore[bad-specialization]
+    @functools.partial(
         nn.checkpoint,
         prevent_cse=self.config.prevent_cse,
         policy=self.config.policy,
@@ -1729,7 +1729,7 @@ class CheckpointGradient(WrapperMixin, types.Emitting):
       training: bool,
       constants: types.Constants | None = None,
   ) -> tuple[types.Sequence, types.State, types.Emits]:
-    @functools.partial(  # pyrefly: ignore[bad-specialization]
+    @functools.partial(
         nn.checkpoint,
         prevent_cse=self.config.prevent_cse,
         policy=self.config.policy,

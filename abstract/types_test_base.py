@@ -359,7 +359,7 @@ class SequenceLayerConfigTest(
       def make(self) -> Any:
         return 'dummy_layer'
 
-    config = NonDataclassConfig()  # pytype: disable=not-instantiable
+    config = NonDataclassConfig()  # pyrefly: ignore[bad-instantiation]
     with self.assertRaises(TypeError):
       new_config = config.copy()
       del new_config
@@ -374,7 +374,7 @@ class SequenceLayerConfigTest(
         return 'dummy_layer'
 
       def copy(self, **kwargs) -> Self:
-        return dataclasses.replace(self, **kwargs)  # pytype: disable=wrong-keyword-args
+        return dataclasses.replace(self, **kwargs)
 
     config = Config()
     # dataclasses.replace raises TypeError for unknown arguments

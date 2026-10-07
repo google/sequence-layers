@@ -553,7 +553,7 @@ class Residual(types.Emitting):
     supports_step = self._layer.supports_step
     if self._shortcut_layer:
       supports_step = supports_step and self._shortcut_layer.supports_step
-    return supports_step  # pytype: disable=bad-return-type  # bind-properties
+    return supports_step
 
   @property
   def block_size(self) -> int:
@@ -733,7 +733,7 @@ class Blockwise(types.Emitting):
 
   @property
   def supports_step(self) -> bool:
-    return self._layer.supports_step  # pytype: disable=bad-return-type  # bind-properties
+    return self._layer.supports_step
 
   @property
   def block_size(self) -> int:

@@ -170,7 +170,7 @@ class StatelessPointwiseBroadcasting(
     del constants
     parameter = self._broadcast_parameter
     self._validate(parameter, input_shape)
-    return jnp.broadcast_shapes(input_shape, parameter.shape)  # pyrefly: ignore[bad-return]
+    return jnp.broadcast_shapes(input_shape, parameter.shape)
 
 
 class Scale(StatelessPointwiseBroadcasting):
@@ -678,7 +678,7 @@ class Cast(types.StatelessPointwiseFunctor):
       values: types.ValuesT,
       mask: types.MaskT,
   ) -> tuple[types.ValuesT, types.MaskT]:
-    return values.astype(self.config.dtype), mask  # pyrefly: ignore[missing-attribute]
+    return values.astype(self.config.dtype), mask
 
   @nn.nowrap
   def get_output_dtype(
@@ -1146,7 +1146,7 @@ class Snake(types.PreservesType, types.StatelessPointwiseFunctor):
       values: types.ValuesT,
       mask: types.MaskT,
   ) -> tuple[types.ValuesT, types.MaskT]:
-    channel_shape = values.shape[2:]  # pyrefly: ignore[missing-attribute]
+    channel_shape = values.shape[2:]
     alpha_log = self.param(
         'alpha_log',
         nn.initializers.zeros_init(),
@@ -1165,7 +1165,7 @@ class Snake(types.PreservesType, types.StatelessPointwiseFunctor):
     else:
       beta = alpha
 
-    values += jnp.square(jnp.sin(values * alpha)) / (beta + 1e-12)  # pyrefly: ignore[bad-assignment]
+    values += jnp.square(jnp.sin(values * alpha)) / (beta + 1e-12)
     return values, mask
 
 
@@ -1280,7 +1280,7 @@ class PRelu(types.PreservesType, types.StatelessPointwiseFunctor):
         jnp.where(
             values >= 0,
             values,
-            self.negative_slope.astype(values.dtype) * values,  # pyrefly: ignore[missing-attribute]
+            self.negative_slope.astype(values.dtype) * values,
         ),
         mask,
     )
@@ -1438,9 +1438,8 @@ class Softmax(types.PreservesType, types.StatelessPointwiseFunctor):
       mask: types.MaskT,
   ) -> tuple[types.ValuesT, types.MaskT]:
     axis = self.config.axis
-    if (axis if axis >= 0 else values.ndim + axis) < 2:  # pyrefly: ignore[missing-attribute]
+    if (axis if axis >= 0 else values.ndim + axis) < 2:
       raise ValueError(
-          # pyrefly: ignore[missing-attribute]
           'The softmax cannot be applied on the batch or time dimension (got'
           f' {axis=} for shape={values.shape})'
       )

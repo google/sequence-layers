@@ -96,7 +96,7 @@ def _compute_conv_mask_logical(
   # framing to long mask sequences. Remove when fixed.
   # Discussion: https://chat.google.com/room/AAAAfoV82X8/o2AWMjKjdwY
   if dilation_rate == 1 and kernel_size % stride == 0:
-    num_frames = mask.shape[1] // stride  # pyrefly: ignore[missing-attribute]
+    num_frames = mask.shape[1] // stride
     mask = mask[:, : num_frames * stride]
     mask = jnp.reshape(mask, [mask.shape[0], num_frames, stride])  # pyrefly: ignore[bad-assignment]
 
@@ -315,7 +315,7 @@ def _compute_conv_transpose_output_length(
       kernel_size, dilation_rate
   )
 
-  match padding:  # pytype: disable=incomplete-match
+  match padding:
     case (
         types.PaddingMode.SAME.value
         | types.PaddingMode.CAUSAL.value
@@ -341,7 +341,7 @@ def transpose_conv_explicit_padding(
       kernel_size, dilation_rate
   )
 
-  match padding:  # pytype: disable=incomplete-match
+  match padding:
     case types.PaddingMode.VALID.value:
       pad_amount = (
           effective_kernel_size
