@@ -44,6 +44,7 @@ __all__ = (
     'Emits',
     'Emitting',
     'ExpandedMaskT',
+    'JnpEinsumT',
     'MASK_DTYPE',
     'MaskT',
     'MaskedSequence',
