@@ -13,10 +13,49 @@
 # limitations under the License.
 """Tests for the test utilities."""
 
-from unittest import mock
+from typing import override
 from absl.testing import parameterized
+import jax
+import jax.numpy as jnp
 import numpy as np
+import sequence_layers.jax as sl
 from sequence_layers.jax import test_utils
+from sequence_layers.specs import test_utils_behaviors as spec
+
+
+class ModuleSpecTest(test_utils.SequenceLayerTest, spec.ModuleSpecTest):
+
+  @override
+  def test_module_spec_with_typeguard(self) -> None:
+    self.skipTest(
+        'typeguard v3 has a bug that crashes at runtime when validating method '
+        'signatures of Protocols against module instances.'
+    )
+
+
+class VerifyContractTest(test_utils.SequenceLayerTest, spec.VerifyContractTest):
+
+  @override
+  def get_dummy_layer(self, mismatch: bool):
+    l = super().get_dummy_layer(mismatch)
+    key = jax.random.PRNGKey(1234)
+    x = test_utils.random_sequence(2, 5, 10)
+    l = self.init_and_bind_layer(key, l, x)
+    return l
+
+  def test_verify_contract_with_jax_flags(self):
+    """Tests that disabling optional JAX features (gradients, batching) doesn't crash.
+
+    Default paths (with these flags as True) are tested in all other tests.
+    """
+    layer = self.get_dummy_layer(mismatch=False)
+    x = sl.Sequence(
+        jnp.ones((2, 5, 10)),
+        jnp.ones((2, 5), dtype=bool),
+    )
+    self.verify_contract(
+        layer, x, training=False, test_gradients=False, test_batching=False
+    )
 
 
 class StandardDtypeConfigsTest(test_utils.SequenceLayerTest):
@@ -58,70 +97,18 @@ class StandardDtypeConfigsTest(test_utils.SequenceLayerTest):
     self.assertEqual(expected, names)
 
 
-class NamedProductTest(test_utils.SequenceLayerTest):
+class NamedProductTest(test_utils.SequenceLayerTest, spec.NamedProductTest):
+  pass
 
-  @parameterized.parameters(
-      dict(
-          first=[('a', 'alpha'), ('b', 'beta')],
-          second=[('1', 1), ('2', 2), ('3', 3)],
-          expected=[
-              ('a_1', 'alpha', 1),
-              ('a_2', 'alpha', 2),
-              ('a_3', 'alpha', 3),
-              ('b_1', 'beta', 1),
-              ('b_2', 'beta', 2),
-              ('b_3', 'beta', 3),
-          ],
-      ),
-      dict(
-          first=[{'a': 'alpha', 'testcase_name': 'test'}],
-          second=[('1', 1), ('2', 2)],
-          expected=[
-              ('test_1', 'alpha', 1),
-              ('test_2', 'alpha', 2),
-          ],
-      ),
-      dict(
-          first=[
-              {'letter': 'a', 'testcase_name': 'alpha'},
-              {'testcase_name': 'beta', 'letter': 'b'},
-          ],
-          second=[
-              {'testcase_name': 'one', 'number': 1},
-              {'number': 2, 'testcase_name': 'two'},
-          ],
-          expected=[
-              {'letter': 'a', 'number': 1, 'testcase_name': 'alpha_one'},
-              {'letter': 'a', 'number': 2, 'testcase_name': 'alpha_two'},
-              {'letter': 'b', 'number': 1, 'testcase_name': 'beta_one'},
-              {'letter': 'b', 'number': 2, 'testcase_name': 'beta_two'},
-          ],
-      ),
-  )
-  @mock.patch.object(parameterized, 'named_parameters', autospec=True)
-  def test_builds_named_products(self, mock_fn, first, second, expected):
-    test_utils.named_product(first, second)
-    self.assertSequenceEqual(mock_fn.call_args.args, expected)
 
-  @parameterized.parameters(
-      dict(
-          first=[{'testcase_name': 'alpha', 'letter': 'a'}, {'letter': 'b'}],
-          second=[('1', 1), ('2', 2), ('3', 3)],
-          iterator_without_testcase_name=1,
-      ),
-      dict(
-          first=[{'testcase_name': 'alpha', 'letter': 'a'}],
-          second=[('1', 1), ()],
-          iterator_without_testcase_name=2,
-      ),
-  )
-  def test_raises_on_missing_testcase_names(
-      self, first, second, iterator_without_testcase_name
-  ):
-    with self.assertRaisesRegex(
-        ValueError, str(iterator_without_testcase_name)
-    ):
-      test_utils.named_product(first, second)
+class ZipLongestTest(test_utils.SequenceLayerTest, spec.ZipLongestTest):
+  pass
+
+
+class AssertConfigDefaultsTest(
+    test_utils.SequenceLayerTest, spec.AssertConfigDefaultsTest
+):
+  pass
 
 
 class Shear2dTest(test_utils.SequenceLayerTest):

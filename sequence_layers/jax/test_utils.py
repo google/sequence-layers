@@ -15,22 +15,26 @@
 
 import dataclasses
 import functools
-import itertools
 import logging
 import random
-from typing import Any, Callable, Iterable, Mapping, Sequence as TypingSequence, TypeVar
+import sys
+from typing import Any, Callable, Iterable, Mapping, cast, override
+from typing import Sequence as TypingSequence
+from typing import TypeVar
 
 from absl.testing import absltest
-from absl.testing import parameterized
 import chex
 import flax.linen as nn
 import jax
 import jax.numpy as jnp
 import numpy as np
+from sequence_layers import specs
+from sequence_layers.jax import backend
 from sequence_layers.jax import types
 from sequence_layers.jax import typing as jt
 from sequence_layers.jax import utils
-
+from sequence_layers.specs import backend as backend_spec
+from sequence_layers.specs import test_utils as spec
 
 _SequenceLayerT = TypeVar('_SequenceLayerT', bound=types.SequenceLayer)
 _T = TypeVar('_T')
@@ -67,44 +71,16 @@ def random_sequence(
     A Sequence with the specified dimensions and type. Invalid values timesteps
     are masked.
   """
-  # If random_mask is disabled, default to random_lengths.
-  if random_lengths is None:
-    random_lengths = not random_mask
-  if random_mask and random_lengths:
-    raise ValueError('Must not specify random_mask and random_lengths.')
-  if len(dims) < 2:
-    raise ValueError(
-        'random_sequence expects at least 2 dimensions, got: %s' % (dims,)
-    )
-
-  is_complex = dtype in (np.complex64, np.complex128)
-  is_integer = np.issubdtype(dtype, np.integer)
-
-  if is_complex:
-    np_values = np.random.normal(size=dims) + 1j * np.random.normal(size=dims)
-  elif is_integer:
-    np_values = np.random.randint(low, high, size=dims)  # pyrefly: ignore[no-matching-overload]
-  else:
-    np_values = np.random.normal(size=dims)
-
-  batch_size, time = dims[0], dims[1]
-  values = np_values.astype(dtype)
-  if random_mask:
-    mask = np.random.uniform(size=(batch_size, time)) > 0.5
-  else:
-    if time > 0:
-      if random_lengths:
-        if high_length is None:
-          high_length = time + 1
-        lengths = np.random.randint(
-            low_length, high_length, size=[batch_size]
-        ).astype(np.int32)
-      else:
-        lengths = np.full([batch_size], time).astype(np.int32)
-    else:
-      lengths = np.full([batch_size], 0).astype(np.int32)
-
-    mask = np.arange(time)[np.newaxis, :] < lengths[:, np.newaxis]
+  values, mask = spec._random_sequence_arrays(  # pylint: disable=protected-access
+      *dims,
+      dtype=dtype,
+      random_mask=random_mask,
+      random_lengths=random_lengths,
+      low=low,
+      high=high,
+      low_length=low_length,
+      high_length=high_length,
+  )
   # We cast to jax.Array to avoid being surprised by NumPy promotion rules.
   return types.Sequence(jnp.asarray(values), jnp.asarray(mask)).mask_invalid()
 
@@ -271,33 +247,7 @@ def zip_longest(
     zipped argument internally sorted (target, source). If either input sequence
     was longer, the last element of the shorter input sequence is repeated.
   """
-
-  results = []
-  prev_source, prev_target = None, None
-  for source, target in itertools.zip_longest(sources, targets):
-    # If either runs out ahead-of-time, we repeat the final non-None element.
-    # (This is safest as we cannot inspect the function's defaults.)
-    if source is None:
-      source = prev_source
-    elif target is None:
-      target = prev_target
-
-    if isinstance(target, Mapping):
-      assert isinstance(source, Mapping)
-      results.append({**target, **source})
-    elif isinstance(sources, Iterable):
-      # target is a non-mapping iterable, like tuple or list.
-      if isinstance(source, Mapping):
-        # To match the target, we replace the source with its unlabeled values.
-        source = source.values()
-      results.append((*target, *source))  # pyrefly: ignore[not-iterable]
-      prev_source, prev_target = source, target
-    else:
-      raise NotImplementedError(
-          f'Targets of type {type(target)=} are unsupported.'
-      )
-
-  return results
+  return spec.zip_longest(targets, sources)
 
 
 def named_product(
@@ -322,62 +272,8 @@ def named_product(
     `{first_item_name}_{second_item_name}`. If both iterators' items are
     mappings, the product's items are mappings; otherwise they are ordered
     tuples.
-
-    For example, if `first` is
-    `[{**foo, 'testcase_name': 'foo'}, {**bar, 'testcase_name': 'bar'}]` and
-    `second` is `[['baz', *baz], ['qux', *qux]]`, the items will be
-    `('foo_baz', *foo.values(), *baz), ('foo_qux', *foo.values(), *qux), ...`
-
-  Raises:
-    ValueError: A testcase_name is missing; either an iterator item is empty, or
-      one is a mapping without a `testcase_name` key.
   """
-
-  results = []
-
-  for p1, p2 in itertools.product(first, second):
-
-    for source, parameters in enumerate([p1, p2]):
-      if isinstance(parameters, Mapping):
-        if 'testcase_name' not in parameters:
-          raise ValueError(
-              f'Mapping {parameters} from iterable #{source+1} does not have'
-              ' key `testcase_name`.'
-          )
-      elif not parameters:
-        raise ValueError(
-            f'An sequence from iterable #{source+1} is empty; the first entry'
-            ' is expected to be a testcase name.'
-        )
-
-    # When both are mappings, we merge by key:
-    if isinstance(p1, Mapping) and isinstance(p2, Mapping):
-      testcase_name = f'{p1["testcase_name"]}_{p2["testcase_name"]}'
-      p1 = {k: v for k, v in p1.items() if k != 'testcase_name'}
-      p2 = {k: v for k, v in p2.items() if k != 'testcase_name'}
-      results.append({**p1, **p2, 'testcase_name': testcase_name})
-
-    # Else, we return an ordered tuple based on each parameter set's order:
-    else:
-
-      if isinstance(p1, Mapping):
-        p1_name = p1['testcase_name']
-        p1 = tuple(v for k, v in p1.items() if k != 'testcase_name')
-      else:
-        p1_name = p1[0]
-        p1 = p1[1:]
-
-      if isinstance(p2, Mapping):
-        p2_name = p2['testcase_name']
-        p2 = tuple(v for k, v in p2.items() if k != 'testcase_name')
-      else:
-        p2_name = p2[0]
-        p2 = p2[1:]
-
-      testcase_name = f'{p1_name}_{p2_name}'
-      results.append((testcase_name, *p1, *p2))
-
-  return parameterized.named_parameters(*results)
+  return spec.named_product(first, second)
 
 
 def get_grad_tols(
@@ -777,14 +673,66 @@ def _mask_and_pad_to_max_length(
   return a, b
 
 
-class SequenceLayerTest(parameterized.TestCase):
+class SequenceLayerTest(
+    spec.SequenceLayerTest[types.SequenceLayer, types.Sequence, types.Constants]
+):
   """Base class for SequenceLayer tests."""
 
+  @property
+  @override
+  def sl(self) -> specs.ModuleSpec:
+    import sequence_layers.jax as sl
+
+    return cast(specs.ModuleSpec, sl)
+
+  @property
+  @override
+  def test_utils(self) -> spec.ModuleSpec:
+    return cast(spec.ModuleSpec, sys.modules[__name__])
+
+  @property
+  @override
+  def xp(self) -> backend_spec.xp:
+    return backend.xp
+
+  @property
+  @override
+  def nn(self) -> backend_spec.nn:
+    return backend.nn
+
+  @override
   def setUp(self):
     super().setUp()
     # To avoid flakes, fix random seeds.
     random.seed(123456789)
     np.random.seed(123456789)
+
+  @override
+  def get_variables(self, layer: types.SequenceLayer) -> Mapping[str, Any]:
+    return layer.variables
+
+  @override
+  def random_sequence(
+      self,
+      *dims: int,
+      dtype=jnp.float32,
+      random_mask: bool = False,
+      random_lengths: bool | None = None,
+      low: int | None = 0,
+      high: int | None = 10,
+      low_length: int = 0,
+      high_length: int | None = None,
+  ) -> types.Sequence:
+    return random_sequence(
+        *dims,
+        dtype=dtype,
+        random_mask=random_mask,
+        random_lengths=random_lengths,
+        low=low,
+        high=high,
+        low_length=low_length,
+        high_length=high_length,
+    )
 
   def init_and_bind_layer(
       self,
@@ -835,18 +783,33 @@ class SequenceLayerTest(parameterized.TestCase):
 
     return layer.bind(variables)
 
+  @override
+  def init_layer(
+      self,
+      layer: _SequenceLayerT,
+      x: types.Sequence,
+      bind_only: bool = False,
+      constants: types.Constants | None = None,
+  ) -> _SequenceLayerT:
+    """Initialize and bind variables for JAX."""
+    if bind_only:
+      return layer.bind({})
+    key = jax.random.PRNGKey(1234)
+    return self.init_and_bind_layer(key, layer, x, constants=constants)
+
   def verify_masked(self, x: types.Sequence):
     """Asserts all invalid timesteps in x have values masked to zero."""
     # Manually mask even if x is a MaskedSequence.
     expected = types.Sequence(x.values, x.mask).mask_invalid()
     self.assertAllEqual(x.values, expected.values)
 
+  @override
   def verify_contract(
       self,
       l: types.SequenceLayer,
       x: types.Sequence,
       *,
-      training: bool,
+      training: bool = False,
       constants: types.Constants | None = None,
       stream_constants: bool = False,
       stream_constants_list: list[types.Constants] | None = None,
@@ -864,6 +827,7 @@ class SequenceLayerTest(parameterized.TestCase):
       test_padding_invariance: bool = True,
       test_receptive_field: bool = True,
       test_receptive_field_relaxed: bool = False,
+      **kwargs,
   ) -> types.Sequence:
     """Verifies that the provided layer obeys the SequenceLayer contract.
 
@@ -929,6 +893,7 @@ class SequenceLayerTest(parameterized.TestCase):
       test_receptive_field_relaxed: Whether to test the layer for receptive
         field with relaxed conditions, i.e., allowing the layer to report a
         receptive field that is larger than the actual receptive field.
+      **kwargs: Additional keyword arguments passed to the verifier.
 
     Returns:
       The output of
@@ -1199,6 +1164,7 @@ class SequenceLayerTest(parameterized.TestCase):
             self.assertEqual(receptive_field, expected_receptive_field)
     return y_layer
 
+  @override
   def assertSequencesClose(  # pylint: disable=invalid-name
       self,
       a: types.Sequence,
@@ -1211,6 +1177,7 @@ class SequenceLayerTest(parameterized.TestCase):
     self.assertAllClose(a.values, b.values, atol=atol, rtol=rtol)
     self.assertAllEqual(a.mask, b.mask)
 
+  @override
   def assertSequencesNotClose(  # pylint: disable=invalid-name
       self,
       a: types.Sequence,
@@ -1223,6 +1190,7 @@ class SequenceLayerTest(parameterized.TestCase):
     self.assertNotAllClose(a.values, b.values, atol=atol, rtol=rtol)
     self.assertAllEqual(a.mask, b.mask)
 
+  @override
   def assertSequencesEqual(  # pylint: disable=invalid-name
       self,
       a: types.Sequence,
@@ -1233,6 +1201,7 @@ class SequenceLayerTest(parameterized.TestCase):
     self.assertAllEqual(a.values, b.values)
     self.assertAllEqual(a.mask, b.mask)
 
+  @override
   def assertSequencesNotEqual(  # pylint: disable=invalid-name
       self,
       a: types.Sequence,
@@ -1243,6 +1212,7 @@ class SequenceLayerTest(parameterized.TestCase):
     self.assertNotAllEqual(a.values, b.values)
     self.assertAllEqual(a.mask, b.mask)
 
+  @override
   def assertAllEqual(self, a, b):  # pylint: disable=invalid-name
     """Asserts that two arrays are equal."""
     if jnp.iscomplexobj(a) or jnp.iscomplexobj(b):
@@ -1253,6 +1223,7 @@ class SequenceLayerTest(parameterized.TestCase):
     else:
       chex.assert_trees_all_equal(a, b)
 
+  @override
   def assertAllClose(self, a, b, atol: float = 1e-6, rtol: float = 1e-6):  # pylint: disable=invalid-name
     """Asserts that two arrays have close values."""
     if jnp.iscomplexobj(a) or jnp.iscomplexobj(b):
@@ -1263,6 +1234,7 @@ class SequenceLayerTest(parameterized.TestCase):
     else:
       chex.assert_trees_all_close(a, b, atol=atol, rtol=rtol)
 
+  @override
   def assertNotAllEqual(self, a, b):  # pylint: disable=invalid-name
     """Asserts that two arrays do not have equal values."""
     try:
@@ -1273,6 +1245,7 @@ class SequenceLayerTest(parameterized.TestCase):
         'The two values are equal at all elements. %s %s' % (a, b)
     )
 
+  @override
   def assertNotAllClose(self, a, b, atol: float = 1e-6, rtol: float = 1e-6):  # pylint: disable=invalid-name
     """Asserts that two arrays do not have close values."""
     try:

@@ -13,4 +13,58 @@
 # limitations under the License.
 """Sequence layers in MLX."""
 
-from sequence_layers.mlx.types import *
+from sequence_layers.mlx import backend
+from sequence_layers.mlx import types
+
+# Shared types
+ChannelSpec = types.ChannelSpec
+check_layer = types.check_layer
+check_layer_with_emits = types.check_layer_with_emits
+check_step = types.check_step
+check_step_with_emits = types.check_step_with_emits
+Constants = types.Constants
+DType = types.DType
+Emits = types.Emits
+Emitting = types.Emitting
+HashableArray = types.HashableArray
+MaskedSequence = types.MaskedSequence
+PreservesShape = types.PreservesShape
+PreservesType = types.PreservesType
+Sequence = types.Sequence
+SequenceLayer = types.SequenceLayer
+SequenceLayerConfig = types.SequenceLayerConfig
+Shape = types.Shape
+ShapeDType = types.ShapeDType
+ShapeLike = types.ShapeLike
+State = types.State
+Stateless = types.Stateless
+StatelessPointwise = types.StatelessPointwise
+StatelessEmitting = types.StatelessEmitting
+
+__all__ = [
+    'backend',
+    'types',
+    'Constants',
+    'Sequence',
+    'MaskedSequence',
+    'SequenceLayer',
+    'SequenceLayerConfig',
+    'check_layer',
+    'check_layer_with_emits',
+    'check_step',
+    'check_step_with_emits',
+    'Stateless',
+    'StatelessPointwise',
+    'StatelessEmitting',
+    'PreservesShape',
+    'PreservesType',
+    'Shape',
+    'ShapeDType',
+    'ShapeLike',
+    'DType',
+    'State',
+    'Emits',
+    'Emitting',
+    'HashableArray',
+    'ChannelSpec',
+]

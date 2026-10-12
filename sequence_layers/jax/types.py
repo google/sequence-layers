@@ -18,6 +18,7 @@ import dataclasses
 import fractions
 import functools
 import math
+import types
 import typing
 from typing import Any, Callable, Generic, Iterable, MutableMapping, ParamSpec, Protocol, Self, Sequence as TypingSequence, TypeVar, override
 
@@ -28,9 +29,9 @@ import jax
 from jax import numpy as jnp
 import jaxtyping
 import numpy as np
-from sequence_layers.abstract import types as spec
 from sequence_layers.jax import sharding as sharding_lib
 from sequence_layers.jax import typing as jt
+from sequence_layers.specs import types as spec
 import typeguard
 
 
@@ -44,6 +45,7 @@ __all__ = (
     'Emits',
     'Emitting',
     'ExpandedMaskT',
+    'HashableArray',
     'JnpEinsumT',
     'MASK_DTYPE',
     'MaskT',
@@ -88,10 +90,12 @@ MASK_DTYPE = np.bool_
 
 # A rank 2+ tensor of any type.
 ValuesT = TypeVar('ValuesT', bound=jt.Shaped[jt.ArrayT, 'B T *C'])
+NewValuesT = TypeVar('NewValuesT', bound=jt.Shaped[jt.ArrayT, 'B T *C'])
 
 # A boolean batched mask tensor. True indicates a given timepoint is valid, and
 # False indicates it is invalid.
 MaskT = TypeVar('MaskT', bound=jt.Bool[jt.ArrayT, 'B T'])
+NewMaskT = TypeVar('NewMaskT', bound=jt.Bool[jt.ArrayT, 'B T'])
 
 # An integer batched lengths tensor.
 LengthsT = TypeVar('LengthsT', bound=jt.Int[jt.ArrayT, 'B'])
@@ -175,6 +179,35 @@ Constants = MutableMapping[str, jt.AnyPyTree]
 Emits = jt.AnyPyTree
 ChannelSpec = ShapeDType
 ArrayLike = jax.Array | jax.core.Tracer | jax.core.ShapedArray | np.ndarray
+
+
+def _to_tuple(x: complex | list[Any]) -> complex | tuple[Any, ...]:
+  """Replaces lists in a pytree of complex with tuples."""
+  if isinstance(x, list):
+    return tuple(_to_tuple(i) for i in x)
+  return x
+
+
+@dataclasses.dataclass(frozen=True)
+class HashableArray(spec.HashableArray):
+  """Hashable multidimensional array of tuples."""
+
+  data: complex | tuple[Any, ...]
+  dtype: np.dtype
+
+  @classmethod
+  @override
+  def from_array(cls, x: np.ndarray) -> 'HashableArray':
+    """Creates a HashableArray from a numpy-like array."""
+    x = np.asarray(x)
+    return cls(_to_tuple(x.tolist()), x.dtype)
+
+  @override
+  def to_array(self) -> np.ndarray:
+    """Converts HashableArray back to a numpy array."""
+    return np.asarray(self.data, dtype=self.dtype)
+
+
 # Receptive field:
 # - (start, end) integer input time steps.
 # - Allow floats to accommodate -/+ inf indicating unlimited start/end.
@@ -254,7 +287,7 @@ def sequence_mask(lengths: LengthsT, maxlen: int) -> MaskT:
 
 
 class Sequence(
-    spec.Sequence[ValuesT, MaskT], Generic[ValuesT, MaskT], struct.PyTreeNode
+    struct.PyTreeNode, Generic[ValuesT, MaskT], spec.Sequence[ValuesT, MaskT]
 ):
   """A generic sequence container that preserves masking information."""
 
@@ -335,6 +368,7 @@ class Sequence(
     return self.values.shape[2:]
 
   @property
+  @override
   def channel_spec(self) -> ChannelSpec:
     """Returns a "spec" for this sequence (the channel shape and dtype)."""
     return ChannelSpec(self.channel_shape, self.dtype)
@@ -346,6 +380,7 @@ class Sequence(
     return self.values.dtype
 
   @classmethod
+  @override
   def from_lengths(
       cls, values: ValuesT, lengths: LengthsT, is_masked: bool = False
   ) -> 'Sequence':
@@ -364,7 +399,7 @@ class Sequence(
 
   @classmethod
   @override
-  def concatenate_sequences(cls, sequences: Iterable['Sequence']) -> 'Sequence':  # pyrefly: ignore[bad-override]
+  def concatenate_sequences(cls, sequences: Iterable['Sequence']) -> 'Sequence':
     """Concatenates sequences and their masks on the time axis."""
     values = []
     masks = []
@@ -388,7 +423,7 @@ class Sequence(
     return self.mask.reshape(self.mask.shape + (1,) * (self.values.ndim - 2))
 
   @override
-  def concatenate(self, other: 'Sequence') -> 'Sequence':  # pyrefly: ignore[bad-override]
+  def concatenate(self, other: 'Sequence') -> 'Sequence':
     """Concatenates this sequence with other on the time dimension."""
     values = jnp.concatenate([self.values, other.values], axis=1)
     mask = jnp.concatenate([self.mask, other.mask], axis=1)
@@ -400,41 +435,41 @@ class Sequence(
   @override
   def apply_values(
       self,
-      values_fn: Callable[..., ValuesT],
+      values_fn: Callable[..., NewValuesT],
       *args: ApplyValuesParams.args,  # pyrefly: ignore[not-a-type]
       **kwargs: ApplyValuesParams.kwargs,  # pyrefly: ignore[not-a-type]
-  ) -> 'Sequence':
+  ) -> 'Sequence[NewValuesT, MaskT]':
     """Transforms values with values_fn, assuming result is unmasked."""
     return Sequence(values_fn(self.values, *args, **kwargs), self.mask)
 
   @override
   def apply_values_masked(
-      self: SequenceSelf,
-      values_fn: Callable[..., ValuesT],
+      self,
+      values_fn: Callable[..., NewValuesT],
       *args: ApplyValuesMaskedParams.args,  # pyrefly: ignore[not-a-type]
       **kwargs: ApplyValuesMaskedParams.kwargs,  # pyrefly: ignore[not-a-type]
-  ) -> SequenceSelf:
+  ) -> 'Sequence[NewValuesT, MaskT]':
     """Transforms values with values_fn, preserving masked state."""
     return type(self)(values_fn(self.values, *args, **kwargs), self.mask)
 
   @override
   def apply(
       self,
-      apply_fn: Callable[..., tuple[ValuesT, MaskT]],
+      apply_fn: Callable[..., tuple[NewValuesT, NewMaskT]],
       *args: ApplyParams.args,  # pyrefly: ignore[not-a-type]
       **kwargs: ApplyParams.kwargs,  # pyrefly: ignore[not-a-type]
-  ) -> 'Sequence':
+  ) -> 'Sequence[NewValuesT, NewMaskT]':
     """Transforms values/mask with apply_fn, assuming result is unmasked."""
     values, mask = apply_fn(self.values, self.mask, *args, **kwargs)
     return Sequence(values, mask)
 
   @override
   def apply_masked(
-      self: SequenceSelf,
-      apply_fn: Callable[..., tuple[ValuesT, MaskT]],
+      self,
+      apply_fn: Callable[..., tuple[NewValuesT, NewMaskT]],
       *args: ApplyMaskedParams.args,  # pyrefly: ignore[not-a-type]
       **kwargs: ApplyMaskedParams.kwargs,  # pyrefly: ignore[not-a-type]
-  ) -> SequenceSelf:
+  ) -> 'Sequence[NewValuesT, NewMaskT]':
     """Transforms values/mask with apply_fn, preserving masked state."""
     # TODO(rryan): Dig into bug preventing the use of
     # Callable[Concatenate[ValuesT, MaskT, ApplyMaskedParams], tuple[ValuesT,
@@ -444,9 +479,9 @@ class Sequence(
 
   @override
   def astype(
-      self: SequenceSelf,
+      self,
       dtype: DType | None,
-  ) -> SequenceSelf:
+  ) -> Self:
     """Returns a copy of this sequence with its values cast to dtype."""
     return type(self)(self.values.astype(dtype), self.mask)
 
@@ -457,9 +492,9 @@ class Sequence(
 
   @override
   def __getitem__(
-      self: SequenceSelf,
-      the_slice: slice | tuple[int | slice | None | type(Ellipsis), ...],  # pyrefly: ignore[invalid-annotation]
-  ) -> SequenceSelf:
+      self,
+      the_slice: slice | tuple[int | slice | None | types.EllipsisType, ...],
+  ) -> Self:
     """Slices the Sequence values and mask with the provided slice."""
     if isinstance(the_slice, slice):
       the_slice = (the_slice,)
@@ -475,12 +510,12 @@ class Sequence(
 
   @override
   def pad_time(
-      self: SequenceSelf,
+      self,
       pad_left: jt.ScalarInt,
       pad_right: jt.ScalarInt,
       valid: bool,
       pad_value: jt.Scalar | None = None,
-  ) -> SequenceSelf:
+  ) -> Self:
     """Pads this sequence with timesteps on the left and right.
 
     Args:
@@ -513,7 +548,7 @@ class Sequence(
       return_type = Sequence
     return return_type(values, mask)  # pyrefly: ignore[bad-return]
 
-  def reverse_time(self: SequenceSelf) -> SequenceSelf:
+  def reverse_time(self) -> Self:
     """Reverses the sequence along the time dimension.
 
     Note that this only reverses the physical array with no assumptions about
@@ -527,11 +562,11 @@ class Sequence(
         jnp.flip(self.values, axis=1), jnp.flip(self.mask, axis=1)
     )
 
-  def pad_to_multiple(self, block_size: jt.ScalarInt) -> SequenceSelf:
+  def pad_to_multiple(self, block_size: jt.ScalarInt) -> Self:
     pad_length = (  # pyrefly: ignore[unsupported-operation]
         self.shape[1] + block_size - 1  # pyrefly: ignore[unsupported-operation]
     ) // block_size * block_size - self.shape[1]
-    return self.pad_time(pad_left=0, pad_right=pad_length, valid=False)  # pyrefly: ignore[bad-return]
+    return self.pad_time(pad_left=0, pad_right=pad_length, valid=False)
 
   @override
   def mask_invalid(self, mask_value: complex | None = None) -> 'Sequence':
@@ -545,8 +580,36 @@ class Sequence(
     return self
 
 
-class MaskedSequence(Sequence[ValuesT, MaskT], Generic[ValuesT, MaskT]):
+class MaskedSequence(
+    Generic[ValuesT, MaskT],
+    Sequence[ValuesT, MaskT],
+    spec.MaskedSequence[ValuesT, MaskT],
+):
   """Sequence whose invalid timesteps are masked to zero."""
+
+  @override
+  def apply_values_masked(
+      self,
+      values_fn: Callable[..., NewValuesT],
+      *args: ApplyValuesMaskedParams.args,  # pyrefly: ignore[not-a-type]
+      **kwargs: ApplyValuesMaskedParams.kwargs,  # pyrefly: ignore[not-a-type]
+  ) -> 'MaskedSequence[NewValuesT, MaskT]':
+    return typing.cast(
+        MaskedSequence,
+        super().apply_values_masked(values_fn, *args, **kwargs),
+    )
+
+  @override
+  def apply_masked(
+      self,
+      apply_fn: Callable[..., tuple[NewValuesT, NewMaskT]],
+      *args: ApplyMaskedParams.args,  # pyrefly: ignore[not-a-type]
+      **kwargs: ApplyMaskedParams.kwargs,  # pyrefly: ignore[not-a-type]
+  ) -> 'MaskedSequence[NewValuesT, NewMaskT]':
+    return typing.cast(
+        MaskedSequence,
+        super().apply_masked(apply_fn, *args, **kwargs),
+    )
 
   @override
   def mask_invalid(self, mask_value: complex | None = None) -> 'Sequence':
@@ -677,7 +740,7 @@ def _add_custom_checker_lookup_fn(lookup_fn):
 _add_custom_checker_lookup_fn(_sequence_checker_lookup_fn)
 
 
-class Steppable(spec.Steppable):
+class Steppable(spec.Steppable[Sequence, Sequence, ChannelSpec], abc.ABC):
   """A sequence processing layer that can be executed layerwise or stepwise.
 
   # Step-wise execution:
@@ -863,6 +926,7 @@ class Steppable(spec.Steppable):
   # sequence in a brute force BFS manner. To avoid recomputing this property
   # over and over, we can cache it.
   @property
+  @override
   def receptive_field_per_step(self) -> dict[int, ReceptiveField]:
     """Returns the range of the receptive field of this layer per step.
 
@@ -884,6 +948,7 @@ class Steppable(spec.Steppable):
     )
 
   @abc.abstractmethod
+  @override
   def layer(
       self, x: Sequence, *, training: bool, constants: Constants | None = None
   ) -> Sequence:
@@ -903,6 +968,7 @@ class Steppable(spec.Steppable):
         truncated to only represent valid frames.
     """
 
+  @override
   def layer_with_emits(
       self,
       x: Sequence,
@@ -940,6 +1006,7 @@ class Steppable(spec.Steppable):
     return self.layer(x, training=training, constants=constants)
 
   @abc.abstractmethod
+  @override
   def step(
       self,
       x: Sequence,
@@ -968,6 +1035,7 @@ class Steppable(spec.Steppable):
         new state for this layer.
     """
 
+  @override
   def step_with_emits(
       self,
       x: Sequence,
@@ -1004,6 +1072,7 @@ class Steppable(spec.Steppable):
     return outputs, state, ()
 
   @abc.abstractmethod
+  @override
   def get_initial_state(
       self,
       batch_size: int,
@@ -1029,6 +1098,7 @@ class Steppable(spec.Steppable):
     """
 
   @abc.abstractmethod
+  @override
   def get_output_shape(
       self, input_shape: ShapeLike, *, constants: Constants | None = None
   ) -> Shape:
@@ -1047,6 +1117,7 @@ class Steppable(spec.Steppable):
       the batch or time dimension).
     """
 
+  @override
   @nn.nowrap
   def get_output_shape_for_sequence(
       self,
@@ -1093,11 +1164,13 @@ class Steppable(spec.Steppable):
     return self.get_output_spec(x.channel_spec, constants=constants)
 
   @abc.abstractmethod
+  @override
   def get_output_dtype(
       self, input_dtype: DType, *, constants: Constants | None = None
   ) -> DType:
     """Returns the layer's output dtype for the specified input dtype."""
 
+  @override
   @nn.nowrap
   def get_output_spec(
       self,
@@ -1174,7 +1247,10 @@ def _check_output_ratio(layer: Steppable, x: Sequence, y: Sequence):
     )
 
 
-def check_layer(layer_fn):
+_FnT = TypeVar('_FnT', bound=Callable[..., Any])
+
+
+def check_layer(layer_fn: _FnT) -> _FnT:
   """A decorator that validates layer inputs and outputs."""
 
   @functools.wraps(layer_fn)
@@ -1190,10 +1266,10 @@ def check_layer(layer_fn):
 
     return y
 
-  return check_layer_fn
+  return typing.cast(_FnT, check_layer_fn)
 
 
-def check_layer_with_emits(layer_with_emits_fn):
+def check_layer_with_emits(layer_with_emits_fn: _FnT) -> _FnT:
   """A decorator that validates layer_with_emits inputs and outputs."""
 
   @functools.wraps(layer_with_emits_fn)
@@ -1211,10 +1287,10 @@ def check_layer_with_emits(layer_with_emits_fn):
 
     return y, emits
 
-  return check_layer_with_emits_fn
+  return typing.cast(_FnT, check_layer_with_emits_fn)
 
 
-def check_step(step_fn):
+def check_step(step_fn: _FnT) -> _FnT:
   """A decorator that validates step inputs and outputs."""
 
   @functools.wraps(step_fn)
@@ -1236,10 +1312,10 @@ def check_step(step_fn):
 
     return y, state
 
-  return check_step_fn
+  return typing.cast(_FnT, check_step_fn)
 
 
-def check_step_with_emits(step_with_emits_fn):
+def check_step_with_emits(step_with_emits_fn: _FnT) -> _FnT:
   """A decorator that validates step_with_emits inputs and outputs."""
 
   @functools.wraps(step_with_emits_fn)
@@ -1262,16 +1338,22 @@ def check_step_with_emits(step_with_emits_fn):
 
     return y, state, emits
 
-  return check_step_with_emits_fn
+  return typing.cast(_FnT, check_step_with_emits_fn)
 
 
-class SequenceLayer(nn.Module, Steppable):
+class SequenceLayer(
+    nn.Module,
+    Steppable,
+    spec.SequenceLayer[Sequence, Sequence, ChannelSpec],
+    abc.ABC,
+):
   """Base Module for Sequence Layers."""
 
 
-class PreservesType:
+class PreservesType(spec.PreservesType):
   """A mix-in for layers that do not change the input dtype."""
 
+  @override
   @nn.nowrap
   def get_output_dtype(
       self, input_dtype: DType, *, constants: Constants | None = None
@@ -1280,9 +1362,10 @@ class PreservesType:
     return input_dtype
 
 
-class PreservesShape:
+class PreservesShape(spec.PreservesShape):
   """A mix-in for layers that do not change the input shape."""
 
+  @override
   @nn.nowrap
   def get_output_shape(
       self, input_shape: ShapeLike, *, constants: Constants | None = None
@@ -1291,7 +1374,9 @@ class PreservesShape:
     return tuple(input_shape)
 
 
-class Emitting(SequenceLayer, metaclass=abc.ABCMeta):
+class Emitting(
+    SequenceLayer, spec.Emitting[Sequence, Sequence, ChannelSpec], abc.ABC
+):
   """A SequenceLayer that emits auxiliary tensors.
 
   This is a convenience subclass that implements step and layer in terms of
@@ -1301,6 +1386,7 @@ class Emitting(SequenceLayer, metaclass=abc.ABCMeta):
   do not produce emits.
   """
 
+  @override
   def step(
       self,
       x: Sequence,
@@ -1315,6 +1401,7 @@ class Emitting(SequenceLayer, metaclass=abc.ABCMeta):
     return output, state
 
   @abc.abstractmethod
+  @override
   def step_with_emits(
       self,
       x: Sequence,
@@ -1325,6 +1412,7 @@ class Emitting(SequenceLayer, metaclass=abc.ABCMeta):
   ) -> tuple[Sequence, State, Emits]:
     pass
 
+  @override
   def layer(
       self,
       x: Sequence,
@@ -1338,6 +1426,7 @@ class Emitting(SequenceLayer, metaclass=abc.ABCMeta):
     return outputs
 
   @abc.abstractmethod
+  @override
   def layer_with_emits(
       self,
       x: Sequence,
@@ -1348,7 +1437,9 @@ class Emitting(SequenceLayer, metaclass=abc.ABCMeta):
     pass
 
 
-class Stateless(SequenceLayer):
+class Stateless(
+    SequenceLayer, spec.Stateless[Sequence, Sequence, ChannelSpec], abc.ABC
+):
   """A SequenceLayer with no state over time required for step-wise processing.
 
   Sub-classes must only implement:
@@ -1358,9 +1449,11 @@ class Stateless(SequenceLayer):
   """
 
   @property
+  @override
   def receptive_field_per_step(self) -> dict[int, ReceptiveField]:
     return {0: (0, 0)}
 
+  @override
   def get_initial_state(
       self,
       batch_size: int,
@@ -1371,9 +1464,11 @@ class Stateless(SequenceLayer):
   ) -> State:
     del batch_size
     del input_spec
+    del training
     del constants
     return ()
 
+  @override
   def step(
       self,
       x: Sequence,
@@ -1384,8 +1479,35 @@ class Stateless(SequenceLayer):
   ) -> tuple[Sequence, State]:
     return self.layer(x, training=training, constants=constants), state
 
+  @abc.abstractmethod
+  @override
+  def get_output_shape(
+      self, input_shape: ShapeLike, *, constants: Constants | None = None
+  ) -> Shape:
+    pass
 
-class StatelessEmitting(Emitting):
+  @abc.abstractmethod
+  @override
+  def get_output_dtype(
+      self, input_dtype: DType, *, constants: Constants | None = None
+  ) -> DType:
+    pass
+
+  @abc.abstractmethod
+  @override
+  def layer(
+      self,
+      x: Sequence,
+      *,
+      training: bool,
+      constants: Constants | None = None,
+  ) -> 'Sequence':
+    pass
+
+
+class StatelessEmitting(
+    Emitting, spec.StatelessEmitting[Sequence, Sequence, ChannelSpec], abc.ABC
+):
   """A SequenceLayer with no state over time that emits auxiliary tensors.
 
   Sub-classes must only implement:
@@ -1395,9 +1517,11 @@ class StatelessEmitting(Emitting):
   """
 
   @property
+  @override
   def receptive_field_per_step(self) -> dict[int, ReceptiveField]:
     return {0: (0, 0)}
 
+  @override
   def step_with_emits(
       self,
       x: Sequence,
@@ -1411,6 +1535,7 @@ class StatelessEmitting(Emitting):
     )
     return outputs, state, emits
 
+  @override
   def get_initial_state(
       self,
       batch_size: int,
@@ -1419,21 +1544,62 @@ class StatelessEmitting(Emitting):
       training: bool,
       constants: Constants | None = None,
   ) -> State:
+    del batch_size
+    del input_spec
+    del training
+    del constants
     return ()
 
+  @abc.abstractmethod
+  @override
+  def get_output_shape(
+      self, input_shape: ShapeLike, *, constants: Constants | None = None
+  ) -> Shape:
+    pass
 
-class StatelessPointwise(PreservesShape, Stateless):
+  @abc.abstractmethod
+  @override
+  def get_output_dtype(
+      self, input_dtype: DType, *, constants: Constants | None = None
+  ) -> DType:
+    pass
+
+  @abc.abstractmethod
+  @override
+  def layer_with_emits(
+      self,
+      x: Sequence[ValuesT, MaskT],
+      *,
+      training: bool,
+      constants: Constants | None = None,
+  ) -> tuple[Sequence[ValuesT, MaskT], Emits]:
+    pass
+
+
+class StatelessPointwise(
+    PreservesShape,
+    Stateless,
+    spec.StatelessPointwise[Sequence, Sequence, ChannelSpec],
+    abc.ABC,
+):
   """A SequenceLayer that has no state and operates pointwise on its input."""
 
 
-class StatelessPointwiseFunctor(StatelessPointwise, metaclass=abc.ABCMeta):
+class StatelessPointwiseFunctor(
+    StatelessPointwise,
+    spec.StatelessPointwiseFunctor[Sequence, Sequence, ChannelSpec],
+    abc.ABC,
+):
   """A stateless SequenceLayer for simple pointwise processing fns."""
 
   @abc.abstractmethod
+  @override
   def fn(self, values: ValuesT, mask: MaskT) -> tuple[ValuesT, MaskT]:
     """Transforms each scalar in values independently."""
+    pass
 
   @property
+  @override
   def mask_required(self):
     """Returns true if fn can change the sequence's masked state.
 
@@ -1442,6 +1608,7 @@ class StatelessPointwiseFunctor(StatelessPointwise, metaclass=abc.ABCMeta):
     return True
 
   @check_layer
+  @override
   def layer(
       self,
       x: Sequence,
@@ -1459,7 +1626,7 @@ class StatelessPointwiseFunctor(StatelessPointwise, metaclass=abc.ABCMeta):
     return y
 
 
-class SequenceLayerConfig(spec.SequenceLayerConfig):
+class SequenceLayerConfig(spec.SequenceLayerConfig, abc.ABC):
   """Base class for SequenceLayer configuration objects.
 
   Requires a no-argument make() method which returns a SequenceLayer.
@@ -1471,9 +1638,12 @@ class SequenceLayerConfig(spec.SequenceLayerConfig):
   """
 
   @abc.abstractmethod
+  @override
   def make(self) -> SequenceLayer:
     """Builds a SequenceLayer from this config."""
+    pass
 
+  @override
   def copy(self, **kwargs) -> Self:
     """Create a copy of this config.
 

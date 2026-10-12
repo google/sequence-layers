@@ -11,46 +11,54 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Lightweight typing utilities for MLX sequence layers.
+"""Wrappers for making jaxtyping easier to use with MLX.
 
-Provides type annotation helpers compatible with the jaxtyping-style API
-used in the JAX version, but without JAX dependencies. Since runtime type
-checking is disabled, these are purely for documentation and IDE support.
+Mirrors the public names of `sequence_layers.jax.typing`, so annotations such as
+`jt.Float[jt.ArrayT, 'B T D']` and `@jt.typed` read the same in both backends.
 """
 
-from typing import Any, Callable, TypeVar
+import typing
+from typing import Any, Callable, TypeAlias, override
 
+from jaxtyping import AbstractDtype, Bool, config as jaxtyping_config, Float, Int, PyTree, Shaped, jaxtyped, TypeCheckError
 import mlx.core as mx
 import numpy as np
+import typeguard
 
-try:
-  from jaxtyping import Float, Int, Shaped, PyTree
-except ImportError:
-  # Fallback: define no-op type aliases if jaxtyping is not available.
-  Float = Any
-  Int = Any
-  Shaped = Any
-  PyTree = Any
+if typing.TYPE_CHECKING:
+  # Static checkers see the array type MLX layers operate on, so annotations
+  # like `Float[ArrayT, 'B T D']` accept `mx.array` and reject other types.
+  ArrayT: TypeAlias = mx.array
+else:
 
+  class _MetaArrayT(type):
+    types = ()
 
-class _MetaArrayT(type):
-  types = ()
+    @override
+    def __instancecheck__(cls, obj):
+      return isinstance(obj, cls.types)
 
-  def __instancecheck__(cls, obj):
-    return isinstance(obj, cls.types)
-
-
-class ArrayT(metaclass=_MetaArrayT):
-  types = (mx.array, np.ndarray)
+  class ArrayT(metaclass=_MetaArrayT):
+    types = (mx.array, np.ndarray)
 
 
-ScalarInt = Any
-ScalarFloat = Any
-AnyPyTree = Any
+Scalar = Shaped[ArrayT, ''] | Shaped[np.generic, '']
+ScalarInt = Int[ArrayT, ''] | Int[np.generic, '']
+ScalarFloat = Float[ArrayT, ''] | Float[np.generic, '']
 
-_F = TypeVar('_F', bound=Callable)
+AnyArray = Shaped[ArrayT, '...']
+
+AnyPyTree = PyTree[AnyArray]
+
+# Configure jaxtyping for cleaner error messages.
+jaxtyping_config.update('jaxtyping_remove_typechecker_stack', True)
+
+# TODO(b/417753029): OSS jaxtyping and typeguard are incompatible.
+runtime_type_checking_enabled = False
 
 
-def typed(function: _F) -> _F:
-  """No-op decorator for type-checked functions (runtime checking disabled)."""
+def typed[F: Callable[..., Any]](function: F) -> F:
+  """A decorator that enables runtime type checking."""
+  if runtime_type_checking_enabled:
+    return jaxtyped(function, typechecker=typeguard.typechecked)  # pyrefly: ignore[bad-return]
   return function
