@@ -736,16 +736,69 @@ class GatedUnit(types.PreservesType, types.Stateless):
     return tuple(input_shape[:-1]) + (channels // 2,)
 
 
+def _tanh(in_at_least_fp32: bool) -> Callable[[types.ValuesT], types.ValuesT]:
+  if in_at_least_fp32:
+    return utils.maybe_in_at_least_fp32(True)(  # pyrefly: ignore[bad-return]
+        functools.partial(jax.lax.tanh, accuracy=jax.lax.AccuracyMode.HIGHEST)
+    )
+  return jax.nn.tanh  # pyrefly: ignore[bad-return]
+
+
+def _sigmoid(
+    in_at_least_fp32: bool,
+) -> Callable[[types.ValuesT], types.ValuesT]:
+  if in_at_least_fp32:
+    return utils.maybe_in_at_least_fp32(True)(  # pyrefly: ignore[bad-return]
+        functools.partial(
+            jax.lax.logistic, accuracy=jax.lax.AccuracyMode.HIGHEST
+        )
+    )
+  return jax.nn.sigmoid  # pyrefly: ignore[bad-return]
+
+
+def _swish(
+    in_at_least_fp32: bool,
+) -> Callable[[types.ValuesT], types.ValuesT]:
+  if in_at_least_fp32:
+    return utils.maybe_in_at_least_fp32(True)(  # pyrefly: ignore[bad-return]
+        lambda x: x * jax.lax.logistic(x, accuracy=jax.lax.AccuracyMode.HIGHEST)
+    )
+  return jax.nn.swish  # pyrefly: ignore[bad-return]
+
+
+def _gelu(
+    approximate: bool,
+    in_at_least_fp32: bool,
+) -> Callable[[types.ValuesT], types.ValuesT]:
+  """Returns a GELU activation function."""
+  if in_at_least_fp32 and approximate:
+
+    def _approx_gelu_highest(values: jax.Array) -> jax.Array:
+      u = math.sqrt(8.0 / math.pi) * (values + 0.044715 * (values**3))
+      return values * jax.lax.logistic(u, accuracy=jax.lax.AccuracyMode.HIGHEST)
+
+    return utils.maybe_in_at_least_fp32(True)(  # pyrefly: ignore[bad-return]
+        _approx_gelu_highest
+    )
+  return utils.maybe_in_at_least_fp32(in_at_least_fp32)(  # pyrefly: ignore[bad-return]
+      functools.partial(jax.nn.gelu, approximate=approximate)
+  )
+
+
 class GatedLinearUnit(GatedUnit):
   """Computes a Gated Linear Unit, reducing the input channels by 2x."""
 
   @dataclasses.dataclass(frozen=True)
   class Config(types.SequenceLayerConfig):  # pyrefly: ignore[bad-override]
     name: str | None = None
+    in_at_least_fp32: bool = False
 
     def make(self) -> 'GatedLinearUnit':
       return GatedLinearUnit(
-          GatedUnit.Config(None, jax.nn.sigmoid, name=self.name), name=self.name  # pyrefly: ignore[bad-argument-type]
+          GatedUnit.Config(
+              None, _sigmoid(self.in_at_least_fp32), name=self.name
+          ),
+          name=self.name,
       )
 
 
@@ -755,10 +808,15 @@ class GatedTanhUnit(GatedUnit):
   @dataclasses.dataclass(frozen=True)
   class Config(types.SequenceLayerConfig):  # pyrefly: ignore[bad-override]
     name: str | None = None
+    in_at_least_fp32: bool = False
 
     def make(self) -> 'GatedTanhUnit':
       return GatedTanhUnit(
-          GatedUnit.Config(jax.nn.tanh, jax.nn.sigmoid, name=self.name),  # pyrefly: ignore[bad-argument-type]
+          GatedUnit.Config(
+              _tanh(self.in_at_least_fp32),
+              _sigmoid(self.in_at_least_fp32),
+              name=self.name,
+          ),
           name=self.name,
       )
 
@@ -1175,6 +1233,7 @@ class Tanh(types.PreservesType, types.StatelessPointwiseFunctor):
   @dataclasses.dataclass(frozen=True)
   class Config(types.SequenceLayerConfig):
     name: str | None = None
+    in_at_least_fp32: bool = False
 
     def make(self) -> 'Tanh':
       return Tanh(self, name=self.name)
@@ -1191,7 +1250,7 @@ class Tanh(types.PreservesType, types.StatelessPointwiseFunctor):
       values: types.ValuesT,
       mask: types.MaskT,
   ) -> tuple[types.ValuesT, types.MaskT]:
-    return jax.nn.tanh(values), mask  # pyrefly: ignore[bad-return]
+    return _tanh(self.config.in_at_least_fp32)(values), mask  # pyrefly: ignore[bad-return]
 
 
 class Relu(types.PreservesType, types.StatelessPointwiseFunctor):
@@ -1382,6 +1441,7 @@ class Sigmoid(types.PreservesType, types.StatelessPointwiseFunctor):
   @dataclasses.dataclass(frozen=True)
   class Config(types.SequenceLayerConfig):
     name: str | None = None
+    in_at_least_fp32: bool = False
 
     def make(self) -> 'Sigmoid':
       return Sigmoid(self, name=self.name)
@@ -1394,7 +1454,7 @@ class Sigmoid(types.PreservesType, types.StatelessPointwiseFunctor):
       values: types.ValuesT,
       mask: types.MaskT,
   ) -> tuple[types.ValuesT, types.MaskT]:
-    return jax.nn.sigmoid(values), mask  # pyrefly: ignore[bad-return]
+    return _sigmoid(self.config.in_at_least_fp32)(values), mask  # pyrefly: ignore[bad-return]
 
 
 class Softplus(types.PreservesType, types.StatelessPointwiseFunctor):
@@ -1403,6 +1463,7 @@ class Softplus(types.PreservesType, types.StatelessPointwiseFunctor):
   @dataclasses.dataclass(frozen=True)
   class Config(types.SequenceLayerConfig):
     name: str | None = None
+    in_at_least_fp32: bool = False
 
     def make(self) -> 'Softplus':
       return Softplus(self, name=self.name)
@@ -1415,7 +1476,10 @@ class Softplus(types.PreservesType, types.StatelessPointwiseFunctor):
       values: types.ValuesT,
       mask: types.MaskT,
   ) -> tuple[types.ValuesT, types.MaskT]:
-    return jax.nn.softplus(values), mask  # pyrefly: ignore[bad-return]
+    softplus_fn = utils.maybe_in_at_least_fp32(self.config.in_at_least_fp32)(
+        jax.nn.softplus
+    )
+    return softplus_fn(values), mask  # pyrefly: ignore[bad-return]
 
 
 class Softmax(types.PreservesType, types.StatelessPointwiseFunctor):
@@ -1425,6 +1489,7 @@ class Softmax(types.PreservesType, types.StatelessPointwiseFunctor):
   class Config(types.SequenceLayerConfig):
     axis: int = -1
     name: str | None = None
+    in_at_least_fp32: bool = False
 
     def make(self) -> 'Softmax':
       return Softmax(self, name=self.name)
@@ -1443,7 +1508,10 @@ class Softmax(types.PreservesType, types.StatelessPointwiseFunctor):
           'The softmax cannot be applied on the batch or time dimension (got'
           f' {axis=} for shape={values.shape})'
       )
-    return jax.nn.softmax(values, axis=axis), mask  # pyrefly: ignore[bad-return]
+    softmax_fn = utils.maybe_in_at_least_fp32(self.config.in_at_least_fp32)(
+        functools.partial(jax.nn.softmax, axis=axis)
+    )
+    return softmax_fn(values), mask  # pyrefly: ignore[bad-return]
 
 
 class Swish(types.PreservesType, types.StatelessPointwiseFunctor):
@@ -1452,9 +1520,12 @@ class Swish(types.PreservesType, types.StatelessPointwiseFunctor):
   @dataclasses.dataclass(frozen=True)
   class Config(types.SequenceLayerConfig):
     name: str | None = None
+    in_at_least_fp32: bool = False
 
     def make(self) -> 'Swish':
-      return Swish(name=self.name)
+      return Swish(self, name=self.name)
+
+  config: Config
 
   @property
   def mask_required(self):
@@ -1466,7 +1537,7 @@ class Swish(types.PreservesType, types.StatelessPointwiseFunctor):
       values: types.ValuesT,
       mask: types.MaskT,
   ) -> tuple[types.ValuesT, types.MaskT]:
-    return jax.nn.swish(values), mask  # pyrefly: ignore[bad-return]
+    return _swish(self.config.in_at_least_fp32)(values), mask  # pyrefly: ignore[bad-return]
 
 
 class Gelu(types.PreservesType, types.StatelessPointwiseFunctor):
@@ -1476,6 +1547,7 @@ class Gelu(types.PreservesType, types.StatelessPointwiseFunctor):
   class Config(types.SequenceLayerConfig):
     approximate: bool = True
     name: str | None = None
+    in_at_least_fp32: bool = False
 
     def make(self) -> 'Gelu':
       return Gelu(self, name=self.name)
@@ -1492,7 +1564,10 @@ class Gelu(types.PreservesType, types.StatelessPointwiseFunctor):
       values: types.ValuesT,
       mask: types.MaskT,
   ) -> tuple[types.ValuesT, types.MaskT]:
-    return jax.nn.gelu(values, approximate=self.config.approximate), mask  # pyrefly: ignore[bad-return]
+    return (  # pyrefly: ignore[bad-return]
+        _gelu(self.config.approximate, self.config.in_at_least_fp32)(values),
+        mask,
+    )
 
 
 class Slice(types.PreservesType, types.Stateless):

@@ -354,7 +354,9 @@ class GatedUnitTest(test_utils.SequenceLayerTest):
            simple.GatedUnit.Config(lambda x: x, None),  # Bilinear
            simple.GatedUnit.Config(jax.nn.swish, jax.nn.tanh),  # pyrefly: ignore[bad-argument-type]
            simple.GatedTanhUnit.Config(),
-           simple.GatedLinearUnit.Config()),
+           simple.GatedTanhUnit.Config(in_at_least_fp32=True),
+           simple.GatedLinearUnit.Config(),
+           simple.GatedLinearUnit.Config(in_at_least_fp32=True)),
           ((2, 13, 6), (2, 13, 5, 10)))
       )  # pyformat: disable
   def test_gated_activation(self, layer_config, shape):
@@ -1814,6 +1816,109 @@ class PointwiseMathTest(test_utils.SequenceLayerTest):
 
     with self.assertRaises(ValueError):
       self.init_and_bind_layer(key, l, x)
+
+  @parameterized.parameters(
+      (simple.Gelu.Config(in_at_least_fp32=True), jax.nn.gelu),
+      (
+          simple.Gelu.Config(approximate=False, in_at_least_fp32=True),
+          functools.partial(jax.nn.gelu, approximate=False),
+      ),
+      (
+          simple.Sigmoid.Config(in_at_least_fp32=True),
+          functools.partial(
+              jax.lax.logistic, accuracy=jax.lax.AccuracyMode.HIGHEST
+          ),
+      ),
+      (simple.Softmax.Config(in_at_least_fp32=True), jax.nn.softmax),
+      (simple.Softplus.Config(in_at_least_fp32=True), jax.nn.softplus),
+      (simple.Swish.Config(in_at_least_fp32=True), jax.nn.swish),
+      (
+          simple.Tanh.Config(in_at_least_fp32=True),
+          functools.partial(
+              jax.lax.tanh, accuracy=jax.lax.AccuracyMode.HIGHEST
+          ),
+      ),
+  )
+  def test_pointwise_math_in_at_least_fp32(self, config, op):
+    key = jax.random.PRNGKey(1234)
+    x = test_utils.random_sequence(2, 10, 4, dtype=jnp.bfloat16)
+    l = dataclasses.replace(config, name='test').make()
+    l = self.init_and_bind_layer(key, l, x)
+    y = l.layer(x, training=False)
+    self.assertEqual(y.dtype, jnp.bfloat16)
+    y_expected = x.apply_values(
+        lambda v: op(v.astype(jnp.float32)).astype(jnp.bfloat16)
+    ).mask_invalid()
+    self.assertSequencesClose(y, y_expected)
+
+  def test_tanh_and_sigmoid_in_at_least_fp32_highest_accuracy_grad(self):
+    # At x=10.0 for tanh and x=20.0 for sigmoid, even float32 forward outputs
+    # round to 1.0, so naive (1 - y^2) and y * (1 - y) evaluate to 0.0.
+    # Stacking in_at_least_fp32 with AccuracyMode.HIGHEST preserves non-zero
+    # gradients.
+    tanh_default = simple.Tanh.Config(in_at_least_fp32=False).make().bind({})
+    tanh_fp32 = simple.Tanh.Config(in_at_least_fp32=True).make().bind({})
+    x_tanh = jnp.array([[[10.0]]], dtype=jnp.bfloat16)
+    grad_tanh_default = jax.grad(
+        lambda v: jnp.sum(
+            tanh_default.layer(
+                types.Sequence.from_values(v), training=True
+            ).values.astype(jnp.float32)
+        )
+    )(x_tanh)
+    grad_tanh_fp32 = jax.grad(
+        lambda v: jnp.sum(
+            tanh_fp32.layer(
+                types.Sequence.from_values(v), training=True
+            ).values.astype(jnp.float32)
+        )
+    )(x_tanh)
+    self.assertEqual(float(grad_tanh_default.squeeze()), 0.0)
+    self.assertGreater(float(grad_tanh_fp32.squeeze()), 0.0)
+
+    sig_default = simple.Sigmoid.Config(in_at_least_fp32=False).make().bind({})
+    sig_fp32 = simple.Sigmoid.Config(in_at_least_fp32=True).make().bind({})
+    x_sig = jnp.array([[[20.0]]], dtype=jnp.bfloat16)
+    grad_sig_default = jax.grad(
+        lambda v: jnp.sum(
+            sig_default.layer(
+                types.Sequence.from_values(v), training=True
+            ).values.astype(jnp.float32)
+        )
+    )(x_sig)
+    grad_sig_fp32 = jax.grad(
+        lambda v: jnp.sum(
+            sig_fp32.layer(
+                types.Sequence.from_values(v), training=True
+            ).values.astype(jnp.float32)
+        )
+    )(x_sig)
+    self.assertEqual(float(grad_sig_default.squeeze()), 0.0)
+    self.assertGreater(float(grad_sig_fp32.squeeze()), 0.0)
+
+    # For approximate GELU at x=-6.0, naive 0.5 * (1 + tanh(...)) rounds tanh
+    # to -1.0 in float32 and loses precision, whereas
+    # x * logistic(sqrt(8/pi) * (x + 0.044715 * x^3), accuracy=HIGHEST)
+    # preserves non-zero forward values and gradients.
+    gelu_default = simple.Gelu.Config(in_at_least_fp32=False).make().bind({})
+    gelu_fp32 = simple.Gelu.Config(in_at_least_fp32=True).make().bind({})
+    x_gelu = jnp.array([[[-6.0]]], dtype=jnp.bfloat16)
+    grad_gelu_default = jax.grad(
+        lambda v: jnp.sum(
+            gelu_default.layer(
+                types.Sequence.from_values(v), training=True
+            ).values.astype(jnp.float32)
+        )
+    )(x_gelu)
+    grad_gelu_fp32 = jax.grad(
+        lambda v: jnp.sum(
+            gelu_fp32.layer(
+                types.Sequence.from_values(v), training=True
+            ).values.astype(jnp.float32)
+        )
+    )(x_gelu)
+    self.assertEqual(float(grad_gelu_default.squeeze()), 0.0)
+    self.assertLess(float(grad_gelu_fp32.squeeze()), 0.0)
 
 
 class CastTest(test_utils.SequenceLayerTest):
