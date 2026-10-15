@@ -134,9 +134,11 @@ class TransformerXLRelativePositionEmbedding(common.RelativePositionEmbedding):
     # [F, N, H]
     sin_emb = jnp.squeeze(sin_emb, 0)
 
-    # [B, N, U, W, F]
+    sin_emb = jnp.pad(sin_emb, ((0, (c + 1) - (l + r + 1)), (0, 0), (0, 0)))
+
+    # [B, N, i, C + 1]
     term_bd = jnp.einsum(
-        'BiNH,FNH->BNiF',
+        'BiNH,PNH->BNiP',
         queries + self.v.astype(queries.dtype)
         if self.config.use_bias
         else queries,
@@ -145,10 +147,6 @@ class TransformerXLRelativePositionEmbedding(common.RelativePositionEmbedding):
     )
 
     # Perform relative shift in order to get [B, N, i, C]
-    # Pads the input to [B, N, i, C + 1]
-    term_bd = jnp.pad(
-        term_bd, ((0, 0), (0, 0), (0, 0), (0, (c + 1) - (l + r + 1)))
-    )
     term_bd = jnp.reshape(term_bd, [b, n, w * (c + 1)])
     term_bd = term_bd[:, :, : w * c]
     # Reshapes to [B, N, W, C]. Note the output last dim is 1-smaller
@@ -199,9 +197,14 @@ class TransformerXLRelativePositionEmbedding(common.RelativePositionEmbedding):
     # [F, N, H]
     sin_emb = jnp.squeeze(sin_emb, 0)
 
-    # [B, N, U, W, F]
+    # Pad sin_emb from [F, N, H] to [C + 1, N, H] before contracting with
+    # queries so we avoid materializing and padding/layout-copying the 5D
+    # [B, N, U, W, F] intermediate tensor.
+    sin_emb = jnp.pad(sin_emb, ((0, (c + 1) - (l + r + 1)), (0, 0), (0, 0)))
+
+    # [B, N, U, W, C + 1]
     term_bd = jnp.einsum(
-        'BuwNH,FNH->BNuwF',
+        'BuwNH,PNH->BNuwP',
         queries + self.v.astype(queries.dtype)
         if self.config.use_bias
         else queries,
@@ -210,10 +213,6 @@ class TransformerXLRelativePositionEmbedding(common.RelativePositionEmbedding):
     )
 
     # Perform relative shift in order to get [B, N, U, W, C]
-    # Pads the input to [B, N, U, W, C + 1]
-    term_bd = jnp.pad(
-        term_bd, ((0, 0), (0, 0), (0, 0), (0, 0), (0, (c + 1) - (l + r + 1)))
-    )
     term_bd = jnp.reshape(term_bd, [b, n, u, w * (c + 1)])
     term_bd = term_bd[:, :, :, : w * c]
     # Reshapes to [B, N, U, W, C]. Note the output last dim is 1-smaller
