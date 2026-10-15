@@ -32,7 +32,6 @@ from sequence_layers.jax import types
 from sequence_layers.jax import typing as jt
 from sequence_layers.jax import utils
 
-
 # A negative enough value such that it underflows to a hard zero in softmax.
 _INVALID_LOGIT_VALUE = -1e9
 
@@ -2088,9 +2087,6 @@ def local_dot_product_attention(
   assert max_past_horizon >= 0
   assert max_future_horizon >= 0
 
-  queries = _scale_query(queries.astype(q_dtype), per_dim_scale, query_scale)
-  keys = _scale_key(keys.astype(q_dtype), per_dim_key_scale)
-
   batch_size, original_query_time = queries.shape[:2]
   num_sink_embeddings = (
       0 if sink_key_logits is None else sink_key_logits.shape[-1]
@@ -2103,17 +2099,28 @@ def local_dot_product_attention(
   ), f'{keys_time} != {original_query_time}'
   context_size = block_size + max_past_horizon + max_future_horizon
 
-  # [B, S, N, H] -> [B, U, C, N, H]; (U = S/W).
+  # Keep heads (N) major to time (T) so QKV matmul layout {3, 1, 2, 0} maps
+  # zero-copy to [B, N, T, H]{3, 2, 1, 0} and block einsums have contiguous
+  # batch axes (B, N, U).
+  queries = jnp.transpose(queries.astype(q_dtype), [0, 2, 1, 3])
+  keys = jnp.transpose(keys.astype(q_dtype), [0, 2, 1, 3])
+  values = jnp.transpose(values, [0, 2, 1, 3])
+
+  queries = _scale_query(queries, per_dim_scale, query_scale)
+  keys = _scale_key(keys, per_dim_key_scale)
+
+  # [B, N, S, H] -> [B, N, U, C, H]; (U = S/W).
   keys_blocks = _extract_block_context(
       keys,
       block_size=block_size,
       left_context=max_past_horizon,
       right_context=max_future_horizon,
+      axis=2,
   )
 
-  # [B, T, N, H] -> [B, U, W, N, H]; (U = T/W).
-  queries_blocks = _convert_to_block(queries, block_size=block_size)
-  num_query_blocks = queries_blocks.shape[1]
+  # [B, N, T, H] -> [B, N, U, W, H]; (U = T/W).
+  queries_blocks = _convert_to_block(queries, block_size=block_size, axis=2)
+  num_query_blocks = queries_blocks.shape[2]
 
   # Squeeze the heads and query time out to get [b, keys_time].
   # valid_mask_blocked is [b, num_blocks, context_size]
@@ -2155,15 +2162,17 @@ def local_dot_product_attention(
   queries_blocks = queries_blocks.astype(qk_dtype)
   keys_blocks = keys_blocks.astype(qk_dtype)
   if get_logits_fn is not None:
-    logits = get_logits_fn(queries_blocks, keys_blocks, precision).astype(
-        qk_dtype
-    )
+    logits = get_logits_fn(
+        jnp.transpose(queries_blocks, [0, 2, 3, 1, 4]),
+        jnp.transpose(keys_blocks, [0, 2, 3, 1, 4]),
+        precision,
+    ).astype(qk_dtype)
   else:
     logit_element_type = (
         jnp.float32 if experimental_accumulate_logits_in_float32 else None
     )
     logits = jnp.einsum(
-        'BuwNH,BucNH->BNuwc',
+        'BNuwH,BNucH->BNuwc',
         queries_blocks,
         keys_blocks,
         precision=precision,
@@ -2179,12 +2188,10 @@ def local_dot_product_attention(
       sink_key_logits = _soft_cap_attention_logits(
           sink_key_logits, attention_logits_soft_cap
       )
-    # BNTK -> BTNK
-    sink_key_logits = jnp.transpose(sink_key_logits, [0, 2, 1, 3])
-    # BTNK -> BUWNK
-    sink_key_logits = _convert_to_block(sink_key_logits, block_size=block_size)
-    # BUWNK -> BNUWK
-    sink_key_logits = jnp.transpose(sink_key_logits, [0, 3, 1, 2, 4])
+    # BNTK -> BNUWK
+    sink_key_logits = _convert_to_block(
+        sink_key_logits, block_size=block_size, axis=2
+    )
 
   def mask_and_softmax(
       logits: jax.Array, sink_key_logits: jax.Array | None
@@ -2212,30 +2219,35 @@ def local_dot_product_attention(
         probabilities, valid_mask_blocked
     )
 
-  # [B, U, C, N, H]
+  # [B, N, U, C, H]
   values_blocks = _extract_block_context(
       values,
       block_size=block_size,
       left_context=max_past_horizon,
       right_context=max_future_horizon,
+      axis=2,
   )
   if sink_key_logits is not None:
-    # KNH -> BUKNH
+    assert sink_value_embeddings is not None
+    # KNH -> 1N1KH -> BNUKH
+    sink_value_embeddings = jnp.transpose(sink_value_embeddings, [1, 0, 2])[
+        jnp.newaxis, :, jnp.newaxis, :, :
+    ]
     sink_value_embeddings = jnp.tile(
-        sink_value_embeddings[jnp.newaxis, jnp.newaxis],  # pyrefly: ignore[unsupported-operation]
-        [values_blocks.shape[0], values_blocks.shape[1], 1, 1, 1],
+        sink_value_embeddings,
+        [values_blocks.shape[0], 1, values_blocks.shape[2], 1, 1],
     )
 
-    # [B, U, K+C, N, H] shape.
+    # [B, N, U, K+C, H] shape.
     values_blocks = jnp.concatenate(
-        [sink_value_embeddings, values_blocks], axis=2
+        [sink_value_embeddings, values_blocks], axis=3
     )
 
   # Contract the context windows dimension (c) into per-head context vectors
-  # across each local block: [batch, num_query_blocks, block_size, num_heads,
+  # across each local block: [batch, num_heads, num_query_blocks, block_size,
   # units_per_head].
   context_vectors = jnp.einsum(
-      'BNuwc,BucNH->BuwNH',
+      'BNuwc,BNucH->BNuwH',
       probabilities,
       values_blocks.astype(qkv_dtype),
       precision=precision,
@@ -2243,11 +2255,13 @@ def local_dot_product_attention(
 
   context_vectors = jnp.reshape(
       context_vectors,
-      [batch_size, num_query_blocks * block_size, num_heads, units_per_head],
+      [batch_size, num_heads, num_query_blocks * block_size, units_per_head],
   )
 
-  # Trim off query padding.
-  context_vectors = context_vectors[:, :original_query_time]
+  # Trim off query padding and transpose back to [B, T, N, H].
+  context_vectors = jnp.transpose(
+      context_vectors[:, :, :original_query_time, :], [0, 2, 1, 3]
+  )
 
   # Transpose [batch, num_heads, num_query_blocks, block_size, context_size]
   # to [batch, query_time, num_heads, num_sink_embeddings+context_size].
@@ -2378,21 +2392,21 @@ def self_attention_layer_visibility_mask(
 
 
 def _convert_to_block(
-    x: jax.Array, block_size: int, padding_val: float = 0.0
+    x: jax.Array, block_size: int, padding_val: float = 0.0, axis: int = 1
 ) -> jax.Array:
   """Turns a sequence to non overlapping blocks.
 
   Args:
-    x: a tensor of [batch, time, ...].
+    x: a tensor of [..., time, ...].
     block_size: int. Number of time frames in a block.
     padding_val: float. value on the padded frames.
+    axis: int. Axis along which to block.
 
   Returns:
-    A tensor of [batch, num_blocks, block_size, ...], with necessary paddings,
-    where output[:, i, ...] are x[:, i*block_size:(i+1)*block_size, ...].
+    A tensor of [..., num_blocks, block_size, ...], with necessary paddings.
   """
   shape = x.shape
-  b, t = shape[0], shape[1]
+  t = shape[axis]
   if block_size < 1:
     raise ValueError(f'{block_size=} must be at least 1.')
   # Pad it to be a multiple of w.
@@ -2401,9 +2415,11 @@ def _convert_to_block(
 
   if pad_length > 0:
     paddings = [[0, 0]] * len(shape)
-    paddings[1] = [0, pad_length]
+    paddings[axis] = [0, pad_length]
     x = jnp.pad(x, paddings, constant_values=jnp.array(padding_val, x.dtype))
-  reshaped = jnp.reshape(x, (b, num_blocks, block_size) + shape[2:])
+  reshaped = jnp.reshape(
+      x, shape[:axis] + (num_blocks, block_size) + shape[axis + 1 :]
+  )
   return reshaped
 
 
@@ -2413,21 +2429,21 @@ def _extract_block_context(
     left_context: int,
     right_context: int,
     padding_val: float | jnp.bool_ = 0.0,  # pyrefly: ignore[not-a-type]
+    axis: int = 1,
 ) -> jax.Array:
   """Extracts temporal context for every block.
 
   Args:
-    x: a tensor of [batch, time, ...].
+    x: a tensor of [..., time, ...].
     block_size: int. Number of time frames in a block.
     left_context: int. Left context size.
     right_context: int. Right context size.
     padding_val: float. value on the padded frames.
+    axis: int. Axis along which to extract blocks.
 
   Returns:
-    A tensor of [batch, num_blocks, context_size, ...], with necessary paddings,
-    where context_size = block_size + left_context + right_context,
-    and output[:, i, ...] are x[:, start-left_context:end+right_context, ...],
-    start = i * block_size, end = (i + 1) * block_size.
+    A tensor of [..., num_blocks, context_size, ...], with necessary paddings,
+    where context_size = block_size + left_context + right_context.
   """
   if block_size < 1:
     raise ValueError(f'{block_size=} must be at least 1.')
@@ -2439,14 +2455,14 @@ def _extract_block_context(
   # Pad outside of signal.frame so that we get the desired left/right context
   # and padding behavior.
   paddings = [(0, 0)] * len(x.shape)
-  paddings[1] = (left_context, right_context + block_size - 1)
+  paddings[axis] = (left_context, right_context + block_size - 1)
   x = jnp.pad(x, paddings, constant_values=jnp.array(padding_val, x.dtype))
 
   return signal.frame(
       x,
       frame_length=block_size + left_context + right_context,
       frame_step=block_size,
-      axis=1,
+      axis=axis,
       pad_mode=types.PaddingMode.VALID.value,
       pad_value=padding_val,
   )
