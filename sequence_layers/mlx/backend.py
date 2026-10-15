@@ -26,7 +26,10 @@ class BackendWrapper(spec.xp):
 
   bool_ = mx.bool_
   int32 = mx.int32
+  float16 = mx.float16
+  bfloat16 = mx.bfloat16
   float32 = mx.float32
+  complex64 = mx.complex64
 
   @override
   def array(self, a, dtype=None) -> types_spec.Array:

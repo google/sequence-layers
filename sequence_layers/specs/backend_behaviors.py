@@ -23,6 +23,7 @@ from sequence_layers.specs import test_utils as test_utils_spec
 
 
 class ModuleSpecTest(test_utils_spec.ModuleSpecTest):
+  """Tests that the backend module implements `specs.backend`."""
 
   @override
   def module_spec_pairs(self, backend_sl: specs.ModuleSpec):
@@ -30,3 +31,17 @@ class ModuleSpecTest(test_utils_spec.ModuleSpecTest):
 
     backend = importlib.import_module(backend_sl.__name__ + '.backend')
     return {backend: backend_spec.ModuleSpec}
+
+  def test_xp_dtypes(self):
+    dtypes = (
+        self.xp.bool_,
+        self.xp.int32,
+        self.xp.float16,
+        self.xp.bfloat16,
+        self.xp.float32,
+        self.xp.complex64,
+    )
+    self.assertLen(set(dtypes), len(dtypes))
+    for dtype in dtypes:
+      with self.subTest(dtype=dtype):
+        self.assertEqual(self.xp.zeros((1,), dtype).dtype, dtype)

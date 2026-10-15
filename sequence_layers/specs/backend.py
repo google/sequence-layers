@@ -29,9 +29,16 @@ class xp(Protocol):
   https://docs.jax.dev/en/latest/jax.numpy.html
   """
 
+  # The backend's own dtypes, for behavior tests to pass to layers. Since
+  # 64-bit types (float64, int64, complex128) are rarely used and unavailable
+  # by default in certain backends, e.g., JAX, we do not include them in specs
+  # for now.
   bool_: Any
   int32: Any
+  float16: Any
+  bfloat16: Any
   float32: Any
+  complex64: Any
 
   def array(self, a: Any, dtype: Any = None) -> Array:
     """Creates an array."""

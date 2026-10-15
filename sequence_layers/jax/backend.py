@@ -26,7 +26,10 @@ class BackendWrapper(spec.xp):
 
   bool_ = jnp.bool_
   int32 = jnp.int32
+  float16 = jnp.float16
+  bfloat16 = jnp.bfloat16
   float32 = jnp.float32
+  complex64 = jnp.complex64
 
   @override
   def array(self, a, dtype=None) -> types_spec.Array:

@@ -328,16 +328,6 @@ class SequenceLayerTest(
     )
 
   @override
-  def assertEqual(self, first, second, msg=None):
-    """Override to handle MLX vs NumPy dtypes."""
-    if isinstance(first, mx.Dtype) and isinstance(second, (type, np.dtype)):
-      first_str = str(first).rsplit('.', maxsplit=1)[-1]
-      second_str = np.dtype(second).name
-      if first_str == second_str:
-        return
-    super().assertEqual(first, second, msg)
-
-  @override
   def assertAllEqual(self, a, b):  # pylint: disable=invalid-name
     """Asserts that two arrays are exactly equal."""
     np.testing.assert_array_equal(_to_numpy(a), _to_numpy(b))
