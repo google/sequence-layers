@@ -24,13 +24,7 @@ from sequence_layers.specs import test_utils_behaviors as spec
 
 
 class ModuleSpecTest(test_utils.SequenceLayerTest, spec.ModuleSpecTest):
-
-  @override
-  def test_module_spec_with_typeguard(self) -> None:
-    self.skipTest(
-        'typeguard v3 has a bug that crashes at runtime when validating method '
-        'signatures of Protocols against module instances.'
-    )
+  pass
 
 
 class VerifyContractTest(test_utils.SequenceLayerTest, spec.VerifyContractTest):

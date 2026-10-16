@@ -16,6 +16,7 @@
 import abc
 import inspect
 import itertools
+import types
 from typing import Any, Callable, Iterable, Mapping, Protocol, runtime_checkable
 from typing import Sequence as TypingSequence
 from typing import TypeVar
@@ -58,6 +59,50 @@ def _config_classes(mod: Any) -> list[type[Any]]:
         and nested.__qualname__.startswith(f'{cls.__qualname__}.')
     )
   return configs
+
+
+def _module_as_instance(mod: types.ModuleType) -> object:
+  """Returns an instance whose class has `mod`'s public functions as methods.
+
+  In typeguard 3+, `check_type(x, protocol)` looks up protocol methods on
+  `type(x)` (`types.ModuleType` for a module) and strips each method's leading
+  `self` parameter (typeguard 2 checks `isinstance` only). Attaching `mod`'s
+  functions to a synthetic class with `self` prepended lets `check_type`
+  validate their signatures.
+
+  Args:
+    mod: The module to check against a protocol.
+  """
+
+  def as_method(fn: Callable[..., Any]) -> Callable[..., Any]:
+    def method(self, *args, **kwargs):
+      del self
+      return fn(*args, **kwargs)
+
+    sig = inspect.signature(fn)
+    self_param = inspect.Parameter('self', inspect.Parameter.POSITIONAL_ONLY)
+    setattr(
+        method,
+        '__signature__',
+        sig.replace(parameters=[self_param, *sig.parameters.values()]),
+    )
+    return method
+
+  namespace = {}
+  for name, value in vars(mod).items():
+    if name.startswith('_'):
+      continue
+    if callable(value) and not inspect.isclass(value):
+      try:
+        value = as_method(value)
+      except ValueError:
+        # A builtin without an inspectable signature; typeguard skips it too.
+        pass
+    namespace[name] = value
+  # typeguard names the subject `<__module__>.<__qualname__>` in its errors.
+  package, _, class_name = mod.__name__.rpartition('.')
+  namespace['__module__'] = package
+  return type(class_name, (), namespace)()
 
 
 # ==============================================================================
@@ -357,10 +402,11 @@ class ModuleSpecTest(SequenceLayerTest):
     sig = inspect.signature(typeguard.check_type)
     check_fn = getattr(typeguard, 'check_type')
     for mod, protocol in pairs.items():
+      subject = _module_as_instance(mod) if inspect.ismodule(mod) else mod
       if 'argname' in sig.parameters:
-        check_fn('mod', mod, protocol)
+        check_fn('mod', subject, protocol)
       else:
-        check_fn(mod, protocol)  # pylint: disable=no-value-for-parameter
+        check_fn(subject, protocol)  # pylint: disable=no-value-for-parameter
 
   def test_configs_are_frozen_dataclasses(self) -> None:
     """Every concrete config in the module is declared as a frozen dataclass.

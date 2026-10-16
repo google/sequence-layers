@@ -27,10 +27,12 @@ class ModuleSpecTest(test_utils_spec.ModuleSpecTest):
 
   @override
   def module_spec_pairs(self, backend_sl: specs.ModuleSpec):
-    import importlib
-
-    backend = importlib.import_module(backend_sl.__name__ + '.backend')
-    return {backend: backend_spec.ModuleSpec}
+    backend = backend_sl.backend
+    return {
+        backend: backend_spec.ModuleSpec,
+        backend.xp: backend_spec.xp,
+        backend.nn: backend_spec.nn,
+    }
 
   def test_xp_dtypes(self):
     dtypes = (
