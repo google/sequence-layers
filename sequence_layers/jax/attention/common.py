@@ -26,7 +26,6 @@ import jax.numpy as jnp
 import jaxtyping
 import numpy as np
 from sequence_layers.jax import meta
-from sequence_layers.jax import signal
 from sequence_layers.jax import simple
 from sequence_layers.jax import types
 from sequence_layers.jax import typing as jt
@@ -2443,7 +2442,9 @@ def _extract_block_context(
 
   Returns:
     A tensor of [..., num_blocks, context_size, ...], with necessary paddings,
-    where context_size = block_size + left_context + right_context.
+    where context_size = block_size + left_context + right_context,
+    and output[..., i, :, ...] are x[..., start-left_context:end+right_context,
+    ...], start = i * block_size, end = (i + 1) * block_size.
   """
   if block_size < 1:
     raise ValueError(f'{block_size=} must be at least 1.')
@@ -2452,20 +2453,50 @@ def _extract_block_context(
   if right_context < 0:
     raise ValueError(f'{right_context=} must be >= 0.')
 
-  # Pad outside of signal.frame so that we get the desired left/right context
-  # and padding behavior.
-  paddings = [(0, 0)] * len(x.shape)
-  paddings[axis] = (left_context, right_context + block_size - 1)
+  axis = axis % x.ndim
+  context_size = block_size + left_context + right_context
+  time = x.shape[axis]
+  num_blocks = (time + block_size - 1) // block_size
+  if num_blocks == 0:
+    return jnp.zeros(
+        x.shape[:axis] + (0, context_size) + x.shape[axis + 1 :], dtype=x.dtype
+    )
+
+  num_context_blocks = (context_size + block_size - 1) // block_size
+  padded_time = (num_blocks + num_context_blocks - 1) * block_size
+  pad_right = padded_time - time - left_context
+
+  paddings = [(0, 0)] * x.ndim
+  paddings[axis] = (left_context, pad_right)
   x = jnp.pad(x, paddings, constant_values=jnp.array(padding_val, x.dtype))
 
-  return signal.frame(
+  x = jnp.reshape(
       x,
-      frame_length=block_size + left_context + right_context,
-      frame_step=block_size,
-      axis=axis,
-      pad_mode=types.PaddingMode.VALID.value,
-      pad_value=padding_val,
+      x.shape[:axis]
+      + (num_blocks + num_context_blocks - 1, block_size)
+      + x.shape[axis + 1 :],
   )
+  prefix = (slice(None),) * axis
+  if num_context_blocks == 1:
+    return x[prefix + (slice(None, num_blocks), slice(None, context_size))]
+
+  rem = context_size - (num_context_blocks - 1) * block_size
+  window_blocks = [
+      x[prefix + (slice(i, i + num_blocks),)]
+      for i in range(num_context_blocks - 1)
+  ]
+  window_blocks.append(
+      x[
+          prefix
+          + (
+              slice(
+                  num_context_blocks - 1, num_context_blocks - 1 + num_blocks
+              ),
+              slice(None, rem),
+          )
+      ]
+  )
+  return jnp.concatenate(window_blocks, axis=axis + 1)
 
 
 @jt.typed
