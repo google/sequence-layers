@@ -81,7 +81,7 @@ class Pooling1DTest(test_utils.SequenceLayerTest):
           ('average', {'masked_average': False}),
           ('average', {'masked_average': True}),
       ),
-      dtype=(jnp.float32, jnp.int32),
+      dtype=(jnp.float32, jnp.bfloat16, jnp.int32),
   )
   def test_dtypes(self, pool_type_kwargs, dtype):
     pool_type, kwargs = pool_type_kwargs
@@ -425,7 +425,7 @@ class Pooling2DTest(test_utils.SequenceLayerTest):
           ('average', {'masked_average': False}),
           ('average', {'masked_average': True}),
       ),
-      dtype=(jnp.float32, jnp.int32),
+      dtype=(jnp.float32, jnp.bfloat16, jnp.int32),
   )
   def test_dtypes(self, pool_type_kwargs, dtype):
     jax.config.update('jax_traceback_filtering', 'off')
@@ -803,7 +803,7 @@ class Pooling3DTest(test_utils.SequenceLayerTest):
           ('average', {'masked_average': False}),
           ('average', {'masked_average': True}),
       ),
-      dtype=(jnp.float32, jnp.int32),
+      dtype=(jnp.float32, jnp.bfloat16, jnp.int32),
   )
   def test_dtypes(self, pool_type_kwargs, dtype):
     jax.config.update('jax_traceback_filtering', 'off')

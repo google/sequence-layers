@@ -52,9 +52,9 @@ def div_no_nan_grad(x, y):
 
 def _max_pool_init_value(dtype: types.DType) -> complex:
   """Returns a dtype-appropriate initial value for max reduction."""
-  if issubclass(dtype.type, jnp.floating):
+  if jnp.issubdtype(dtype, jnp.floating):
     return -jnp.inf
-  elif issubclass(dtype.type, jnp.integer):
+  elif jnp.issubdtype(dtype, jnp.integer):
     return jnp.iinfo(dtype).min
   elif dtype == jnp.bool_:
     return False
@@ -64,9 +64,9 @@ def _max_pool_init_value(dtype: types.DType) -> complex:
 
 def _min_pool_init_value(dtype: types.DType) -> complex:
   """Returns a dtype-appropriate initial value for min reduction."""
-  if issubclass(dtype.type, jnp.floating):
+  if jnp.issubdtype(dtype, jnp.floating):
     return jnp.inf
-  elif issubclass(dtype.type, jnp.integer):
+  elif jnp.issubdtype(dtype, jnp.integer):
     return jnp.iinfo(dtype).max
   elif dtype == jnp.bool_:
     return True
@@ -430,17 +430,17 @@ class BaseAveragePooling(BasePooling):
       )
       mask_sum = jnp.expand_dims(mask_sum, range(2, y_sum.ndim))
       mask_sum *= int(np.prod(self._pool_size[1:]))
-      if issubclass(x.dtype.type, jnp.integer):
+      if jnp.issubdtype(x.dtype, jnp.integer):
         y = jnp.floor_divide(y_sum, mask_sum)
       else:
         y = div_no_nan_grad(y_sum, mask_sum)
-    elif issubclass(x.dtype.type, jnp.integer):
+    elif jnp.issubdtype(x.dtype, jnp.integer):
       # Divide the summed windows by the number of elements per window to get
       # the average. Ignore dilation since the holes in the pool operation do
       # not contribute to the sum.
-      y = y_sum // np.prod(self._pool_size)
+      y = y_sum // int(np.prod(self._pool_size))
     else:
-      y = y_sum / np.prod(self._pool_size)
+      y = y_sum / int(np.prod(self._pool_size))
     return y
 
 
