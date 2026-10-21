@@ -353,6 +353,50 @@ class DotProductSelfAttentionV2Test(test_utils.SequenceLayerTest):
         grad_rtol=1e-5,
     )
 
+  @parameterized.parameters(1, 2)
+  def test_use_kv_cache_ringbuffer_gqa(self, num_kv_heads: int):
+    key = jax.random.PRNGKey(1234)
+    batch_size = 2
+    num_heads = 8
+    units_per_head = 16
+    l = dot_product_self_attention_v2.DotProductSelfAttentionV2.Config(
+        num_heads=num_heads,
+        num_kv_heads=num_kv_heads,
+        units_per_head=units_per_head,
+        max_past_horizon=4,
+        max_future_horizon=0,
+        precision=jax.lax.Precision.HIGHEST,
+        per_dim_scale=True,
+        use_kv_cache_ringbuffer=True,
+        input_projection=common.SeparateQueryKeyValueProjection(),
+        name='dot_product_self_attention_v2',
+    ).make()
+
+    channels = 4
+    x = test_utils.random_sequence(batch_size, 1, channels)
+    l = self.init_and_bind_layer(key, l, x)
+
+    attention_test_utils.assert_param_dtypes_inits_shapes(
+        l,
+        x,
+        input_projection=l.config.input_projection,
+    )
+
+    for time in [1, 4, 9]:
+      with self.subTest(f'time{time}'):
+        x = test_utils.random_sequence(
+            batch_size, time, channels, random_mask=True
+        )
+        self.verify_contract(
+            l,
+            x,
+            training=False,
+            # Ring buffer does not support step size > 1.
+            test_2x_step=False,
+            grad_atol=1e-5,
+            grad_rtol=1e-5,
+        )
+
 
 if __name__ == '__main__':
   test_utils.main()

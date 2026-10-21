@@ -99,7 +99,6 @@ class DotProductSelfAttentionV2(types.Emitting):
     #
     # Limitations:
     # * Incompatible with attention sinks.
-    # * Incompatible with GQA.
     # * Incompatible with relative_position_embedding.
     # * Requires streaming step sizes of 1.
     use_kv_cache_ringbuffer: bool = False
@@ -177,13 +176,6 @@ class DotProductSelfAttentionV2(types.Emitting):
       raise ValueError(
           f'{self.config.attention_logits_soft_cap=} should be None or non-neg.'
       )
-
-    if self.config.use_kv_cache_ringbuffer:
-      num_kv_heads = self.config.num_kv_heads or self.config.num_heads
-      if num_kv_heads != self.config.num_heads:
-        raise NotImplementedError(
-            'num_kv_heads is not supported with use_kv_cache_ringbuffer.'
-        )
 
     self.query_network = (
         self.config.query_network.make() if self.config.query_network else None
