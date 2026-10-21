@@ -237,11 +237,6 @@ class DotProductSelfAttention(types.Emitting):
       self._sink_value_embeddings = None
 
     if self.config.use_kv_cache_ringbuffer:
-      num_kv_heads = self.config.num_kv_heads or self.config.num_heads
-      if num_kv_heads != self.config.num_heads:
-        raise NotImplementedError(
-            'num_kv_heads is not supported with use_kv_cache_ringbuffer.'
-        )
       if self.config.num_sink_embeddings > 0 or self.config.use_sink_scalars:
         raise NotImplementedError(
             'Sinks are not supported with use_kv_cache_ringbuffer.'

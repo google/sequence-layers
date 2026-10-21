@@ -1087,9 +1087,10 @@ def multi_key_value_dot_product_attention(
       queries.
     kv_buffers: A sequence of (key, values, valid_mask) tuples, where: keys are
       [batch, key_time, num_key_value_heads, units_per_head] values are [batch,
-      key_time, num_key_value_heads, units_per_head] valid_mask is broadcastable
-      to [batch, num_heads, query_time, key_time] which is True for positions
-      that are valid (i.e. should be attended to).
+      key_time, num_key_value_heads, units_per_head], with num_query_heads
+      divisible by num_key_value_heads (GQA/MQA), and valid_mask is
+      broadcastable to [batch, num_heads, query_time, key_time] which is True
+      for positions that are valid (i.e. should be attended to).
     logit_bias: A tensor broadcastable to [batch, num_heads, query_time,
       key_time] of attention logit biases to apply after computing the logits.
     training: Whether we are in training mode.
@@ -1139,10 +1140,17 @@ def multi_key_value_dot_product_attention(
   keys, values, valid_masks = zip(*kv_buffers, strict=True)
   del kv_buffers
 
-  for keys_i in keys:
-    num_kv_heads = keys_i.shape[2]
-    if num_heads != num_kv_heads:
-      raise ValueError(f'{num_heads=} must be equal to {num_kv_heads=}')
+  num_kv_heads = keys[0].shape[2]
+  for keys_i, values_i in zip(keys, values, strict=True):
+    if keys_i.shape[2] != num_kv_heads or values_i.shape[2] != num_kv_heads:
+      raise ValueError(
+          'All kv_buffers must have the same number of key/value heads. Got'
+          f' keys={[k.shape[2] for k in keys]},'
+          f' values={[v.shape[2] for v in values]}.'
+      )
+  if num_heads % num_kv_heads:
+    raise ValueError(f'{num_heads=} must be divisible by {num_kv_heads=}')
+  num_query_heads_per_kv_head = num_heads // num_kv_heads
 
   q_dtype = utils.get_promoted_dtype(queries.dtype, dtype=compute_dtype)
   qk_dtype = utils.get_promoted_dtype(
@@ -1155,6 +1163,11 @@ def multi_key_value_dot_product_attention(
   keys = _scale_key(keys, per_dim_key_scale)
 
   queries = queries.astype(qk_dtype)
+  grouped_queries = None
+  if num_query_heads_per_kv_head > 1:
+    grouped_queries = utils.split_dimension(
+        queries, axis=2, shape=(num_kv_heads, num_query_heads_per_kv_head)
+    )
 
   logit_element_type = (
       jnp.float32 if experimental_accumulate_logits_in_float32 else None
@@ -1162,13 +1175,28 @@ def multi_key_value_dot_product_attention(
   logit_buffers = []
   for keys_i in keys:
     keys_i = keys_i.astype(qk_dtype)
-    logits_i = jnp.einsum(
-        'BiNH,BjNH->BNij',
-        queries,
-        keys_i,
-        precision=precision,
-        preferred_element_type=logit_element_type,
-    )
+    if grouped_queries is None:
+      logits_i = jnp.einsum(
+          'BiNH,BjNH->BNij',
+          queries,
+          keys_i,
+          precision=precision,
+          preferred_element_type=logit_element_type,
+      )
+    else:
+      # [batch, num_kv_heads, num_query_heads_per_kv_head, query_time, key_time]
+      logits_i = jnp.einsum(
+          'BjKH,BiKQH->BKQij',
+          keys_i,
+          grouped_queries,
+          precision=precision,
+          preferred_element_type=logit_element_type,
+      )
+      # Merge to [batch, num_heads, query_time, key_time]. Query head n uses
+      # KV head n // num_query_heads_per_kv_head, matching split_dimension.
+      logits_i = logits_i.reshape(
+          (logits_i.shape[0], num_heads) + logits_i.shape[3:]
+      )
 
     # Cap attention logits before masking.
     if attention_logits_soft_cap:
@@ -1208,12 +1236,27 @@ def multi_key_value_dot_product_attention(
   # [batch, query_time, num_heads, units_per_head].
   context_vectors = []
   for probabilities_i, values_i in zip(probabilities, values, strict=True):
-    context_vectors_i = jnp.einsum(
-        'BNts,BsNH->BtNH',
-        probabilities_i,
-        values_i.astype(qkv_dtype),
-        precision=precision,
-    )
+    if num_query_heads_per_kv_head == 1:
+      context_vectors_i = jnp.einsum(
+          'BNts,BsNH->BtNH',
+          probabilities_i,
+          values_i.astype(qkv_dtype),
+          precision=precision,
+      )
+    else:
+      b, _, t, s = probabilities_i.shape
+      grouped_probabilities_i = probabilities_i.reshape(
+          (b, num_kv_heads, num_query_heads_per_kv_head, t, s)
+      )
+      context_vectors_i = jnp.einsum(
+          'BKQts,BsKH->BtKQH',
+          grouped_probabilities_i,
+          values_i.astype(qkv_dtype),
+          precision=precision,
+      )
+      context_vectors_i = context_vectors_i.reshape(
+          (b, t, num_heads, context_vectors_i.shape[-1])
+      )
     context_vectors.append(context_vectors_i)
 
   context_vectors = functools.reduce(jnp.add, context_vectors)

@@ -346,6 +346,119 @@ class DotProductAttentionHelperTest(test_utils.SequenceLayerTest):
     self.assertAllClose(context_vectors, expected_context_vectors)
     self.assertAllClose(probabilities, expected_probabilities)
 
+  @parameterized.product(
+      num_kv_heads=(1, 2, 4, 8),
+      attention_logits_soft_cap=(None, 50.0),
+      zero_fully_masked=(False, True),
+  )
+  def test_multi_key_value_dot_product_attention_gqa(
+      self,
+      num_kv_heads: int,
+      attention_logits_soft_cap: float | None,
+      zero_fully_masked: bool,
+  ):
+    batch, query_time, num_heads, units_per_head = 2, 3, 8, 16
+    k_q, k_k1, k_v1, k_m1, k_k2, k_v2, k_m2 = jax.random.split(
+        jax.random.PRNGKey(42), 7
+    )
+    queries = jax.random.normal(
+        k_q, (batch, query_time, num_heads, units_per_head), dtype=jnp.float32
+    )
+    k1 = jax.random.normal(
+        k_k1, (batch, 5, num_kv_heads, units_per_head), dtype=jnp.float32
+    )
+    v1 = jax.random.normal(
+        k_v1, (batch, 5, num_kv_heads, units_per_head), dtype=jnp.float32
+    )
+    m1 = jax.random.uniform(k_m1, (batch, 1, query_time, 5)) > 0.3
+    k2 = jax.random.normal(
+        k_k2, (batch, 1, num_kv_heads, units_per_head), dtype=jnp.float32
+    )
+    v2 = jax.random.normal(
+        k_v2, (batch, 1, num_kv_heads, units_per_head), dtype=jnp.float32
+    )
+    m2 = jax.random.uniform(k_m2, (batch, 1, query_time, 1)) > 0.3
+    if zero_fully_masked:
+      m1 = m1.at[0, :, 1, :].set(False)
+      m2 = m2.at[0, :, 1, :].set(False)
+
+    context_a, probs_a = common.multi_key_value_dot_product_attention(
+        queries,
+        kv_buffers=((k1, v1, m1), (k2, v2, m2)),
+        logit_bias=None,
+        training=False,
+        attention_logits_soft_cap=attention_logits_soft_cap,
+        attention_probabilities_dropout=None,
+        per_dim_scale=None,
+        per_dim_key_scale=None,
+        query_scale=None,
+        precision=None,
+        get_logits_fn=None,
+        zero_fully_masked=zero_fully_masked,
+        compute_dtype=None,
+    )
+
+    keys = jnp.concatenate([k1, k2], axis=1)
+    values = jnp.concatenate([v1, v2], axis=1)
+    mask = jnp.concatenate([m1, m2], axis=-1)
+    context_b, probs_b = common.dot_product_attention(
+        queries,
+        keys,
+        values,
+        mask,
+        logit_bias=None,
+        training=False,
+        attention_logits_soft_cap=attention_logits_soft_cap,
+        attention_probabilities_dropout=None,
+        per_dim_scale=None,
+        per_dim_key_scale=None,
+        query_scale=None,
+        precision=None,
+        get_logits_fn=None,
+        zero_fully_masked=zero_fully_masked,
+        compute_dtype=None,
+        num_sink_positions=0,
+        sink_key_logits=None,
+        sink_value_embeddings=None,
+    )
+
+    self.assertAllClose(context_a, context_b, atol=1e-5)
+    self.assertAllClose(jnp.concatenate(probs_a, axis=-1), probs_b, atol=1e-5)
+
+    repeats = num_heads // num_kv_heads
+    context_mha, probs_mha = common.multi_key_value_dot_product_attention(
+        queries,
+        kv_buffers=(
+            (
+                jnp.repeat(k1, repeats, axis=2),
+                jnp.repeat(v1, repeats, axis=2),
+                m1,
+            ),
+            (
+                jnp.repeat(k2, repeats, axis=2),
+                jnp.repeat(v2, repeats, axis=2),
+                m2,
+            ),
+        ),
+        logit_bias=None,
+        training=False,
+        attention_logits_soft_cap=attention_logits_soft_cap,
+        attention_probabilities_dropout=None,
+        per_dim_scale=None,
+        per_dim_key_scale=None,
+        query_scale=None,
+        precision=None,
+        get_logits_fn=None,
+        zero_fully_masked=zero_fully_masked,
+        compute_dtype=None,
+    )
+    self.assertAllClose(context_a, context_mha, atol=1e-5)
+    self.assertAllClose(
+        jnp.concatenate(probs_a, axis=-1),
+        jnp.concatenate(probs_mha, axis=-1),
+        atol=1e-5,
+    )
+
 
 class SameSegmentTest(test_utils.SequenceLayerTest):
 
