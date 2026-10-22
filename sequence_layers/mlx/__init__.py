@@ -14,6 +14,7 @@
 """Sequence layers in MLX."""
 
 from sequence_layers.mlx import backend
+from sequence_layers.mlx import initializers
 from sequence_layers.mlx import types
 
 # Shared types
@@ -43,6 +44,7 @@ StatelessEmitting = types.StatelessEmitting
 
 __all__ = [
     'backend',
+    'initializers',
     'types',
     'Constants',
     'Sequence',

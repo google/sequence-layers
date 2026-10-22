@@ -282,6 +282,10 @@ class SequenceLayerTest(
     return backend.nn
 
   @override
+  def random_key(self, seed: int) -> mx.array:
+    return mx.random.key(seed)
+
+  @override
   def setUp(self):
     super().setUp()
     # To avoid flakes, fix random seeds.

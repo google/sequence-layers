@@ -16,6 +16,7 @@
 # (re-export the names for typechecking)
 # pylint: disable=useless-import-alias
 from sequence_layers.jax import backend as backend
+from sequence_layers.jax import initializers as initializers
 from sequence_layers.jax import types as types
 
 # pylint: disable=wildcard-import

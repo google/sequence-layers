@@ -19,8 +19,10 @@ https://typing.python.org/en/latest/spec/protocol.html#modules-as-implementation
 from typing import Protocol, runtime_checkable
 
 # Imported as `<name>_module` because `ModuleSpec` below has properties named
-# `types` and `backend`, which would shadow the modules in its annotations.
+# `types`, `backend` and `initializers`, which would shadow the modules in its
+# annotations.
 from sequence_layers.specs import backend as backend_module
+from sequence_layers.specs import initializers as initializers_module
 from sequence_layers.specs import types as types_module
 from sequence_layers.specs.types import MaskedSequence
 from sequence_layers.specs.types import Sequence
@@ -44,6 +46,10 @@ class ModuleSpec(Protocol):
 
   @property
   def backend(self) -> backend_module.ModuleSpec:
+    ...
+
+  @property
+  def initializers(self) -> initializers_module.ModuleSpec:
     ...
 
   # pylint: disable=invalid-name

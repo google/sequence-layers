@@ -129,16 +129,19 @@ scenarios (or a **Full Port** combining them):
 4.  **Capture `self.sl` before nested classes**: Capture `backend_sl = self.sl`
     in the outer method before defining a local mock class (like `DummyLayer`)
     to avoid scoping issues with static analysis tools.
-5.  **Use `self.xp` / `self.nn` on `SequenceLayerTest`**: In shared behavior
-    tests (`specs/*_behaviors.py`), never import backend libraries directly. Use
-    `self.xp` for array ops and `self.nn` for activations. Both are `@property
-    @abc.abstractmethod` on `specs/test_utils.SequenceLayerTest`, typed with the
-    `specs/backend.py` protocols, and each
-    `<backend>/test_utils.SequenceLayerTest` returns the **normalized wrappers**
-    `<backend>.backend.xp` / `<backend>.backend.nn` — never raw `jnp`, `mx`,
-    `flax.linen`, or `mlx.nn` (their APIs differ, e.g. `swish` vs `silu`). If a
-    behavior test needs an op the protocol lacks, add it to the protocol and
-    both wrappers.
+5.  **Reach backend ops via `self.xp` and `self.nn`**: Shared behavior tests
+    (`specs/*_behaviors.py`) must not import backend libraries directly.
+    -   Use `self.xp` for array/dtype ops and `self.nn` for activations. Each
+        backend's `SequenceLayerTest` wires these to the normalized
+        `<backend>.backend.xp` / `.nn` wrappers (rather than raw `jnp`, `mx`,
+        `flax.linen`, or `mlx.nn`, whose APIs differ, e.g. `swish` vs. `silu`).
+        If a test needs an op or dtype the `specs/backend.py` protocol lacks,
+        add it to the protocol and both wrappers.
+    -   In `@parameterized` decorators (evaluated at class definition, before
+        `self` exists), pass accessor lambdas such as `('float16', lambda xp:
+        xp.float16)` or `('glorot_uniform', lambda inits:
+        inits.glorot_uniform())` and call them in the test body, rather than
+        passing attribute name strings to `getattr`.
 6.  **`verify_contract` in every behavior test**: Each layer's behavior test
     class should call `self.verify_contract(l, x, training=False)` to verify the
     SequenceLayer Contract (layer-step equivalence, padding invariance, batching

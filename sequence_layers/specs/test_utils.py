@@ -252,7 +252,9 @@ class SequenceLayerTest[
   def nn(self) -> backend_spec.nn:
     """Returns the backend's normalized nn namespace (`<backend>.backend.nn`)."""
 
-  # pylint: disable=invalid-name
+  @abc.abstractmethod
+  def random_key(self, seed: int) -> Any:
+    """Returns the backend's PRNG key for `seed`."""
 
   @abc.abstractmethod
   def random_sequence(
@@ -267,6 +269,8 @@ class SequenceLayerTest[
       high_length: int | None = None,
   ) -> SeqT:
     """Generates a random sequence."""
+
+  # pylint: disable=invalid-name
 
   @abc.abstractmethod
   def assertAllEqual(self, a: Any, b: Any) -> None:
