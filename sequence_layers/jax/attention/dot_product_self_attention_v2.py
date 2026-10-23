@@ -332,7 +332,10 @@ class DotProductSelfAttentionV2(types.Emitting):
     else:
       query_delay_buffer = ()
 
-    time_step = jnp.zeros((batch_size,), dtype=jnp.int32)
+    if self.config.use_kv_cache_ringbuffer or not self.config.position_name:
+      time_step = jnp.zeros((batch_size,), dtype=jnp.int32)
+    else:
+      time_step = None
 
     query_input_spec = types.ShapeDType(
         (self.config.num_heads, self.config.units_per_head), compute_dtype
@@ -433,11 +436,14 @@ class DotProductSelfAttentionV2(types.Emitting):
         query_delay_buffer,
     ) = state
 
-    constants = constants or {}
-
-    if self.config.position_name and self.config.position_name in constants:
+    if self.config.position_name:
       x_position = utils.get_constant_array(
-          self, constants, self.config.position_name
+          self,
+          constants,
+          self.config.position_name,
+          expected_shape=(x.shape[0], x_values_time),
+          unpack_sequence=True,
+          allow_broadcastable=True,
       )
     else:
       x_position = (
@@ -446,7 +452,12 @@ class DotProductSelfAttentionV2(types.Emitting):
 
     if self.config.segment_ids_name:
       x_segment_ids = utils.get_constant_array(
-          self, constants, self.config.segment_ids_name
+          self,
+          constants,
+          self.config.segment_ids_name,
+          expected_shape=(x.shape[0], x_values_time),
+          unpack_sequence=True,
+          allow_broadcastable=True,
       )
     else:
       x_segment_ids = None
@@ -607,9 +618,12 @@ class DotProductSelfAttentionV2(types.Emitting):
       # Preserve last kv_buffer_size timesteps as state for next step.
       kv_bundle = jax.tree.map(lambda a: a[:, -kv_buffer_size:], kv_bundle)
 
+    if time_step is not None:
+      time_step = time_step + x_values_time
+
     state = (
         kv_bundle,
-        time_step + x_values_time,
+        time_step,
         query_network_state,
         key_network_state,
         value_network_state,
@@ -637,7 +651,12 @@ class DotProductSelfAttentionV2(types.Emitting):
 
     if self.config.position_name:
       x_position = utils.get_constant_array(
-          self, constants, self.config.position_name
+          self,
+          constants,
+          self.config.position_name,
+          expected_shape=(x.shape[0], values_time),
+          unpack_sequence=True,
+          allow_broadcastable=True,
       )
     else:
       x_position = jnp.arange(values_time)[jnp.newaxis, :]
@@ -647,6 +666,9 @@ class DotProductSelfAttentionV2(types.Emitting):
           self,
           constants,
           self.config.segment_ids_name,
+          expected_shape=(x.shape[0], values_time),
+          unpack_sequence=True,
+          allow_broadcastable=True,
       )
     else:
       x_segment_ids = None

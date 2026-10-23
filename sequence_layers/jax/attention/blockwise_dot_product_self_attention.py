@@ -446,7 +446,12 @@ class BlockwiseDotProductSelfAttention(types.Emitting):
 
     if self.config.position_name:
       x_position = utils.get_constant_array(
-          self, constants, self.config.position_name
+          self,
+          constants,
+          self.config.position_name,
+          expected_shape=(x.shape[0], x_values_time),
+          unpack_sequence=True,
+          allow_broadcastable=True,
       )
     else:
       x_position = (
@@ -454,8 +459,13 @@ class BlockwiseDotProductSelfAttention(types.Emitting):
       )
 
     if self.config.segment_ids_name:
-      x_segment_ids = common.get_source(
-          self, self.config.segment_ids_name, constants, required_rank=2  # pyrefly: ignore[bad-argument-type]
+      x_segment_ids = utils.get_constant_array(
+          self,
+          constants,
+          self.config.segment_ids_name,
+          expected_shape=(x.shape[0], x_values_time),
+          unpack_sequence=True,
+          allow_broadcastable=True,
       )
     else:
       x_segment_ids = None
@@ -653,14 +663,24 @@ class BlockwiseDotProductSelfAttention(types.Emitting):
 
     if self.config.position_name:
       x_position = utils.get_constant_array(
-          self, constants, self.config.position_name
+          self,
+          constants,
+          self.config.position_name,
+          expected_shape=(x.shape[0], values_time),
+          unpack_sequence=True,
+          allow_broadcastable=True,
       )
     else:
       x_position = jnp.arange(values_time)[jnp.newaxis, :]
 
     if self.config.segment_ids_name:
-      x_segment_ids = common.get_source(
-          self, self.config.segment_ids_name, constants, required_rank=2  # pyrefly: ignore[bad-argument-type]
+      x_segment_ids = utils.get_constant_array(
+          self,
+          constants,
+          self.config.segment_ids_name,
+          expected_shape=(x.shape[0], values_time),
+          unpack_sequence=True,
+          allow_broadcastable=True,
       )
     else:
       x_segment_ids = None

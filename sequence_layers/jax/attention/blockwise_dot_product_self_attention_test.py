@@ -17,6 +17,7 @@ import jax
 import jax.numpy as jnp
 from sequence_layers.jax import position
 from sequence_layers.jax import test_utils
+from sequence_layers.jax import types
 from sequence_layers.jax.attention import blockwise_dot_product_self_attention
 from sequence_layers.jax.attention import common
 from sequence_layers.jax.attention import test_utils as attention_test_utils
@@ -343,7 +344,8 @@ class BlockwiseDotProductSelfAttentionTest(test_utils.SequenceLayerTest):
         grad_rtol=1e-5,
     )
 
-  def test_position_name(self):
+  @parameterized.parameters(False, True)
+  def test_position_and_segment_ids_name(self, as_sequence: bool):
     key = jax.random.PRNGKey(1234)
     batch_size = 2
     seq_len = 8
@@ -365,17 +367,40 @@ class BlockwiseDotProductSelfAttentionTest(test_utils.SequenceLayerTest):
         max_past_horizon_blocks=1,
         max_future_horizon_blocks=1,
         position_name='pos',
+        segment_ids_name='seg',
         name='blockwise_dot_product_self_attention',
     ).make()
 
     x = test_utils.random_sequence(batch_size, seq_len, 1)
     # Positions match what would be generated internally: 0, 1, 2...
     pos = jnp.tile(jnp.arange(seq_len)[jnp.newaxis, :], (batch_size, 1))
-    constants = {'pos': pos}
+    seg = jnp.ones((batch_size, seq_len), dtype=jnp.int32)
+    if as_sequence:
+      pos = types.Sequence.from_values(pos)
+      seg = types.Sequence.from_values(seg)
+    constants = {'pos': pos, 'seg': seg}
 
     variables_no_pos = layer_no_pos.init(key, x, training=False)
     variables_pos = layer_pos.init(key, x, training=False, constants=constants)
     chex.assert_trees_all_close(variables_no_pos, variables_pos)
+
+    with self.assertRaises(ValueError):
+      layer_pos.apply(
+          variables_pos,
+          x,
+          training=False,
+          constants={'seg': seg},
+          method=layer_pos.layer_with_emits,
+      )
+
+    with self.assertRaises(ValueError):
+      layer_pos.apply(
+          variables_pos,
+          x,
+          training=False,
+          constants={'pos': pos},
+          method=layer_pos.layer_with_emits,
+      )
 
     y_no_pos, _ = layer_no_pos.apply(
         variables_no_pos,
@@ -416,7 +441,31 @@ class BlockwiseDotProductSelfAttentionTest(test_utils.SequenceLayerTest):
     pos_step0 = jnp.tile(
         jnp.arange(block_size)[jnp.newaxis, :], (batch_size, 1)
     )
-    constants_step0 = {'pos': pos_step0}
+    seg_step0 = jnp.ones((batch_size, block_size), dtype=jnp.int32)
+    if as_sequence:
+      pos_step0 = types.Sequence.from_values(pos_step0)
+      seg_step0 = types.Sequence.from_values(seg_step0)
+    constants_step0 = {'pos': pos_step0, 'seg': seg_step0}
+
+    with self.assertRaises(ValueError):
+      layer_pos.apply(
+          variables_pos,
+          x_step,
+          state_pos,
+          training=False,
+          constants={'seg': seg_step0},
+          method=layer_pos.step_with_emits,
+      )
+
+    with self.assertRaises(ValueError):
+      layer_pos.apply(
+          variables_pos,
+          x_step,
+          state_pos,
+          training=False,
+          constants={'pos': pos_step0},
+          method=layer_pos.step_with_emits,
+      )
 
     y_step_no_pos, state_no_pos, _ = layer_no_pos.apply(  # pyrefly: ignore[bad-unpacking]
         variables_no_pos,
