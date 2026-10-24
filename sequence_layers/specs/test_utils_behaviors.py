@@ -24,7 +24,7 @@ from absl.testing import parameterized
 import numpy as np
 from sequence_layers import specs
 from sequence_layers.specs import test_utils as test_utils_spec
-from sequence_layers.specs import types as types_spec
+from sequence_layers.specs._src import types as types_spec
 
 
 class ModuleSpecTest(test_utils_spec.ModuleSpecTest):
@@ -308,13 +308,13 @@ class VerifyContractTest(test_utils_spec.SequenceLayerTest):
     if mismatch:
 
       class BackendMismatchedDummyLayer(
-          GenericMismatchedDummyLayer, backend_sl.types.SequenceLayer
+          GenericMismatchedDummyLayer, backend_sl.SequenceLayer
       ):
         """Mismatched dummy layer for backend."""
 
       return BackendMismatchedDummyLayer()
 
-    class BackendDummyLayer(GenericDummyLayer, backend_sl.types.SequenceLayer):
+    class BackendDummyLayer(GenericDummyLayer, backend_sl.SequenceLayer):
       """Dummy layer for backend."""
 
     return BackendDummyLayer()

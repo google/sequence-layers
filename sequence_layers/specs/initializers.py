@@ -27,7 +27,7 @@ import abc
 from collections.abc import Sequence
 from typing import Any, Literal, Protocol, runtime_checkable
 
-from sequence_layers.specs import types as types_spec
+from sequence_layers.specs._src import types as types_spec
 
 Array = types_spec.Array
 DType = types_spec.DType

@@ -19,11 +19,11 @@ import math
 
 import mlx.core as mx
 import mlx.nn as nn
-from sequence_layers.jax.types import SequenceLayerConfig as _SequenceLayerConfig
+from sequence_layers.jax import SequenceLayerConfig as _SequenceLayerConfig
 from sequence_layers.mlx import basic_types as bt
 from sequence_layers.mlx import convolution as conv_utils
 from sequence_layers.mlx import init_mapping
-from sequence_layers.mlx import types
+from sequence_layers.mlx._src import types
 
 Sequence = bt.Sequence
 MaskedSequence = bt.MaskedSequence
@@ -1237,9 +1237,7 @@ class ParallelChannels(types.Emitting):
       )
     group_shape = list(input_spec.shape)
     group_shape[-1] //= self._num_groups
-    from sequence_layers.mlx import types as sl_types
-
-    group_spec = sl_types.ChannelSpec(
+    group_spec = types.ChannelSpec(
         shape=tuple(group_shape),
         dtype=input_spec.dtype,
     )

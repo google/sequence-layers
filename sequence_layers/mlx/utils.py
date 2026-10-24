@@ -20,7 +20,7 @@ from typing import Any
 from mlx import nn
 import mlx.core as mx
 from sequence_layers.mlx import init_mapping
-from sequence_layers.specs import types as specs_types
+from sequence_layers.specs._src import types as specs_types
 
 
 def get_output_latency(config, accumulated_output_latency=0):

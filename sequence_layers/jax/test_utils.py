@@ -30,9 +30,9 @@ import jax.numpy as jnp
 import numpy as np
 from sequence_layers import specs
 from sequence_layers.jax import backend
-from sequence_layers.jax import types
 from sequence_layers.jax import typing as jt
 from sequence_layers.jax import utils
+from sequence_layers.jax._src import types
 from sequence_layers.specs import backend as backend_spec
 from sequence_layers.specs import test_utils as spec
 

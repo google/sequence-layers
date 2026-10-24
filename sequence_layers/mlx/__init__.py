@@ -15,7 +15,7 @@
 
 from sequence_layers.mlx import backend
 from sequence_layers.mlx import initializers
-from sequence_layers.mlx import types
+from sequence_layers.mlx._src import types
 
 # Shared types
 ChannelSpec = types.ChannelSpec
@@ -31,6 +31,7 @@ HashableArray = types.HashableArray
 MaskedSequence = types.MaskedSequence
 PreservesShape = types.PreservesShape
 PreservesType = types.PreservesType
+ReceptiveField = types.ReceptiveField
 Sequence = types.Sequence
 SequenceLayer = types.SequenceLayer
 SequenceLayerConfig = types.SequenceLayerConfig
@@ -39,13 +40,14 @@ ShapeDType = types.ShapeDType
 ShapeLike = types.ShapeLike
 State = types.State
 Stateless = types.Stateless
-StatelessPointwise = types.StatelessPointwise
 StatelessEmitting = types.StatelessEmitting
+StatelessPointwise = types.StatelessPointwise
+StatelessPointwiseFunctor = types.StatelessPointwiseFunctor
+Steppable = types.Steppable
 
 __all__ = [
     'backend',
     'initializers',
-    'types',
     'Constants',
     'Sequence',
     'MaskedSequence',
@@ -57,9 +59,12 @@ __all__ = [
     'check_step_with_emits',
     'Stateless',
     'StatelessPointwise',
+    'StatelessPointwiseFunctor',
     'StatelessEmitting',
+    'Steppable',
     'PreservesShape',
     'PreservesType',
+    'ReceptiveField',
     'Shape',
     'ShapeDType',
     'ShapeLike',

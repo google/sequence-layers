@@ -20,8 +20,8 @@ import numpy as np
 from scipy import signal as sp_signal
 from sequence_layers.jax import signal
 from sequence_layers.jax import test_utils
-from sequence_layers.jax import types
 from sequence_layers.jax import utils
+from sequence_layers.jax._src import types
 import tensorflow as tf
 
 

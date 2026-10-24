@@ -18,7 +18,7 @@ from typing import override
 import mlx.core as mx
 import mlx.nn as nn_mlx
 from sequence_layers.specs import backend as spec
-from sequence_layers.specs import types as types_spec
+from sequence_layers.specs._src import types as types_spec
 
 
 class BackendWrapper(spec.xp):

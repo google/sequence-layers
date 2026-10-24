@@ -21,10 +21,9 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from sequence_layers.jax import meta
-from sequence_layers.jax import types
 from sequence_layers.jax import typing as jt
 from sequence_layers.jax import utils
-
+from sequence_layers.jax._src import types
 
 __all__ = (
     # go/keep-sorted start

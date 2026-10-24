@@ -27,9 +27,9 @@ import jaxtyping
 import numpy as np
 from sequence_layers.jax import meta
 from sequence_layers.jax import simple
-from sequence_layers.jax import types
 from sequence_layers.jax import typing as jt
 from sequence_layers.jax import utils
+from sequence_layers.jax._src import types
 
 # A negative enough value such that it underflows to a hard zero in softmax.
 _INVALID_LOGIT_VALUE = -1e9

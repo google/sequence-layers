@@ -20,8 +20,8 @@ from typing import Any, Callable, NamedTuple
 import jax
 import jax.numpy as jnp
 import orbax.export
-from sequence_layers.jax import types
 from sequence_layers.jax import typing
+from sequence_layers.jax._src import types
 import tensorflow as tf
 
 

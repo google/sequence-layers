@@ -39,7 +39,7 @@ from mlx import nn
 import mlx.core as mx
 import numpy as np
 from sequence_layers.mlx import typing as jt
-from sequence_layers.specs import types as spec
+from sequence_layers.specs._src import types as spec
 
 # Type aliases.
 MASK_DTYPE = mx.bool_

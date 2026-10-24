@@ -21,8 +21,8 @@ import jax.numpy as jnp
 import numpy as np
 from sequence_layers.jax import position as position_lib
 from sequence_layers.jax import test_utils
-from sequence_layers.jax import types
 from sequence_layers.jax import utils
+from sequence_layers.jax._src import types
 
 
 class AddTimingSignalTest(test_utils.SequenceLayerTest):

@@ -25,7 +25,7 @@ import numpy as np
 from sequence_layers import specs
 import sequence_layers.mlx as sl
 from sequence_layers.mlx import backend
-from sequence_layers.mlx import types
+from sequence_layers.mlx._src import types
 from sequence_layers.specs import backend as backend_spec
 from sequence_layers.specs import test_utils as spec
 

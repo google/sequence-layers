@@ -27,9 +27,8 @@ import jax.numpy as jnp
 import numpy as np
 from sequence_layers.jax import meta
 from sequence_layers.jax import simple
-from sequence_layers.jax import types
 from sequence_layers.jax import utils
-
+from sequence_layers.jax._src import types
 
 CombinationMode = utils.CombinationMode
 
@@ -1069,6 +1068,7 @@ class Repeat(types.Emitting):
   @dataclasses.dataclass(frozen=True)
   class Config(types.SequenceLayerConfig):
     """Configuration for Repeat."""
+
     layer: types.SequenceLayerConfig
     num_repeats: int
     remat: bool = False

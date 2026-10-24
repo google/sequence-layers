@@ -17,9 +17,9 @@
 # pylint: disable=useless-import-alias
 from sequence_layers.jax import backend as backend
 from sequence_layers.jax import initializers as initializers
-from sequence_layers.jax import types as types
 
 # pylint: disable=wildcard-import
+from sequence_layers.jax._src.types import *
 from sequence_layers.jax.attention import *
 from sequence_layers.jax.combinators import *
 from sequence_layers.jax.conditioning import *
@@ -32,6 +32,5 @@ from sequence_layers.jax.position import *
 from sequence_layers.jax.recurrent import *
 from sequence_layers.jax.simple import *
 from sequence_layers.jax.time_varying import *
-from sequence_layers.jax.types import *
 
 from sequence_layers.jax import typing as typing

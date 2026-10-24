@@ -18,7 +18,7 @@ from typing import override
 import jax.nn as nn_jax
 import jax.numpy as jnp
 from sequence_layers.specs import backend as spec
-from sequence_layers.specs import types as types_spec
+from sequence_layers.specs._src import types as types_spec
 
 
 class BackendWrapper(spec.xp):

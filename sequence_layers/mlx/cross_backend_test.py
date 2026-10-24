@@ -25,7 +25,7 @@ import jax.numpy as jnp
 import mlx.core as mx
 import numpy as np
 import sequence_layers.jax as sl
-from sequence_layers.jax import types as jax_types
+from sequence_layers.jax._src import types as jax_types
 from sequence_layers.jax.attention import common as attn_common
 from sequence_layers.mlx import basic_types as bt
 from sequence_layers.mlx import export

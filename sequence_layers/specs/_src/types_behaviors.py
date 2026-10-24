@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # pylint: disable=abstract-method
-"""Generic tests for Sequence types_spec."""
+"""Generic tests for Sequence types."""
 
 import dataclasses
 import fractions
@@ -23,7 +23,7 @@ from absl.testing import parameterized
 import numpy as np
 from sequence_layers import specs
 from sequence_layers.specs import test_utils as test_utils_spec
-from sequence_layers.specs import types as types_spec
+from sequence_layers.specs._src import types as types_spec
 
 SequenceLayerTest = test_utils_spec.SequenceLayerTest
 
@@ -33,12 +33,12 @@ class ModuleSpecTest(test_utils_spec.ModuleSpecTest):
 
   @override
   def module_spec_pairs(self, backend_sl: specs.ModuleSpec):
-    return {backend_sl.types: types_spec.ModuleSpec}
+    return {backend_sl: specs.ModuleSpec}
 
   def test_backend_specific_types_are_subclasses(self) -> None:
     pairs = self.module_spec_pairs(self.sl)
     for mod, protocol in pairs.items():
-      if protocol is types_spec.ModuleSpec:
+      if protocol is specs.ModuleSpec:
         self.assertTrue(issubclass(mod.Sequence, types_spec.Sequence))
         self.assertTrue(
             issubclass(mod.MaskedSequence, types_spec.MaskedSequence)
@@ -204,13 +204,6 @@ class DefaultTestLayer(types_spec.SequenceLayer):
     return DummyChannelSpec(shape, dtype)
 
 
-class ModuleInterfaceTest(SequenceLayerTest):
-  """Abstract tests for ModuleInterface behaviors."""
-
-  def test_backend_specific_module_has_interface(self) -> None:
-    self.assertIsInstance(self.sl.types, types_spec.ModuleSpec)
-
-
 class SequenceTest(SequenceLayerTest):
   """Abstract tests for the Sequence class."""
 
@@ -233,10 +226,10 @@ class SequenceTest(SequenceLayerTest):
     # Pass mask_value only if it is not None (to test default None behavior vs
     # explicit value)
     if expected_mask_value is None:
-      output = self.sl.types.Sequence(values, mask).mask_invalid()
+      output = self.sl.Sequence(values, mask).mask_invalid()
       fill_value = 0.0
     else:
-      output = self.sl.types.Sequence(values, mask).mask_invalid(mask_value)
+      output = self.sl.Sequence(values, mask).mask_invalid(mask_value)
       fill_value = mask_value
 
     expected_values = self.xp.array([
@@ -255,7 +248,7 @@ class SequenceTest(SequenceLayerTest):
         [[True, True, False, False], [False, False, False, True]]
     )
 
-    x = self.sl.types.Sequence(values, mask).mask_invalid()
+    x = self.sl.Sequence(values, mask).mask_invalid()
 
     y = x.pad_time(0, 0, valid=False)
     self.assertAllEqual(y.values, x.values)
@@ -263,7 +256,7 @@ class SequenceTest(SequenceLayerTest):
 
     y = x.pad_time(1, 0, valid=False)
 
-    x_left1 = self.sl.types.Sequence(
+    x_left1 = self.sl.Sequence(
         self.xp.array([
             [0.0, 1.0, 2.0, 3.0, 4.0],
             [0.0, 10.0, 20.0, 30.0, 40.0],
@@ -290,31 +283,31 @@ class SequenceTest(SequenceLayerTest):
 
     values = self.xp.array(values_np)
     mask = self.xp.array(mask_np)
-    return self.sl.types.Sequence(values, mask)
+    return self.sl.Sequence(values, mask)
 
   def test_slice(self) -> None:
     x = self._create_test_sequence((3, 5, 9))
 
     self.assertSequencesEqual(
-        x[:, 1:], self.sl.types.Sequence(x.values[:, 1:], x.mask[:, 1:])
+        x[:, 1:], self.sl.Sequence(x.values[:, 1:], x.mask[:, 1:])
     )
     self.assertSequencesEqual(
-        x[:, ::2], self.sl.types.Sequence(x.values[:, ::2], x.mask[:, ::2])
+        x[:, ::2], self.sl.Sequence(x.values[:, ::2], x.mask[:, ::2])
     )
     self.assertSequencesEqual(
         x[::2, ::3],
-        self.sl.types.Sequence(x.values[::2, ::3], x.mask[::2, ::3]),
+        self.sl.Sequence(x.values[::2, ::3], x.mask[::2, ::3]),
     )
 
   def test_slice_can_slice_channel_dimensions(self) -> None:
     x = self._create_test_sequence((3, 5, 9, 4))
 
     self.assertSequencesEqual(
-        x[:, 1:, :], self.sl.types.Sequence(x.values[:, 1:], x.mask[:, 1:])
+        x[:, 1:, :], self.sl.Sequence(x.values[:, 1:], x.mask[:, 1:])
     )
     self.assertSequencesEqual(
         x[:, ::2, :3],
-        self.sl.types.Sequence(x.values[:, ::2, :3], x.mask[:, ::2]),
+        self.sl.Sequence(x.values[:, ::2, :3], x.mask[:, ::2]),
     )
 
   def test_apply_values(self) -> None:
@@ -326,7 +319,7 @@ class SequenceTest(SequenceLayerTest):
         [[True, True, False, False], [False, True, False, True]]
     )
 
-    x = self.sl.types.Sequence(values, mask)
+    x = self.sl.Sequence(values, mask)
     masked = x.mask_invalid()
 
     # Simple abs function
@@ -352,7 +345,7 @@ class SequenceTest(SequenceLayerTest):
     mask = self.xp.array(
         [[True, True, False, False], [False, True, False, True]]
     )
-    x = self.sl.types.Sequence(values, mask)
+    x = self.sl.Sequence(values, mask)
 
     target_shape = (2, 4, 1)
     y = x.apply_values(lambda v, s: v.reshape(s), target_shape)
@@ -362,7 +355,7 @@ class SequenceTest(SequenceLayerTest):
   def test_from_values(self) -> None:
     values_np = np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32)
     values = self.xp.array(values_np)
-    x = self.sl.types.Sequence.from_values(values)
+    x = self.sl.Sequence.from_values(values)
     self.assertAllEqual(x.values, values)
     self.assertAllEqual(
         x.mask, self.xp.array(np.ones(values.shape[:2], dtype=bool))
@@ -375,7 +368,7 @@ class SequenceTest(SequenceLayerTest):
     values = self.xp.array(values_np)
     mask = self.xp.array(mask_np)
 
-    x = self.sl.types.Sequence(values, mask)
+    x = self.sl.Sequence(values, mask)
 
     y = x.astype(self.xp.int32)
 
@@ -395,18 +388,18 @@ class SequenceTest(SequenceLayerTest):
         [[True, True, False, False], [False, False, False, True]]
     )
 
-    x = self.sl.types.Sequence(values, mask)
+    x = self.sl.Sequence(values, mask)
     masked = x.mask_invalid()
     self.assertIsNot(masked, x)
-    self.assertIsInstance(masked, self.sl.types.MaskedSequence)
+    self.assertIsInstance(masked, self.sl.MaskedSequence)
 
     masked_again = masked.mask_invalid()
     self.assertIs(masked_again, masked)
-    self.assertIsInstance(masked_again, self.sl.types.MaskedSequence)
+    self.assertIsInstance(masked_again, self.sl.MaskedSequence)
 
     masked2 = x.mask_invalid()
     self.assertIsNot(masked2, masked)
-    self.assertIsInstance(masked2, self.sl.types.MaskedSequence)
+    self.assertIsInstance(masked2, self.sl.MaskedSequence)
 
   def test_from_lengths(self) -> None:
     """Tests creating a sequence from lengths."""
@@ -418,24 +411,24 @@ class SequenceTest(SequenceLayerTest):
     mask = self.xp.array(mask_np)
     lengths = self.xp.array(lengths_np)
 
-    x_expected = self.sl.types.Sequence(values, mask)
-    x = self.sl.types.Sequence.from_lengths(x_expected.values, lengths)
+    x_expected = self.sl.Sequence(values, mask)
+    x = self.sl.Sequence.from_lengths(x_expected.values, lengths)
     self.assertAllEqual(x.values, x_expected.values)
     self.assertAllEqual(x.mask, x_expected.mask)
 
     # Out of range lengths are clipped to 0 or max.
-    x = self.sl.types.Sequence.from_lengths(
+    x = self.sl.Sequence.from_lengths(
         x_expected.values, self.xp.array([-1, 5, 10, 17, 18])
     )
     self.assertAllEqual(x.lengths(), self.xp.array([0, 5, 10, 17, 17]))
-    self.assertNotIsInstance(x, self.sl.types.MaskedSequence)
+    self.assertNotIsInstance(x, self.sl.MaskedSequence)
 
     # Return type is MaskedSequence if is_masked=True.
-    x = self.sl.types.Sequence.from_lengths(
+    x = self.sl.Sequence.from_lengths(
         x_expected.values, self.xp.array([-1, 5, 10, 17, 18]), is_masked=True
     )
     self.assertAllEqual(x.lengths(), self.xp.array([0, 5, 10, 17, 17]))
-    self.assertIsInstance(x, self.sl.types.MaskedSequence)
+    self.assertIsInstance(x, self.sl.MaskedSequence)
 
 
 class SteppableTest(SequenceLayerTest):
@@ -445,18 +438,16 @@ class SteppableTest(SequenceLayerTest):
     """Creates a basic Steppable instance."""
     backend_sl = self.sl
 
-    class DefaultSteppable(DefaultTestLayer, backend_sl.types.Steppable):
+    class DefaultSteppable(DefaultTestLayer, backend_sl.Steppable):
       """Mock layer for testing."""
 
       @override
       def layer_with_emits(self, *args, **kwargs):
-        return backend_sl.types.Steppable.layer_with_emits(
-            self, *args, **kwargs
-        )
+        return backend_sl.Steppable.layer_with_emits(self, *args, **kwargs)
 
       @override
       def step_with_emits(self, *args, **kwargs):
-        return backend_sl.types.Steppable.step_with_emits(self, *args, **kwargs)
+        return backend_sl.Steppable.step_with_emits(self, *args, **kwargs)
 
     return DefaultSteppable()
 
@@ -479,7 +470,7 @@ class SteppableTest(SequenceLayerTest):
 
   def create_sequence(self) -> types_spec.Sequence:
     """Creates a test sequence."""
-    return self.sl.types.Sequence(
+    return self.sl.Sequence(
         self.xp.zeros((2, 3, 5)), self.xp.zeros((2, 3), dtype=self.xp.bool_)
     )
 
@@ -519,10 +510,8 @@ class SequenceLayerConfigTest(SequenceLayerTest):
   """
 
   def test_copy(self) -> None:
-    backend_sl = self.sl
-
     @dataclasses.dataclass(frozen=True)
-    class Config(backend_sl.types.SequenceLayerConfig):
+    class Config(self.sl.SequenceLayerConfig):
       """Mock config."""
 
       a: int = 1234
@@ -541,9 +530,8 @@ class SequenceLayerConfigTest(SequenceLayerTest):
     self.assertEqual(config.b, 'default string')
 
   def test_copy_raises_on_non_dataclass(self) -> None:
-    backend_sl = self.sl
 
-    class NonDataclassConfig(backend_sl.types.SequenceLayerConfig):  # pylint: disable=too-few-public-methods
+    class NonDataclassConfig(self.sl.SequenceLayerConfig):  # pylint: disable=too-few-public-methods
       """Non-dataclass mock config (violates the frozen-dataclass contract)."""
 
       @override
@@ -557,10 +545,8 @@ class SequenceLayerConfigTest(SequenceLayerTest):
       del new_config
 
   def test_copy_disallows_new_fields(self) -> None:
-    backend_sl = self.sl
-
     @dataclasses.dataclass(frozen=True)
-    class Config(backend_sl.types.SequenceLayerConfig):
+    class Config(self.sl.SequenceLayerConfig):
       """Mock config."""
 
       @override
@@ -574,10 +560,8 @@ class SequenceLayerConfigTest(SequenceLayerTest):
       del new_config
 
   def test_copy_raises_on_mutable_attribute(self) -> None:
-    backend_sl = self.sl
-
     @dataclasses.dataclass(slots=True)
-    class ConfigWithSequence(backend_sl.types.SequenceLayerConfig):
+    class ConfigWithSequence(self.sl.SequenceLayerConfig):
       """Mock config with sequence field."""
 
       seq: Any
@@ -595,10 +579,8 @@ class SequenceLayerConfigTest(SequenceLayerTest):
     del new_config
 
   def test_copy_raises_on_unfrozen_child_config(self) -> None:
-    backend_sl = self.sl
-
     @dataclasses.dataclass(slots=True)
-    class UnfrozenConfig(backend_sl.types.SequenceLayerConfig):
+    class UnfrozenConfig(self.sl.SequenceLayerConfig):
       """Mock unfrozen config."""
 
       a: int = 1234
@@ -608,7 +590,7 @@ class SequenceLayerConfigTest(SequenceLayerTest):
         return 'dummy_layer'
 
     @dataclasses.dataclass(frozen=True)
-    class ConfigWithChild(backend_sl.types.SequenceLayerConfig):
+    class ConfigWithChild(self.sl.SequenceLayerConfig):
       """Mock parent config."""
 
       child: UnfrozenConfig
@@ -630,14 +612,12 @@ class PreservesTypeTest(SequenceLayerTest):
     """Creates a preserves type layer."""
     backend_sl = self.sl
 
-    class DummyLayer(DefaultTestLayer, backend_sl.types.PreservesType):
+    class DummyLayer(DefaultTestLayer, backend_sl.PreservesType):
       """Mock layer for testing."""
 
       @override
       def get_output_dtype(self, *args, **kwargs):
-        return backend_sl.types.PreservesType.get_output_dtype(
-            self, *args, **kwargs
-        )
+        return backend_sl.PreservesType.get_output_dtype(self, *args, **kwargs)
 
     return DummyLayer()
 
@@ -653,14 +633,12 @@ class PreservesShapeTest(SequenceLayerTest):
     """Creates a preserves shape layer."""
     backend_sl = self.sl
 
-    class DummyLayer(DefaultTestLayer, backend_sl.types.PreservesShape):
+    class DummyLayer(DefaultTestLayer, backend_sl.PreservesShape):
       """Mock layer for testing."""
 
       @override
       def get_output_shape(self, *args, **kwargs):
-        return backend_sl.types.PreservesShape.get_output_shape(
-            self, *args, **kwargs
-        )
+        return backend_sl.PreservesShape.get_output_shape(self, *args, **kwargs)
 
     return DummyLayer()
 
@@ -674,7 +652,7 @@ class StatelessTest(SequenceLayerTest):
 
   def create_sequence(self) -> types_spec.Sequence:
     """Creates a default test sequence."""
-    return self.sl.types.Sequence(
+    return self.sl.Sequence(
         self.xp.zeros((2, 3, 5)), self.xp.zeros((2, 3), dtype=self.xp.bool_)
     )
 
@@ -682,18 +660,16 @@ class StatelessTest(SequenceLayerTest):
     """Creates a stateless layer."""
     backend_sl = self.sl
 
-    class DummyLayer(DefaultTestLayer, backend_sl.types.Stateless):
+    class DummyLayer(DefaultTestLayer, backend_sl.Stateless):
       """Mock layer for testing."""
 
       @override
       def get_initial_state(self, *args, **kwargs):
-        return backend_sl.types.Stateless.get_initial_state(
-            self, *args, **kwargs
-        )
+        return backend_sl.Stateless.get_initial_state(self, *args, **kwargs)
 
       @override
       def step(self, *args, **kwargs):
-        return backend_sl.types.Stateless.step(self, *args, **kwargs)
+        return backend_sl.Stateless.step(self, *args, **kwargs)
 
     return DummyLayer()
 
@@ -728,7 +704,7 @@ class EmittingTest(SequenceLayerTest):
 
   def create_sequence(self) -> types_spec.Sequence:
     """Creates a default test sequence."""
-    return self.sl.types.Sequence(
+    return self.sl.Sequence(
         self.xp.zeros((2, 3, 5)), self.xp.zeros((2, 3), dtype=self.xp.bool_)
     )
 
@@ -736,16 +712,16 @@ class EmittingTest(SequenceLayerTest):
     """Creates an emitting layer."""
     backend_sl = self.sl
 
-    class DummyLayer(DefaultTestLayer, backend_sl.types.Emitting):
+    class DummyLayer(DefaultTestLayer, backend_sl.Emitting):
       """Mock layer for testing."""
 
       @override
       def layer(self, *args, **kwargs):
-        return backend_sl.types.Emitting.layer(self, *args, **kwargs)
+        return backend_sl.Emitting.layer(self, *args, **kwargs)
 
       @override
       def step(self, *args, **kwargs):
-        return backend_sl.types.Emitting.step(self, *args, **kwargs)
+        return backend_sl.Emitting.step(self, *args, **kwargs)
 
     return DummyLayer()
 
@@ -775,7 +751,7 @@ class StatelessEmittingTest(SequenceLayerTest):
 
   def create_sequence(self) -> types_spec.Sequence:
     """Creates a default test sequence."""
-    return self.sl.types.Sequence(
+    return self.sl.Sequence(
         self.xp.zeros((2, 3, 5)), self.xp.zeros((2, 3), dtype=self.xp.bool_)
     )
 
@@ -783,18 +759,18 @@ class StatelessEmittingTest(SequenceLayerTest):
     """Creates a stateless emitting layer."""
     backend_sl = self.sl
 
-    class DummyLayer(DefaultTestLayer, backend_sl.types.StatelessEmitting):
+    class DummyLayer(DefaultTestLayer, backend_sl.StatelessEmitting):
       """Mock layer for testing."""
 
       @override
       def get_initial_state(self, *args, **kwargs):
-        return backend_sl.types.StatelessEmitting.get_initial_state(
+        return backend_sl.StatelessEmitting.get_initial_state(
             self, *args, **kwargs
         )
 
       @override
       def step_with_emits(self, *args, **kwargs):
-        return backend_sl.types.StatelessEmitting.step_with_emits(
+        return backend_sl.StatelessEmitting.step_with_emits(
             self, *args, **kwargs
         )
 
@@ -833,20 +809,16 @@ class StatelessPointwiseFunctorTest(SequenceLayerTest):
 
     backend_sl = self.sl
 
-    class DummyLayer(
-        DefaultTestLayer, backend_sl.types.StatelessPointwiseFunctor
-    ):
+    class DummyLayer(DefaultTestLayer, backend_sl.StatelessPointwiseFunctor):
       """Mock layer for testing."""
 
       @override
       def layer(self, *args, **kwargs):
-        return backend_sl.types.StatelessPointwiseFunctor.layer(
-            self, *args, **kwargs
-        )
+        return backend_sl.StatelessPointwiseFunctor.layer(self, *args, **kwargs)
 
       @override
       def get_output_shape(self, *args, **kwargs):
-        return backend_sl.types.StatelessPointwiseFunctor.get_output_shape(
+        return backend_sl.StatelessPointwiseFunctor.get_output_shape(
             self, *args, **kwargs
         )
 
@@ -867,7 +839,7 @@ class StatelessPointwiseFunctorTest(SequenceLayerTest):
       self,
   ) -> types_spec.Sequence[types_spec.Array, types_spec.Array]:
     """Creates a test sequence."""
-    return self.sl.types.Sequence(
+    return self.sl.Sequence(
         self.xp.zeros((2, 3, 5)), self.xp.zeros((2, 3), dtype=self.xp.bool_)
     )
 
@@ -897,9 +869,7 @@ class StatelessPointwiseFunctorTest(SequenceLayerTest):
     """Tests that mask_required defaults to True."""
     backend_sl = self.sl
 
-    class DefaultLayer(
-        DefaultTestLayer, backend_sl.types.StatelessPointwiseFunctor
-    ):
+    class DefaultLayer(DefaultTestLayer, backend_sl.StatelessPointwiseFunctor):
       """Mock layer for testing defaults."""
 
       @override
@@ -910,14 +880,12 @@ class StatelessPointwiseFunctorTest(SequenceLayerTest):
       @override
       def layer(self, *args, **kwargs):
         """Calls base layer."""
-        return backend_sl.types.StatelessPointwiseFunctor.layer(
-            self, *args, **kwargs
-        )
+        return backend_sl.StatelessPointwiseFunctor.layer(self, *args, **kwargs)
 
       @override
       def get_output_shape(self, *args, **kwargs):
         """Calls base get_output_shape."""
-        return backend_sl.types.StatelessPointwiseFunctor.get_output_shape(
+        return backend_sl.StatelessPointwiseFunctor.get_output_shape(
             self, *args, **kwargs
         )
 
@@ -925,7 +893,7 @@ class StatelessPointwiseFunctorTest(SequenceLayerTest):
       @override
       def mask_required(self) -> bool:
         """Calls base mask_required."""
-        prop: Any = backend_sl.types.StatelessPointwiseFunctor.mask_required
+        prop: Any = backend_sl.StatelessPointwiseFunctor.mask_required
         return prop.fget(self)
 
     layer = DefaultLayer()
@@ -936,8 +904,8 @@ class HashableArrayTest(SequenceLayerTest):
   """Tests for HashableArray."""
 
   def test_hashable_array(self) -> None:
-    # We need to get HashableArray from the backend types!
-    hashable_array_cls = self.sl.types.HashableArray
+    # We need to get HashableArray from the backend!
+    hashable_array_cls = self.sl.HashableArray
 
     # Create a numpy array
     x = np.array([[1.0, 2.0], [3.0, 4.0]])

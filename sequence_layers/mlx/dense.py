@@ -15,15 +15,16 @@
 
 import dataclasses
 import math
+import types as stdlib_types
 from typing import Callable
 
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
-from sequence_layers.jax.types import SequenceLayerConfig as _SequenceLayerConfig
+from sequence_layers.jax import SequenceLayerConfig as _SequenceLayerConfig
 from sequence_layers.mlx import basic_types as bt
 from sequence_layers.mlx import init_mapping
-from sequence_layers.mlx import types
+from sequence_layers.mlx._src import types
 from sequence_layers.mlx.init_mapping import _to_mx_dtype
 
 Sequence = bt.Sequence
@@ -204,9 +205,7 @@ class Dense(types.Stateless):
         return x.apply_values(quantized_einsum_fn)
       return x.apply_values_masked(quantized_einsum_fn)
 
-    import types
-
-    self.layer = types.MethodType(layer, self)
+    self.layer = stdlib_types.MethodType(layer, self)
 
     return self
 
@@ -331,9 +330,7 @@ class DenseDeferred(types.Stateless):
         return x.apply_values(quantized_einsum_fn)
       return x.apply_values_masked(quantized_einsum_fn)
 
-    import types
-
-    self.layer = types.MethodType(layer, self)
+    self.layer = stdlib_types.MethodType(layer, self)
 
     return self
 
@@ -483,9 +480,7 @@ class EinsumDense(types.Stateless):
         return x.apply_values(quantized_einsum_fn)
       return x.apply_values_masked(quantized_einsum_fn)
 
-    import types
-
-    self.layer = types.MethodType(layer, self)
+    self.layer = stdlib_types.MethodType(layer, self)
 
     return self
 

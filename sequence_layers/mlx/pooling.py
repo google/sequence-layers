@@ -18,7 +18,7 @@ import fractions
 import mlx.core as mx
 from sequence_layers.mlx import basic_types as bt
 from sequence_layers.mlx import convolution as conv_utils
-from sequence_layers.mlx import types
+from sequence_layers.mlx._src import types
 
 Sequence = bt.Sequence
 MaskedSequence = bt.MaskedSequence

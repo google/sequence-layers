@@ -16,7 +16,7 @@
 import chex
 import flax
 import jax.numpy as jnp
-from sequence_layers.jax import types
+from sequence_layers.jax._src import types
 from sequence_layers.jax.attention import common
 from sequence_layers.jax.attention import shaw_relative_position_embedding
 from sequence_layers.jax.attention import t5_relative_position_embedding

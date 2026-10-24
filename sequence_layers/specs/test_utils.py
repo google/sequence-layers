@@ -25,7 +25,7 @@ from absl.testing import parameterized
 import numpy as np
 from sequence_layers import specs
 from sequence_layers.specs import backend as backend_spec
-from sequence_layers.specs import types as types_spec
+from sequence_layers.specs._src import types as types_spec
 import typeguard
 
 _T = TypeVar('_T')

@@ -17,7 +17,7 @@ import jax
 import jax.numpy as jnp
 from sequence_layers.jax import position
 from sequence_layers.jax import test_utils
-from sequence_layers.jax import types
+from sequence_layers.jax._src import types
 from sequence_layers.jax.attention import blockwise_dot_product_self_attention
 from sequence_layers.jax.attention import common
 from sequence_layers.jax.attention import test_utils as attention_test_utils

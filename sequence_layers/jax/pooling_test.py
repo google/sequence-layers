@@ -21,8 +21,8 @@ import jax.numpy as jnp
 from sequence_layers.jax import convolution
 from sequence_layers.jax import pooling
 from sequence_layers.jax import test_utils
-from sequence_layers.jax import types
 from sequence_layers.jax import utils
+from sequence_layers.jax._src import types
 
 
 class Pooling1DTest(test_utils.SequenceLayerTest):

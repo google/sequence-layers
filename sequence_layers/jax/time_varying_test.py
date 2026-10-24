@@ -21,8 +21,8 @@ import numpy as np
 from sequence_layers.jax import meta
 from sequence_layers.jax import test_utils
 from sequence_layers.jax import time_varying
-from sequence_layers.jax import types
 from sequence_layers.jax import utils
+from sequence_layers.jax._src import types
 
 
 def _round_up_to_multiple_of(x: int, multiple_of: int) -> int:

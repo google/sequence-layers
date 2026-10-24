@@ -27,8 +27,8 @@ from sequence_layers.jax import convolution
 from sequence_layers.jax import dsp
 from sequence_layers.jax import normalization
 from sequence_layers.jax import test_utils
-from sequence_layers.jax import types
 from sequence_layers.jax import utils
+from sequence_layers.jax._src import types
 import tensorflow as tf
 
 
@@ -858,7 +858,7 @@ class Conv1DTest(test_utils.SequenceLayerTest):
         }
     }
     if kernel_constraint is not None:
-      expected_variables['params']['kernel_constraint'] = {
+      expected_variables['params']['kernel_constraint'] = {  # pyrefly: ignore[bad-assignment]
           'scale': jnp.ones((2), param_dtype)
       }
     chex.assert_trees_all_equal_shapes_and_dtypes(
@@ -1097,7 +1097,7 @@ class Conv1DTest(test_utils.SequenceLayerTest):
         }
     }
     if kernel_constraint is not None:
-      expected_variables['params']['kernel_constraint'] = {
+      expected_variables['params']['kernel_constraint'] = {  # pyrefly: ignore[bad-assignment]
           'scale': jnp.ones((channels * l.config.depth_multiplier), param_dtype)
       }
     chex.assert_trees_all_equal_shapes_and_dtypes(

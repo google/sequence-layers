@@ -21,8 +21,7 @@ import jax.numpy as jnp
 import numpy as np
 from sequence_layers.jax import conditioning
 from sequence_layers.jax import test_utils
-from sequence_layers.jax import types
-
+from sequence_layers.jax._src import types
 
 IDENTITY = conditioning.Conditioning.Projection.IDENTITY
 LINEAR = conditioning.Conditioning.Projection.LINEAR

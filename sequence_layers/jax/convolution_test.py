@@ -20,8 +20,8 @@ import jax.numpy as jnp
 from sequence_layers.jax import convolution
 from sequence_layers.jax import normalization
 from sequence_layers.jax import test_utils
-from sequence_layers.jax import types
 from sequence_layers.jax import utils
+from sequence_layers.jax._src import types
 
 
 def _expected_conv_mask(

@@ -20,10 +20,10 @@ import math
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
-from sequence_layers.jax.types import SequenceLayerConfig as _SequenceLayerConfig
+from sequence_layers.jax import SequenceLayerConfig as _SequenceLayerConfig
 from sequence_layers.mlx import basic_types as bt
 from sequence_layers.mlx import init_mapping
-from sequence_layers.mlx import types
+from sequence_layers.mlx._src import types
 from sequence_layers.mlx.init_mapping import _to_mx_dtype
 
 Sequence = bt.Sequence

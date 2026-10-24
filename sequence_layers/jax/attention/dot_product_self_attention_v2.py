@@ -18,8 +18,8 @@ from flax import linen as nn
 import jax
 import jax.numpy as jnp
 import numpy as np
-from sequence_layers.jax import types
 from sequence_layers.jax import utils
+from sequence_layers.jax._src import types
 from sequence_layers.jax.attention import common
 
 

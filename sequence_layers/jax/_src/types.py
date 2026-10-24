@@ -38,7 +38,7 @@ import jaxtyping
 import numpy as np
 from sequence_layers.jax import sharding as sharding_lib
 from sequence_layers.jax import typing as jt
-from sequence_layers.specs import types as spec
+from sequence_layers.specs._src import types as spec
 import typeguard
 
 

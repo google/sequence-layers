@@ -26,6 +26,7 @@ import jax.nn
 import mlx.core as mx
 import numpy as np
 import sequence_layers.jax as sl
+import sequence_layers.mlx as mlx_sl
 from sequence_layers.mlx import basic_types as bt
 from sequence_layers.mlx import export
 from sequence_layers.mlx import test_utils
@@ -115,9 +116,8 @@ class DecoderTransformerTest(parameterized.TestCase):
     """config.make(backend='mlx') produces an MLX SequenceLayer."""
     config = _decoder_config()
     model = config.make(backend='mlx')
-    from sequence_layers.mlx import types
 
-    self.assertIsInstance(model, types.SequenceLayer)
+    self.assertIsInstance(model, mlx_sl.SequenceLayer)
     self.assertTrue(model.supports_step)
 
   def test_layer(self):

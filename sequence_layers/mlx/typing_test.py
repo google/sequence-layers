@@ -18,8 +18,8 @@ from unittest import mock
 from absl.testing import absltest
 import mlx.core as mx
 import numpy as np
-from sequence_layers.mlx import types
 from sequence_layers.mlx import typing as jt
+from sequence_layers.mlx._src import types
 
 
 class ArrayTTest(absltest.TestCase):

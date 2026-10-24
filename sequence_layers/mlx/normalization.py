@@ -18,7 +18,7 @@ import dataclasses
 import mlx.core as mx
 import mlx.nn as nn
 from sequence_layers.mlx import init_mapping
-from sequence_layers.mlx import types
+from sequence_layers.mlx._src import types
 from sequence_layers.specs import normalization as spec_normalization
 
 Sequence = types.Sequence

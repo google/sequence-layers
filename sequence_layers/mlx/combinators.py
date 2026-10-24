@@ -20,9 +20,9 @@ from math import lcm
 from typing import override
 
 import mlx.core as mx
-from sequence_layers.jax.types import SequenceLayerConfig as _SequenceLayerConfig
+from sequence_layers.jax import SequenceLayerConfig as _SequenceLayerConfig
 from sequence_layers.mlx import simple as simple_lib
-from sequence_layers.mlx import types
+from sequence_layers.mlx._src import types
 
 Sequence = types.Sequence
 

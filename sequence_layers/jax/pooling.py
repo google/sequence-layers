@@ -23,9 +23,9 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from sequence_layers.jax import convolution
-from sequence_layers.jax import types
 from sequence_layers.jax import typing as jt
 from sequence_layers.jax import utils
+from sequence_layers.jax._src import types
 from typing_extensions import override
 
 __all__ = (

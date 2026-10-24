@@ -20,7 +20,7 @@ import jax
 import jax.numpy as jnp
 from sequence_layers.jax import position
 from sequence_layers.jax import test_utils
-from sequence_layers.jax import types
+from sequence_layers.jax._src import types
 from sequence_layers.jax.attention import common
 from sequence_layers.jax.attention import dot_product_attention
 from sequence_layers.jax.attention import shaw_relative_position_embedding

@@ -25,7 +25,7 @@ import jax.numpy as jnp
 import numpy as np
 from sequence_layers.jax import convolution
 from sequence_layers.jax import signal
-from sequence_layers.jax import types
+from sequence_layers.jax._src import types
 
 __all__ = (
     # go/keep-sorted start

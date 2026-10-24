@@ -29,8 +29,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from sequence_layers.jax import meta
-from sequence_layers.jax import types
 from sequence_layers.jax import typing as jt
+from sequence_layers.jax._src import types
 
 
 @jt.typed

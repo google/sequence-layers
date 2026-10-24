@@ -21,7 +21,7 @@ import jax.numpy as jnp
 import recurrentgemma
 from sequence_layers.jax import recurrent
 from sequence_layers.jax import test_utils
-from sequence_layers.jax import types
+from sequence_layers.jax._src import types
 import tensorflow.compat.v2 as tf
 
 

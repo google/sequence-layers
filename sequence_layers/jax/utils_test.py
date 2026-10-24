@@ -26,8 +26,8 @@ import numpy as np
 from sequence_layers.jax import attention
 from sequence_layers.jax import meta
 from sequence_layers.jax import test_utils
-from sequence_layers.jax import types
 from sequence_layers.jax import utils
+from sequence_layers.jax._src import types
 
 
 def _array_to_spec(arr: jax.Array) -> types.ShapeDType:

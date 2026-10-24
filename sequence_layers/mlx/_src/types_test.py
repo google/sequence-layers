@@ -16,12 +16,10 @@
 from sequence_layers import specs
 import sequence_layers.mlx as sl
 from sequence_layers.mlx import test_utils
-from sequence_layers.specs import types_behaviors as spec
+from sequence_layers.specs._src import types_behaviors as spec
 
 
-class ModuleInterfaceTest(
-    test_utils.SequenceLayerTest, spec.ModuleInterfaceTest
-):
+class ModuleSpecTest(test_utils.SequenceLayerTest, spec.ModuleSpecTest):
 
   def test_static_module_spec(self) -> None:
     sl_module: specs.ModuleSpec = sl

@@ -33,7 +33,7 @@ import numpy as np
 from sequence_layers.jax import sharding as sharding_lib
 from sequence_layers.jax import simple
 from sequence_layers.jax import test_utils
-from sequence_layers.jax import types
+from sequence_layers.jax._src import types
 
 
 class ScaleTest(test_utils.SequenceLayerTest):

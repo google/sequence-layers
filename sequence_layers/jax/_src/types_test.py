@@ -30,14 +30,12 @@ import numpy as np
 from sequence_layers import specs
 import sequence_layers.jax as sl
 from sequence_layers.jax import test_utils
-from sequence_layers.jax import types
 from sequence_layers.jax import typing as jt
-from sequence_layers.specs import types_behaviors as spec
+from sequence_layers.jax._src import types
+from sequence_layers.specs._src import types_behaviors as spec
 
 
-class ModuleInterfaceTest(
-    test_utils.SequenceLayerTest, spec.ModuleInterfaceTest
-):
+class ModuleSpecTest(test_utils.SequenceLayerTest, spec.ModuleSpecTest):
 
   def test_static_module_spec(self) -> None:
     sl_module: specs.ModuleSpec = sl

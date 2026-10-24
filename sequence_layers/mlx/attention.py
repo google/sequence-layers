@@ -15,14 +15,15 @@
 
 import dataclasses
 import math
+import types as stdlib_types
 
 import mlx.core as mx
 import numpy as np
-from sequence_layers.jax.types import SequenceLayerConfig as _SequenceLayerConfig
+from sequence_layers.jax import SequenceLayerConfig as _SequenceLayerConfig
 from sequence_layers.mlx import basic_types as bt
 from sequence_layers.mlx import init_mapping
 from sequence_layers.mlx import projection_configs
-from sequence_layers.mlx import types
+from sequence_layers.mlx._src import types
 
 Sequence = bt.Sequence
 MaskedSequence = bt.MaskedSequence
@@ -729,9 +730,7 @@ class DotProductSelfAttention(types.Emitting):
           Sequence(val, x.mask),
       )
 
-    import types
-
-    self._project_qkv = types.MethodType(_project_qkv, self)
+    self._project_qkv = stdlib_types.MethodType(_project_qkv, self)
     return self
 
   @classmethod
@@ -1775,10 +1774,8 @@ class StreamingDotProductAttention(types.Emitting):
       val = val.reshape(b, t, self.num_heads, self.units_per_head)
       return Sequence(k, source.mask), Sequence(val, source.mask)
 
-    import types
-
-    self._project_q = types.MethodType(_project_q, self)
-    self._project_kv = types.MethodType(_project_kv, self)
+    self._project_q = stdlib_types.MethodType(_project_q, self)
+    self._project_kv = stdlib_types.MethodType(_project_kv, self)
 
     return self
 

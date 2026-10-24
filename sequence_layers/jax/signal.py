@@ -23,8 +23,8 @@ import jax.numpy as jnp
 import numpy as np
 import numpy.typing as npt
 from scipy import signal as sp_signal
-from sequence_layers.jax import types
 from sequence_layers.jax import utils
+from sequence_layers.jax._src import types
 
 # Type for the name argument of the get_window function of scipy
 # The functions covered by the alternative types are listed
