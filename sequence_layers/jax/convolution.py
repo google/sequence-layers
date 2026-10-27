@@ -201,20 +201,12 @@ def compute_conv_mask(
       if past_pad + future_pad != effective_kernel_size - 1:
         raise ValueError(f'Padding {padding=} must sum to {kernel_size - 1}.')
 
-      # TODO(rryan): Replace with a (presumably more efficient) strided slice.
-      # It's tricky to get the details right with stride and dilation.
-      kernel = jnp.array([0] * past_pad + [1] + [0] * future_pad, jnp.float32)
-      return jnp.squeeze(  # pyrefly: ignore[bad-return]
-          jax.lax.conv_general_dilated(
-              mask[:, :, jnp.newaxis].astype(jnp.float32),
-              kernel[:, jnp.newaxis, jnp.newaxis],
-              window_strides=[stride],
-              padding='VALID',
-              rhs_dilation=[1],
-              dimension_numbers=('NHC', 'HIO', 'NHC'),
-          ),
-          axis=2,
-      ).astype(jnp.bool_)
+      # A VALID convolution of the mask with the one-hot kernel
+      # [0] * past_pad + [1] + [0] * future_pad and stride `stride` selects
+      # mask[:, past_pad + i * stride] for each output frame i. Compute it with
+      # a strided slice instead of a convolution, which avoids lowering to a
+      # (depthwise) convolution on backends such as TFLite.
+      return mask[:, past_pad : mask.shape[1] - future_pad : stride]
     else:
       assert padding in (
           types.PaddingMode.VALID.value,

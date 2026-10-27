@@ -216,6 +216,58 @@ class ComputeConvMaskTest(test_utils.SequenceLayerTest):
 
       self.assertAllEqual(actual, expected)
 
+  @parameterized.product(
+      params=[
+          (1, 1, 1),
+          (1, 2, 1),
+          (1, 1, 2),
+          (5, 1, 1),
+          (5, 2, 1),
+          (5, 1, 2),
+          (5, 3, 1),
+          (2, 2, 1),
+          (2, 1, 2),
+          (3, 3, 1),
+          (4, 4, 1),
+          (3, 4, 1),
+          (3, 1, 4),
+      ],
+      padding=[
+          'same',
+          'causal',
+          'reverse_causal',
+          'semicausal',
+      ],
+  )
+  def test_step_mask_matches_one_hot_conv(self, params, padding):
+    kernel_size, stride, dilation_rate = params
+    past_pad, future_pad = utils.convolution_explicit_padding(
+        types.validate_padding(padding), kernel_size, stride, dilation_rate
+    )
+    kernel = jnp.array([0] * past_pad + [1] + [0] * future_pad, jnp.float32)
+    key = jax.random.PRNGKey(1234)
+    for key, maxlen in zip(jax.random.split(key, 4), [0, 1, 16, 17]):
+      mask = jax.random.uniform(key, shape=[3, maxlen]) > 0.5
+      if maxlen:
+        expected = jax.lax.conv_general_dilated(
+            mask[:, :, jnp.newaxis].astype(jnp.float32),
+            kernel[:, jnp.newaxis, jnp.newaxis],
+            window_strides=[stride],
+            padding='VALID',
+            dimension_numbers=('NHC', 'HIO', 'NHC'),
+        )[:, :, 0].astype(jnp.bool_)
+      else:
+        expected = jnp.zeros([3, 0], jnp.bool_)
+      actual = convolution.compute_conv_mask(
+          mask,
+          kernel_size,
+          stride,
+          dilation_rate,
+          padding,
+          is_step=True,
+      )
+      self.assertAllEqual(actual, expected)
+
   def test_valid_padding(self):
     def check(mask, kernel_size, stride, dilation_rate, padding, expected):
       actual = convolution.compute_conv_mask(
