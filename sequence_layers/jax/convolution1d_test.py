@@ -13,7 +13,9 @@
 # limitations under the License.
 """Tests for 1D convolution layers."""
 
+import dataclasses
 import fractions
+from typing import Any
 
 from absl.testing import parameterized
 import chex
@@ -25,6 +27,7 @@ import numpy as np
 from sequence_layers.jax import combinators
 from sequence_layers.jax import convolution
 from sequence_layers.jax import dsp
+from sequence_layers.jax import meta
 from sequence_layers.jax import normalization
 from sequence_layers.jax import test_utils
 from sequence_layers.jax import utils
@@ -49,12 +52,62 @@ class MakeableIdentityArrayConstraint(
     return IdentityArrayConstraint()
 
 
-class IdentityArrayFactory:
+@dataclasses.dataclass(frozen=True)
+class IdentityArrayFactory(convolution.ConvArrayConstraintFactory):
   """Identity array factory."""
 
-  weight_factory = MakeableIdentityArrayConstraint()
-  input_factory = MakeableIdentityArrayConstraint()
-  output_factory = MakeableIdentityArrayConstraint()
+  weight_factory: convolution.MakeableArrayConstraintModule | None = (
+      MakeableIdentityArrayConstraint()
+  )
+  input_factory: convolution.MakeableArrayConstraintModule | None = (
+      MakeableIdentityArrayConstraint()
+  )
+  output_factory: convolution.MakeableArrayConstraintModule | None = (
+      MakeableIdentityArrayConstraint()
+  )
+
+
+class AxisSensitiveArrayConstraint(nn.Module):
+  """Array constraint that scales by len(axes) or a constant."""
+
+  @nn.compact
+  def __call__(
+      self, x: jax.Array, axes: tuple[int, ...] | None = None
+  ) -> jax.Array:
+    if axes is not None and len(axes) != 2:
+      raise ValueError(
+          f'Expected exactly 2 axes for kernel compression, got {len(axes)}:'
+          f' {axes}'
+      )
+    factor = float(len(axes)) if axes is not None else 10.0
+    scale = self.param(
+        'scale', lambda key: jnp.full((), factor, dtype=jnp.float32)
+    )
+    return x * scale
+
+
+class MakeableAxisSensitiveArrayConstraint(
+    convolution.MakeableArrayConstraintModule
+):
+  """Make-able array constraint that returns AxisSensitiveArrayConstraint."""
+
+  def make(self, name: str | None = None) -> nn.Module:
+    return AxisSensitiveArrayConstraint(name=name)
+
+
+@dataclasses.dataclass(frozen=True)
+class AxisSensitiveArrayFactory(convolution.ConvArrayConstraintFactory):
+  """Array factory using AxisSensitiveArrayConstraint."""
+
+  weight_factory: convolution.MakeableArrayConstraintModule | None = (
+      MakeableAxisSensitiveArrayConstraint()
+  )
+  input_factory: convolution.MakeableArrayConstraintModule | None = (
+      MakeableAxisSensitiveArrayConstraint()
+  )
+  output_factory: convolution.MakeableArrayConstraintModule | None = (
+      MakeableAxisSensitiveArrayConstraint()
+  )
 
 
 class LatencyTest(test_utils.SequenceLayerTest):
@@ -849,7 +902,7 @@ class Conv1DTest(test_utils.SequenceLayerTest):
     )
     l = self.init_and_bind_layer(key, l, x)
     variables = flax.core.meta.unbox(l.variables)
-    expected_variables = {
+    expected_variables: dict[str, dict[str, Any]] = {
         'params': {
             'kernel': jnp.zeros(
                 (kernel_size, channels, l.config.filters), param_dtype
@@ -1085,7 +1138,7 @@ class Conv1DTest(test_utils.SequenceLayerTest):
     )
     l = self.init_and_bind_layer(key, l, x)
     variables = flax.core.meta.unbox(l.variables)
-    expected_variables = {
+    expected_variables: dict[str, dict[str, Any]] = {
         'params': {
             'kernel': jnp.zeros(
                 (kernel_size, 1, channels * l.config.depth_multiplier),
@@ -1167,6 +1220,288 @@ class Conv1DTest(test_utils.SequenceLayerTest):
           l_tf(tf.convert_to_tensor(x.values)).numpy(), y.mask
       ).mask_invalid()
       self.assertSequencesClose(y, y_tf)
+
+  @parameterized.product(
+      params=[
+          (1, 1, 1),
+          (2, 1, 1),
+          (3, 1, 1),
+          (3, 2, 1),
+          (3, 1, 2),
+          (3, 2, 2),
+          (7, 3, 2),
+      ],
+      padding=[
+          'valid',
+          'same',
+          'causal_valid',
+          'reverse_causal_valid',
+          'causal',
+          'reverse_causal',
+          'semicausal',
+      ],
+      depth_multiplier=[1, 2],
+      array_factory=[
+          IdentityArrayFactory(),
+          convolution.ConvArrayConstraintFactory(),
+      ],
+  )
+  def test_separable_conv1d(
+      self, params, padding, depth_multiplier, array_factory
+  ):
+    key = jax.random.PRNGKey(42)
+    kernel_size, stride, dilation_rate = params
+
+    l = convolution.SeparableConv1D.Config(
+        filters=4,
+        kernel_size=kernel_size,
+        strides=stride,
+        depth_multiplier=depth_multiplier,
+        dilation_rate=dilation_rate,
+        padding=padding,
+        bias_init=nn.initializers.normal(),
+        name='separable_conv1d',
+        array_factory=array_factory,
+    ).make()
+
+    with self.subTest('Properties'):
+      self.assertEqual(l.block_size, stride)
+      self.assertEqual(1 / l.output_ratio, stride)
+      self.assertEqual(l.name, 'separable_conv1d')
+
+      effective_kernel_size = utils.convolution_effective_kernel_size(
+          kernel_size, dilation_rate
+      )
+      expected_input_latency = (
+          effective_kernel_size - 1
+          if padding in ('reverse_causal_valid', 'reverse_causal')
+          else 0
+      )
+      self.assertEqual(
+          l.input_latency,
+          expected_input_latency,
+      )
+      self.assertEqual(l.output_latency, expected_input_latency // stride)
+
+    batch_size, channels = 2, 3
+    x_init = test_utils.random_sequence(batch_size, 1, channels)
+    l = self.init_and_bind_layer(key, l, x_init)
+    variables = flax.core.meta.unbox(l.variables)
+
+    with self.subTest('Initialization and Shapes'):
+      depthwise_out_features = channels * depth_multiplier
+      chex.assert_trees_all_equal_shapes_and_dtypes(
+          variables,
+          {
+              'params': {
+                  'depthwise_kernel': jnp.zeros(
+                      (kernel_size, 1, depthwise_out_features)
+                  ),
+                  'pointwise_kernel': jnp.zeros(
+                      (1, depthwise_out_features, l.config.filters)
+                  ),
+                  'bias': jnp.zeros((l.config.filters)),
+              }
+          },
+      )
+
+      output_spec = l.get_output_spec(x_init.channel_spec)
+      self.assertEqual(output_spec.dtype, jnp.float32)
+      self.assertEqual(output_spec.shape, (l.config.filters,))
+
+    with self.subTest('Golden Comparison'):
+      for time in range(20 * l.block_size - 1, 20 * l.block_size + 2):
+        x = test_utils.random_sequence(batch_size, time, channels)
+        y = self.verify_contract(l, x, training=False)
+
+        # Golden comparison
+        depthwise_kernel = variables['params']['depthwise_kernel']
+        pointwise_kernel = variables['params']['pointwise_kernel']
+        bias = variables['params']['bias']
+
+        explicit_padding = utils.convolution_explicit_padding(
+            padding, kernel_size, stride, dilation_rate
+        )
+
+        # 1. Depthwise
+        y_depthwise = jax.lax.conv_general_dilated(
+            x.values,
+            depthwise_kernel,
+            window_strides=[stride],
+            rhs_dilation=[dilation_rate],
+            padding=[explicit_padding],
+            dimension_numbers=('NHC', 'HIO', 'NHC'),
+            feature_group_count=channels,
+        )
+
+        # 2. Pointwise
+        values_golden = jax.lax.conv_general_dilated(
+            y_depthwise,
+            pointwise_kernel,
+            window_strides=[1],
+            rhs_dilation=[1],
+            padding='VALID',
+            dimension_numbers=('NHC', 'HIO', 'NHC'),
+            feature_group_count=1,
+        )
+
+        values_golden += jnp.reshape(
+            bias, (1,) * (values_golden.ndim - 1) + (-1,)
+        )
+
+        mask_golden = convolution.compute_conv_mask(
+            x.mask,
+            kernel_size,
+            stride,
+            dilation_rate,
+            padding,
+            is_step=False,
+        )
+
+        # Apply masking.
+        values_golden = values_golden * mask_golden[:, :, np.newaxis]
+
+        chex.assert_trees_all_close(y.values, values_golden, atol=1e-5)
+        chex.assert_trees_all_equal(y.mask, mask_golden)
+
+  @parameterized.product(
+      input_dtype=[jnp.float32, jnp.bfloat16],
+      param_dtype=[jnp.float32],
+      compute_dtype=[None, jnp.float32, jnp.bfloat16],
+      use_weight_norm=[False, True],
+  )
+  def test_separable_conv1d_dtypes(
+      self, input_dtype, param_dtype, compute_dtype, use_weight_norm
+  ):
+    key = jax.random.PRNGKey(0)
+    kernel_size, stride, dilation_rate = 3, 2, 1
+    padding = 'same'
+    l = convolution.SeparableConv1D.Config(
+        filters=4,
+        kernel_size=kernel_size,
+        strides=stride,
+        dilation_rate=dilation_rate,
+        padding=padding,
+        use_weight_norm=use_weight_norm,
+        param_dtype=param_dtype,
+        compute_dtype=compute_dtype,
+        name='separable_conv1d',
+    ).make()
+
+    x = test_utils.random_sequence(2, 10, 3)
+    x = x.apply_values(lambda v: v.astype(input_dtype))
+
+    l = self.init_and_bind_layer(key, l, x)
+    self.verify_contract(l, x, training=False)
+
+  def test_separable_conv1d_array_factory_and_metadata(self):
+    key = jax.random.PRNGKey(0)
+    l = convolution.SeparableConv1D.Config(
+        filters=4,
+        kernel_size=3,
+        array_factory=AxisSensitiveArrayFactory(),
+        name='sep_conv',
+    ).make()
+
+    x = test_utils.random_sequence(2, 10, 3)
+    variables = l.init(key, x, training=False)
+
+    # Check projectable and axes_types metadata before unboxing variables.
+    dw_kernel = variables['params']['depthwise_kernel']
+    pw_kernel = variables['params']['pointwise_kernel']
+    self.assertIsInstance(dw_kernel, meta.Partitioned)
+    self.assertIsInstance(pw_kernel, meta.Partitioned)
+    # `projectable` and `axes_types` are only attached by the internal
+    # `meta.Partitioned`; the open-source `flax.core.meta.Partitioned` drops
+    # them, so only assert on them when present.
+    for kernel in (dw_kernel, pw_kernel):
+      if hasattr(kernel, 'projectable'):
+        self.assertTrue(getattr(kernel, 'projectable'))
+      if hasattr(kernel, 'axes_types'):
+        self.assertEqual(
+            getattr(kernel, 'axes_types'),
+            (meta.AxisType.FANIN, meta.AxisType.FANIN, None),
+        )
+
+    l = self.init_and_bind_layer(key, l, x)
+    unboxed_vars = flax.core.meta.unbox(l.variables)
+    self.assertIn('depthwise_weight_compression', unboxed_vars['params'])
+    self.assertIn('pointwise_weight_compression', unboxed_vars['params'])
+
+    self.verify_contract(l, x, training=False)
+
+  @parameterized.product(
+      input_dtype=[jnp.float32, jnp.bfloat16],
+      param_dtype=[jnp.float32],
+      compute_dtype=[None, jnp.float32, jnp.bfloat16],
+      kernel_constraint=[
+          normalization.L2WeightNormalization.Config(),
+      ],
+  )
+  def test_separable_conv1d_dtypes_with_kernel_constraint(
+      self, input_dtype, param_dtype, compute_dtype, kernel_constraint
+  ):
+    key = jax.random.PRNGKey(1234)
+    kernel_size, stride, dilation_rate = 3, 2, 1
+    padding = 'same'
+    l = convolution.SeparableConv1D.Config(
+        filters=2,
+        kernel_size=kernel_size,
+        strides=stride,
+        dilation_rate=dilation_rate,
+        padding=padding,
+        kernel_constraint=kernel_constraint,
+        compute_dtype=compute_dtype,
+        param_dtype=param_dtype,
+        name='separable_conv1d',
+    ).make()
+
+    batch_size, time, channels = 2, 20, 3
+    x = test_utils.random_sequence(
+        batch_size, time, channels, dtype=input_dtype
+    )
+    l = self.init_and_bind_layer(key, l, x)
+    variables = flax.core.meta.unbox(l.variables)
+    expected_variables: dict[str, dict[str, Any]] = {
+        'params': {
+            'depthwise_kernel': jnp.zeros(
+                (kernel_size, 1, channels * l.config.depth_multiplier),
+                param_dtype,
+            ),
+            'pointwise_kernel': jnp.zeros(
+                (
+                    1,
+                    channels * l.config.depth_multiplier,
+                    l.config.filters,
+                ),
+                param_dtype,
+            ),
+            'bias': jnp.zeros((l.config.filters), param_dtype),
+        }
+    }
+    if kernel_constraint is not None:
+      expected_variables['params']['depthwise_constraint'] = {
+          'scale': jnp.ones((channels * l.config.depth_multiplier), param_dtype)
+      }
+      expected_variables['params']['pointwise_constraint'] = {
+          'scale': jnp.ones((l.config.filters), param_dtype)
+      }
+    chex.assert_trees_all_equal_shapes_and_dtypes(
+        variables,
+        expected_variables,
+    )
+    self.verify_contract(l, x, training=False)
+
+  @parameterized.parameters(0, -1)
+  def test_separable_conv1d_rejects_non_positive_depth_multiplier(
+      self, depth_multiplier
+  ):
+    # A depth_multiplier < 1 would silently build a layer with a zero-width
+    # depthwise stage whose output is just the (broadcast) bias.
+    with self.assertRaisesRegex(ValueError, 'depth_multiplier'):
+      convolution.SeparableConv1D.Config(
+          filters=2, kernel_size=3, depth_multiplier=depth_multiplier
+      )
 
 
 class Conv1DTransposeTest(test_utils.SequenceLayerTest):

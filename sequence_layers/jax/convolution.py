@@ -40,6 +40,7 @@ __all__ = (
     'ConvArrayConstraintFactory',
     'DepthwiseConv1D',
     'MakeableArrayConstraintModule',
+    'SeparableConv1D',
     # go/keep-sorted end
 )
 
@@ -1106,6 +1107,252 @@ class DepthwiseConv1D(BaseConv):
         feature_group_count=in_features,
         precision=self.config.precision,
     )
+    if self.config.array_factory.output_factory is not None:
+      output_compression_algorithm = (
+          self.config.array_factory.output_factory.make(self.name + 'output')  # pyrefly: ignore[unsupported-operation]
+      )
+      y = output_compression_algorithm(y)
+
+    if bias is not None:
+      y = utils.bias_add(y, bias)
+
+    if self.config.activation:
+      y = self.config.activation(y)
+
+    return y
+
+
+class SeparableConv1D(BaseConv):
+  """A 1D depthwise separable convolution layer."""
+
+  @dataclasses.dataclass(frozen=True)
+  class Config(types.SequenceLayerConfig):
+    """Config for SeparableConv1D."""
+
+    filters: int
+    kernel_size: int
+    strides: int = 1
+    depth_multiplier: int = 1
+    dilation_rate: int = 1
+    padding: types.PaddingModeString = types.PaddingMode.VALID.value
+    use_bias: bool = True
+
+    use_weight_norm: bool = False
+    activation: Callable[[jax.Array], jax.Array] | None = None
+    compute_dtype: types.DType | None = None
+    param_dtype: types.DType = jnp.float32  # pyrefly: ignore[bad-assignment]
+    precision: nn.linear.PrecisionLike = None
+    depthwise_kernel_init: nn.initializers.Initializer = (
+        nn.linear.default_kernel_init
+    )
+    pointwise_kernel_init: nn.initializers.Initializer = (
+        nn.linear.default_kernel_init
+    )
+    depthwise_kernel_sharding: types.Sharding | None = None
+    pointwise_kernel_sharding: types.Sharding | None = None
+    bias_init: nn.initializers.Initializer = nn.initializers.zeros_init()
+    bias_sharding: types.Sharding | None = None
+    name: str | None = None
+    kernel_constraint: normalization.WeightNormalization.Config | None = None
+    array_factory: ConvArrayConstraintFactory = ConvArrayConstraintFactory()
+
+    def __post_init__(self):
+      object.__setattr__(self, 'padding', types.validate_padding(self.padding))
+      if self.depth_multiplier < 1:
+        # A depth_multiplier < 1 would otherwise silently build a zero-width
+        # depthwise stage whose output is just the broadcast bias.
+        raise ValueError(
+            f'`depth_multiplier` must be >= 1, got {self.depth_multiplier}.'
+        )
+      if self.use_weight_norm and self.kernel_constraint is not None:
+        raise ValueError(
+            '`use_weight_norm` and `kernel_constraint` are both set.'
+        )
+
+    def make(self) -> 'SeparableConv1D':
+      return SeparableConv1D(self, name=self.name)
+
+  config: Config
+
+  def setup(self):
+    if self.config.kernel_constraint:
+      self.depthwise_constraint = self.config.kernel_constraint.make()
+      self.pointwise_constraint = self.config.kernel_constraint.make()
+
+  @property
+  def _kernel_size(self) -> tuple[int, ...]:
+    return (self.config.kernel_size,)
+
+  @property
+  def _strides(self) -> tuple[int, ...]:
+    return (self.config.strides,)
+
+  @property
+  def _dilation_rate(self) -> tuple[int, ...]:
+    return (self.config.dilation_rate,)
+
+  @property
+  def _paddings(self) -> tuple[types.PaddingModeString | tuple[int, int], ...]:
+    return (self.config.padding,)
+
+  @nn.nowrap
+  def get_output_shape(
+      self,
+      input_shape: types.ShapeLike,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.Shape:
+    if len(input_shape) != 1:
+      raise ValueError(
+          'SeparableConv1D requires rank 1 spatial input (got input_shape=%s)'
+          % (input_shape,)
+      )
+    return (self.config.filters,)
+
+  @nn.nowrap
+  def get_output_dtype(
+      self,
+      input_dtype: types.DType,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.DType:
+    return utils.get_promoted_dtype(
+        input_dtype, self.config.param_dtype, dtype=self.config.compute_dtype
+    )
+
+  @nn.compact
+  def _layer(
+      self,
+      x: jt.Float[jt.ArrayT, 'B T D'],
+      padding: tuple[tuple[int, int], ...],
+      training: bool,
+  ) -> jt.Float[jt.ArrayT, 'B T D']:
+    assert len(padding) == 1, padding
+    in_features = jnp.shape(x)[-1]
+
+    # 1. Depthwise
+    depthwise_out_features = in_features * self.config.depth_multiplier
+    depthwise_kernel_shape = (
+        self.config.kernel_size,
+        1,
+        depthwise_out_features,
+    )
+    depthwise_kernel_init = utils.shard_initializer(
+        self.config.depthwise_kernel_init,
+        self.config.depthwise_kernel_sharding,
+        projectable=True,
+        axes_types=(meta.AxisType.FANIN, meta.AxisType.FANIN, None),
+    )
+    depthwise_kernel = self.param(
+        'depthwise_kernel',
+        depthwise_kernel_init,
+        depthwise_kernel_shape,
+        self.config.param_dtype,
+    )
+
+    # 2. Pointwise
+    pointwise_kernel_shape = (1, depthwise_out_features, self.config.filters)
+    pointwise_kernel_init = utils.shard_initializer(
+        self.config.pointwise_kernel_init,
+        self.config.pointwise_kernel_sharding,
+        projectable=True,
+        axes_types=(meta.AxisType.FANIN, meta.AxisType.FANIN, None),
+    )
+    pointwise_kernel = self.param(
+        'pointwise_kernel',
+        pointwise_kernel_init,
+        pointwise_kernel_shape,
+        self.config.param_dtype,
+    )
+
+    # Array Factory Constraints on Weights
+    if self.config.array_factory.weight_factory is not None:
+      depthwise_weight_compression = (
+          self.config.array_factory.weight_factory.make(
+              name='depthwise_weight_compression'
+          )
+      )
+      depthwise_kernel = depthwise_weight_compression(
+          depthwise_kernel, tuple(range(depthwise_kernel.ndim - 1))
+      )
+      pointwise_weight_compression = (
+          self.config.array_factory.weight_factory.make(
+              name='pointwise_weight_compression'
+          )
+      )
+      pointwise_kernel = pointwise_weight_compression(
+          pointwise_kernel, tuple(range(pointwise_kernel.ndim - 1))
+      )
+
+    # Weight Normalization / Constraints
+    if self.config.use_weight_norm:
+      depthwise_kernel = _weight_norm(self, depthwise_kernel, 'depthwise_scale')
+      pointwise_kernel = _weight_norm(self, pointwise_kernel, 'pointwise_scale')
+    elif self.config.kernel_constraint is not None:
+      depthwise_kernel = self.depthwise_constraint(
+          depthwise_kernel, training=training
+      )
+      pointwise_kernel = self.pointwise_constraint(
+          pointwise_kernel, training=training
+      )
+
+    # Bias
+    if self.config.use_bias:
+      bias_init = utils.shard_initializer(
+          self.config.bias_init, self.config.bias_sharding
+      )
+      bias = self.param(
+          'bias',
+          bias_init,
+          (self.config.filters,),
+          self.config.param_dtype,
+      )
+    else:
+      bias = None
+
+    # Promote dtypes
+    x, depthwise_kernel, pointwise_kernel, bias = nn.dtypes.promote_dtype(
+        x,
+        depthwise_kernel,
+        pointwise_kernel,
+        bias,
+        dtype=self.config.compute_dtype,
+    )
+
+    # Array Factory Constraints on Inputs
+    if self.config.array_factory.input_factory is not None:
+      input_compression_algorithm = (
+          self.config.array_factory.input_factory.make(self.name)
+      )
+      x = input_compression_algorithm(x)
+
+    # Depthwise Conv
+    y_depthwise = jax.lax.conv_general_dilated(
+        x,
+        depthwise_kernel,
+        window_strides=(self.config.strides,),
+        padding=padding,
+        lhs_dilation=(1,),
+        rhs_dilation=(self.config.dilation_rate,),
+        dimension_numbers=('NHC', 'HIO', 'NHC'),
+        feature_group_count=in_features,
+        precision=self.config.precision,
+    )
+
+    # Pointwise Conv
+    y = jax.lax.conv_general_dilated(
+        y_depthwise,
+        pointwise_kernel,
+        window_strides=(1,),
+        padding='VALID',
+        lhs_dilation=(1,),
+        rhs_dilation=(1,),
+        dimension_numbers=('NHC', 'HIO', 'NHC'),
+        feature_group_count=1,
+        precision=self.config.precision,
+    )
+
+    # Array Factory Constraints on Outputs
     if self.config.array_factory.output_factory is not None:
       output_compression_algorithm = (
           self.config.array_factory.output_factory.make(self.name + 'output')  # pyrefly: ignore[unsupported-operation]
