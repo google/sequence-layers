@@ -211,6 +211,10 @@ class ApplyRotaryPositionalEncoding(
     # computing RoPE angles: `(positions + position_offset) * position_scale`.
     position_offset: float = 0.0
     position_scale: float = 1.0
+    # If true, rotates adjacent even/odd channel pairs (x[..., 0::2],
+    # x[..., 1::2]) instead of first/second half splits (x[..., :D//2],
+    # x[..., D//2:]).
+    interleaved: bool = False
     # An optional name for the layer.
     name: str | None = None
 
@@ -312,6 +316,17 @@ class ApplyRotaryPositionalEncoding(
           positions.shape + (1,) * channel_ndim
       ) / timescale.reshape(broadcast_shape)
       sin, cos = jnp.sin(radians), jnp.cos(radians)
+      if self.config.interleaved:
+        x_pairs = x.reshape(
+            x.shape[:axis] + (axis_dim // 2, 2) + x.shape[axis + 1 :]
+        )
+        x1 = x_pairs[(slice(None),) * (axis + 1) + (0,)]
+        x2 = x_pairs[(slice(None),) * (axis + 1) + (1,)]
+        return jnp.stack(
+            [x1 * cos - x2 * sin, x2 * cos + x1 * sin],
+            axis=axis + 1,
+            dtype=x.dtype,
+        ).reshape(x.shape)
       x1, x2 = jnp.split(x, 2, axis=axis)
       return jnp.concatenate(
           [x1 * cos - x2 * sin, x2 * cos + x1 * sin], axis=axis, dtype=x.dtype

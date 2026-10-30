@@ -38,6 +38,7 @@ class ApplyRotaryPositionalEncoding(
     only_advance_position_for_valid_timesteps: bool = True
     positions_in_at_least_fp32: bool = True
     positions_name: str | None = None
+    interleaved: bool = False
     name: str | None = None
 
     def make(self) -> 'ApplyRotaryPositionalEncoding':
@@ -49,6 +50,7 @@ class ApplyRotaryPositionalEncoding(
       max_wavelength: float,
       axis: int = -1,
       only_advance_position_for_valid_timesteps: bool = True,
+      interleaved: bool = False,
   ):
     super().__init__()
     self.max_wavelength = max_wavelength
@@ -56,6 +58,7 @@ class ApplyRotaryPositionalEncoding(
     self.only_advance_position_for_valid_timesteps = (
         only_advance_position_for_valid_timesteps
     )
+    self.interleaved = interleaved
 
   def _apply_rope(self, x, offset):
     """Applies rotary position encoding to x with a given temporal offset.
@@ -91,6 +94,21 @@ class ApplyRotaryPositionalEncoding(
       sin_r = mx.sin(radians)
       cos_r = mx.cos(radians)
 
+      if self.interleaved:
+        x_pairs = mx.reshape(
+            x, x.shape[:axis] + (axis_dim // 2, 2) + x.shape[axis + 1 :]
+        )
+        x1 = x_pairs[(slice(None),) * (axis + 1) + (0,)]
+        x2 = x_pairs[(slice(None),) * (axis + 1) + (1,)]
+        result = mx.reshape(
+            mx.stack(
+                [x1 * cos_r - x2 * sin_r, x2 * cos_r + x1 * sin_r],
+                axis=axis + 1,
+            ),
+            x.shape,
+        )
+        return result.astype(x.dtype)
+
       splits = mx.split(x, 2, axis=axis)
       x1, x2 = splits[0], splits[1]
       result = mx.concatenate(
@@ -111,7 +129,7 @@ class ApplyRotaryPositionalEncoding(
     y_t = mx.fast.rope(
         x_t,
         dims=x.shape[-1],
-        traditional=False,
+        traditional=self.interleaved,
         base=self.max_wavelength,
         scale=1.0,
         offset=offset,
@@ -165,4 +183,5 @@ class ApplyRotaryPositionalEncoding(
         only_advance_position_for_valid_timesteps=(
             config.only_advance_position_for_valid_timesteps
         ),
+        interleaved=config.interleaved,
     )

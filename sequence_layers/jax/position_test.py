@@ -230,17 +230,20 @@ class ApplyRotaryPositionalEncodingTest(test_utils.SequenceLayerTest):
       max_wavelength=(1.0e4, 1.0e5),
       channel_shape=((4,), (3, 6)),
       only_advance_position_for_valid_timesteps=(False, True),
+      interleaved=(False, True),
   )
   def test_basic(
       self,
       max_wavelength,
       channel_shape,
       only_advance_position_for_valid_timesteps,
+      interleaved,
   ):
     key = jax.random.PRNGKey(1234)
     l = position_lib.ApplyRotaryPositionalEncoding.Config(
         max_wavelength=max_wavelength,
         only_advance_position_for_valid_timesteps=only_advance_position_for_valid_timesteps,
+        interleaved=interleaved,
         name='rope',
     ).make()
 
@@ -463,6 +466,49 @@ class ApplyRotaryPositionalEncodingTest(test_utils.SequenceLayerTest):
     self.assertSequencesClose(y_scaled[:, 2:3], types.Sequence.from_values(v))
     # At index 3, `(3 - 2) * 4 = 4`, matching index 4 of unscaled RoPE.
     self.assertSequencesClose(y_scaled[:, 3:4], y_base[:, 4:5])
+
+  @parameterized.parameters(
+      dict(channel_shape=(6,), axis=-1),
+      dict(channel_shape=(4, 6), axis=-2),
+      dict(channel_shape=(4, 6), axis=2),
+  )
+  def test_interleaved_matches_channel_permutation(self, channel_shape, axis):
+    key = jax.random.PRNGKey(1234)
+    x = test_utils.random_sequence(2, 7, *channel_shape, random_mask=True)
+    interleaved_layer = self.init_and_bind_layer(
+        key,
+        position_lib.ApplyRotaryPositionalEncoding.Config(
+            max_wavelength=1.0e4,
+            axis=axis,
+            interleaved=True,
+            name='rope_interleaved',
+        ).make(),
+        x,
+    )
+    split_layer = self.init_and_bind_layer(
+        key,
+        position_lib.ApplyRotaryPositionalEncoding.Config(
+            max_wavelength=1.0e4,
+            axis=axis,
+            interleaved=False,
+            name='rope_split',
+        ).make(),
+        x,
+    )
+
+    y_interleaved = self.verify_contract(interleaved_layer, x, training=False)
+
+    resolved_axis = axis + x.ndim if axis < 0 else axis
+    axis_dim = x.shape[resolved_axis]
+    perm = jnp.concatenate(
+        [jnp.arange(0, axis_dim, 2), jnp.arange(1, axis_dim, 2)]
+    )
+    inv_perm = jnp.argsort(perm)
+    x_permuted = x.apply_values(lambda v: jnp.take(v, perm, axis=resolved_axis))
+    y_split = split_layer.layer(x_permuted, training=False).apply_values(
+        lambda v: jnp.take(v, inv_perm, axis=resolved_axis)
+    )
+    self.assertSequencesClose(y_interleaved, y_split)
 
 
 class AddPositionEmbeddingTest(test_utils.SequenceLayerTest):
