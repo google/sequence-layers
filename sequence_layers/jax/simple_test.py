@@ -2068,13 +2068,13 @@ class LambdaTest(test_utils.SequenceLayerTest):
 
   def test_invalid_input(self):
     """Input that does not match expected_input_spec raises ValueError."""
-    self.skipTest(
-        'TODO(rryan): Re-enable when SoundStream works as expected with this.'
-    )
+
+    def identity(v):
+      return v
 
     l = (
         simple.Lambda.Config(
-            lambda v: v,
+            identity,
             expected_input_spec=types.ShapeDType((5,), jnp.float32),
             name='lambda',
         )
@@ -2083,11 +2083,28 @@ class LambdaTest(test_utils.SequenceLayerTest):
     )
 
     x = test_utils.random_sequence(2, 3, 6)
-    with self.assertRaises(ValueError):
+    expected_msg = r"self\.name='lambda', self\.config\.fn=.*identity"
+    with self.assertRaisesRegex(ValueError, expected_msg):
       l.get_output_spec(x.channel_spec)
 
-    with self.assertRaises(ValueError):
+    with self.assertRaisesRegex(ValueError, expected_msg):
       l.layer(x, training=False)
+
+    l_no_validate = (
+        simple.Lambda.Config(
+            lambda v: v,
+            expected_input_spec=types.ShapeDType((5,), jnp.float32),
+            validate_input_spec=False,
+            name='lambda_no_validate',
+        )
+        .make()
+        .bind({})
+    )
+    self.assertEqual(
+        l_no_validate.get_output_spec(x.channel_spec), x.channel_spec
+    )
+    y = l_no_validate.layer(x, training=False)
+    self.assertSequencesClose(y, x.mask_invalid())
 
   def test_invalid_fn(self):
     """Functions that change the batch or time shape are invalid."""

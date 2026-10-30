@@ -1020,6 +1020,8 @@ class Lambda(types.Stateless):
     # for type or shape information (respectively). Prefer to use
     # get_output_spec to avoid having to specify this.
     expected_input_spec: types.ShapeDType | None = None
+    # Whether to validate that inputs match expected_input_spec when provided.
+    validate_input_spec: bool = True
     # An optional name for the layer.
     name: str | None = None
 
@@ -1033,18 +1035,19 @@ class Lambda(types.Stateless):
     return True
 
   def _validate_input_spec(self, input_spec: types.ShapeDType) -> None:
-    del input_spec
-    # TODO(rryan): Re-enable when SoundStream works as expected with this
-    # (including the test).
-    # if (expected_input_spec := self.config.expected_input_spec) is not None:
-    #   if (
-    #       expected_input_spec.shape != input_spec.shape
-    #       or expected_input_spec.dtype != input_spec.dtype
-    #   ):
-    #     raise ValueError(
-    #         f'Input to Lambda layer ({input_spec=}) does not match expected'
-    #         f' input spec {expected_input_spec=}'
-    #     )
+    if (
+        self.config.validate_input_spec
+        and (expected_input_spec := self.config.expected_input_spec) is not None
+    ):
+      if (
+          expected_input_spec.shape != input_spec.shape
+          or expected_input_spec.dtype != input_spec.dtype
+      ):
+        raise ValueError(
+            f'Input to Lambda layer ({self.name=}, {self.config.fn=},'
+            f' {input_spec=}) does not match expected input spec'
+            f' {expected_input_spec=}'
+        )
 
   def get_output_spec(
       self,
