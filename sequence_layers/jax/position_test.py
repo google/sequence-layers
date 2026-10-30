@@ -388,6 +388,82 @@ class ApplyRotaryPositionalEncodingTest(test_utils.SequenceLayerTest):
       }
       self.init_and_bind_layer(key, l, x, constants=constants)
 
+  @parameterized.product(
+      position_offset=(-8.0, 2.5),
+      position_scale=(0.5, 4.0),
+      only_advance_position_for_valid_timesteps=(False, True),
+  )
+  def test_position_offset_and_scale_contract(
+      self,
+      position_offset,
+      position_scale,
+      only_advance_position_for_valid_timesteps,
+  ):
+    key = jax.random.PRNGKey(1234)
+    l = position_lib.ApplyRotaryPositionalEncoding.Config(
+        max_wavelength=1.0e4,
+        only_advance_position_for_valid_timesteps=only_advance_position_for_valid_timesteps,
+        position_offset=position_offset,
+        position_scale=position_scale,
+        name='rope',
+    ).make()
+
+    batch_size = 2
+    channel_shape = (3, 6)
+    x = test_utils.random_sequence(batch_size, 1, *channel_shape)
+    l = self.init_and_bind_layer(key, l, x)
+    for time in range(13, 15):
+      x = test_utils.random_sequence(
+          batch_size,
+          time,
+          *channel_shape,
+          random_mask=only_advance_position_for_valid_timesteps,
+      )
+      self.verify_contract(l, x, training=False)
+
+  def test_position_offset_and_scale_values(self):
+    base_rope = (
+        position_lib.ApplyRotaryPositionalEncoding.Config(
+            max_wavelength=1.0e4,
+            only_advance_position_for_valid_timesteps=False,
+        )
+        .make()
+        .bind({})
+    )
+    offset_rope = (
+        position_lib.ApplyRotaryPositionalEncoding.Config(
+            max_wavelength=1.0e4,
+            only_advance_position_for_valid_timesteps=False,
+            position_offset=3.0,
+        )
+        .make()
+        .bind({})
+    )
+    x = test_utils.random_sequence(2, 8, 6, random_lengths=False)
+    self.assertSequencesClose(
+        offset_rope.layer(x[:, 3:], training=False),
+        base_rope.layer(x, training=False)[:, 3:],
+    )
+
+    scaled_offset_rope = (
+        position_lib.ApplyRotaryPositionalEncoding.Config(
+            max_wavelength=1.0e4,
+            only_advance_position_for_valid_timesteps=False,
+            position_offset=-2.0,
+            position_scale=4.0,
+        )
+        .make()
+        .bind({})
+    )
+    v = jax.random.normal(jax.random.PRNGKey(0), (2, 1, 6))
+    repeated = types.Sequence.from_values(jnp.repeat(v, 5, axis=1))
+    y_scaled = scaled_offset_rope.layer(repeated, training=False)
+    y_base = base_rope.layer(repeated, training=False)
+    # At index 2, `(2 - 2) * 4 = 0`, so RoPE applies the identity rotation.
+    self.assertSequencesClose(y_scaled[:, 2:3], types.Sequence.from_values(v))
+    # At index 3, `(3 - 2) * 4 = 4`, matching index 4 of unscaled RoPE.
+    self.assertSequencesClose(y_scaled[:, 3:4], y_base[:, 4:5])
+
 
 class AddPositionEmbeddingTest(test_utils.SequenceLayerTest):
 

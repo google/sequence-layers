@@ -207,6 +207,10 @@ class ApplyRotaryPositionalEncoding(
     # the physical position in the array is used. If specified,
     # only_advance_position_for_valid_timesteps has no effect.
     positions_name: str | None = None
+    # Additive offset and multiplicative scale applied to positions before
+    # computing RoPE angles: `(positions + position_offset) * position_scale`.
+    position_offset: float = 0.0
+    position_scale: float = 1.0
     # An optional name for the layer.
     name: str | None = None
 
@@ -300,6 +304,10 @@ class ApplyRotaryPositionalEncoding(
         restore_dtypes=False,
     )
     def apply_position_embeddings(positions):
+      if self.config.position_offset != 0:
+        positions = positions + float(self.config.position_offset)
+      if self.config.position_scale != 1:
+        positions = positions * float(self.config.position_scale)
       radians = positions.reshape(
           positions.shape + (1,) * channel_ndim
       ) / timescale.reshape(broadcast_shape)
