@@ -17,7 +17,7 @@ import abc
 from collections.abc import Sequence as TypingSequence
 import dataclasses
 import functools
-from typing import Any, Callable, Mapping, Protocol
+from typing import Any, Callable, Mapping, Protocol, cast
 
 from flax import linen as nn
 from flax import struct
@@ -1773,7 +1773,10 @@ def multi_key_value_dot_product_flash_attention(
     query_block_size: int | None,
     kv_bundles: TypingSequence[KVBundle],
     kv_block_sizes: int | None | TypingSequence[int | None],
-    attention_mask_fns: TypingSequence[AttentionMaskFn],
+    attention_mask_fns: (
+        TypingSequence[AttentionMaskFn]
+        | TypingSequence[TypingSequence[AttentionMaskFn]]
+    ),
     attention_logits_soft_cap: float | None,
     per_dim_scale: jt.Float[jt.ArrayT, 'h'] | None,
     query_scale: float | jt.ScalarFloat | None,
@@ -1807,8 +1810,11 @@ def multi_key_value_dot_product_flash_attention(
     kv_block_sizes: The block sizes to use when splitting up the key/value time
       axis. If a single int is provided, it is used for all key/value groups. If
       None is provided, no key/value block splitting is performed.
-    attention_mask_fns: A sequence of functions that take a query and key bundle
-      and return a boolean mask array of shape [batch, query_time, kv_time].
+    attention_mask_fns: Either a sequence of mask functions applied to every
+      key/value bundle, or a per-bundle sequence of mask-function sequences (one
+      per entry in kv_bundles). Each mask function takes a query and key bundle
+      and returns a boolean mask array broadcastable to [batch, query_time,
+      kv_time] or None.
     attention_logits_soft_cap: If non-zero, a soft cap applied to attention
       logits to prevent outliers from dominating the softmax. Empirically, 50.0
       works well across a variety of tasks. Implemented as tanh(logits / cap) *
@@ -1893,7 +1899,12 @@ def multi_key_value_dot_product_flash_attention(
     )
     queries = jax.tree.map(transpose_for_scan, queries)
 
-  def logits_fn(query: QBundle, key: KVBundle) -> tuple[jax.Array, jax.Array]:
+  def logits_fn(
+      query: QBundle,
+      key: KVBundle,
+      *,
+      kv_mask_fns: TypingSequence[AttentionMaskFn],
+  ) -> tuple[jax.Array, jax.Array]:
     num_query_heads = query.queries.shape[2]
     num_key_heads = key.keys.shape[2]
     assert num_query_heads % num_key_heads == 0
@@ -1919,7 +1930,7 @@ def multi_key_value_dot_product_flash_attention(
     if key.mask is not None:
       masks.append(key.mask[:, jnp.newaxis, :])
 
-    for mask_fn in attention_mask_fns:
+    for mask_fn in kv_mask_fns:
       mask = mask_fn(query, key)
       if mask is not None:
         masks.append(mask)
@@ -1945,6 +1956,24 @@ def multi_key_value_dot_product_flash_attention(
         f'Expected {len(kv_bundles)=}, key_blocks, got: {kv_block_sizes}'
     )
 
+  if not attention_mask_fns:
+    per_kv_attention_mask_fns: TypingSequence[
+        TypingSequence[AttentionMaskFn]
+    ] = ((),) * len(kv_bundles)
+  elif callable(attention_mask_fns[0]):
+    per_kv_attention_mask_fns = (
+        cast(TypingSequence[AttentionMaskFn], attention_mask_fns),
+    ) * len(kv_bundles)
+  else:
+    if len(attention_mask_fns) != len(kv_bundles):
+      raise ValueError(
+          f'Expected {len(kv_bundles)=} attention_mask_fns, got:'
+          f' {len(attention_mask_fns)}'
+      )
+    per_kv_attention_mask_fns = cast(
+        TypingSequence[TypingSequence[AttentionMaskFn]], attention_mask_fns
+    )
+
   # Always use float32 for online softmax state.
   if query_block_size is not None and num_q_blocks > 1:
     state_batch_shape: tuple[int, ...] = (
@@ -1960,7 +1989,11 @@ def multi_key_value_dot_product_flash_attention(
       state_batch_shape, h, jnp.float32
   )
 
-  for kv_buffer, key_block_size in zip(kv_bundles, kv_block_sizes, strict=True):
+  for kv_buffer, key_block_size, kv_mask_fns in zip(
+      kv_bundles, kv_block_sizes, per_kv_attention_mask_fns, strict=True
+  ):
+    kv_logits_fn = functools.partial(logits_fn, kv_mask_fns=kv_mask_fns)
+
     # Cast to qk_dtype and qkv_dtype.
     kv_buffer = dataclasses.replace(
         kv_buffer,
@@ -1998,7 +2031,7 @@ def multi_key_value_dot_product_flash_attention(
       @functools.partial(jax.checkpoint, prevent_cse=False)
       def kv_scan_fn(state: _OnlineSoftmaxWeightedSumState, kv_slice: KVBundle):
         state = _online_softmax_weighted_sum_step(
-            logits_fn, state, q_slice, kv_slice, precision=precision
+            kv_logits_fn, state, q_slice, kv_slice, precision=precision  # pylint: disable=cell-var-from-loop
         )
         return state, ()
 

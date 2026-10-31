@@ -1028,6 +1028,173 @@ class OnlineMultiKeyValueDotProductTest(test_utils.SequenceLayerTest):
           context_vectors, expected_context_vectors, atol=atol, rtol=rtol
       )
 
+  def test_per_bundle_attention_mask_fns(self):
+    batch, query_time, kv1_time, kv2_time = 2, 10, 10, 7
+    num_query_heads, num_kv_heads, units_per_head = 4, 2, 6
+    k1, k2, k3, k4, k5, k6, k7, k8 = jax.random.split(jax.random.PRNGKey(7), 8)
+
+    queries = jax.random.normal(
+        k1, (batch, query_time, num_query_heads, units_per_head)
+    )
+    keys1 = jax.random.normal(
+        k2, (batch, kv1_time, num_kv_heads, units_per_head)
+    )
+    values1 = jax.random.normal(
+        k3, (batch, kv1_time, num_kv_heads, units_per_head)
+    )
+    mask1 = jax.random.uniform(k4, (batch, kv1_time)) > 0.3
+
+    keys2 = jax.random.normal(
+        k5, (batch, kv2_time, num_kv_heads, units_per_head)
+    )
+    values2 = jax.random.normal(
+        k6, (batch, kv2_time, num_kv_heads, units_per_head)
+    )
+    mask2 = jax.random.uniform(k7, (batch, kv2_time)) > 0.3
+    cotangent = jax.random.normal(
+        k8, (batch, query_time, num_query_heads, units_per_head)
+    )
+
+    # Clear masked value entries so masked positions don't contribute via
+    # multi_key_value_dot_product_attention's unmasked value einsum.
+    values1 = jnp.where(mask1[:, :, jnp.newaxis, jnp.newaxis], values1, 0.0)
+    values2 = jnp.where(mask2[:, :, jnp.newaxis, jnp.newaxis], values2, 0.0)
+
+    query_pos = jnp.tile(jnp.arange(query_time)[jnp.newaxis, :], (batch, 1))
+    key_pos1 = jnp.tile(jnp.arange(kv1_time)[jnp.newaxis, :], (batch, 1))
+    query_seg = jnp.tile(
+        (jnp.arange(query_time) // 5)[jnp.newaxis, :], (batch, 1)
+    )
+    key_seg1 = jnp.tile((jnp.arange(kv1_time) // 5)[jnp.newaxis, :], (batch, 1))
+
+    causal_mask_fn = common.LocalCausalMask(
+        max_past_horizon=2, max_future_horizon=0
+    )
+    segment_mask_fn = common.SegmentMask()
+
+    def flash_loss(q, k1_arr, v1_arr, k2_arr, v2_arr):
+      out = common.multi_key_value_dot_product_flash_attention(
+          queries=common.QBundle(
+              queries=q,
+              segment_ids=query_seg,
+              position=query_pos,
+              mask=None,
+          ),
+          query_block_size=4,
+          kv_bundles=(
+              common.KVBundle(
+                  keys=k1_arr,
+                  values=v1_arr,
+                  segment_ids=key_seg1,
+                  position=key_pos1,
+                  mask=mask1,
+              ),
+              # Bundle 2 has neither segment_ids nor positions (unmasked
+              # cross-attention).
+              common.KVBundle(
+                  keys=k2_arr,
+                  values=v2_arr,
+                  segment_ids=None,
+                  position=None,
+                  mask=mask2,
+              ),
+          ),
+          kv_block_sizes=(3, 4),
+          attention_mask_fns=((segment_mask_fn, causal_mask_fn), ()),
+          attention_logits_soft_cap=10.0,
+          per_dim_scale=None,
+          query_scale=None,
+          precision=jax.lax.Precision.HIGHEST,
+          compute_dtype=None,
+      )
+      return jnp.sum(out * cotangent), out
+
+    q_bundle_ref = common.QBundle(
+        queries=queries,
+        segment_ids=query_seg,
+        position=query_pos,
+        mask=None,
+    )
+    kv_bundle1_ref = common.KVBundle(
+        keys=keys1,
+        values=values1,
+        segment_ids=key_seg1,
+        position=key_pos1,
+        mask=mask1,
+    )
+    kv_bundle2_ref = common.KVBundle(
+        keys=keys2,
+        values=values2,
+        segment_ids=None,
+        position=None,
+        mask=mask2,
+    )
+    seg_mask = segment_mask_fn(q_bundle_ref, kv_bundle1_ref)
+    causal_mask = causal_mask_fn(q_bundle_ref, kv_bundle1_ref)
+    assert seg_mask is not None
+    assert causal_mask is not None
+    valid_mask1 = (mask1[:, jnp.newaxis, :] & seg_mask & causal_mask)[
+        :, jnp.newaxis, :, :
+    ]
+    valid_mask2 = mask2[:, jnp.newaxis, jnp.newaxis, :]
+    # multi_key_value_dot_product_flash_attention groups GQA query heads as
+    # (nq // nk, nk), so tile KV heads by nq // nk inside ref_loss (jax.grad
+    # sums tiled KV gradients back to num_kv_heads automatically).
+    nqpk = num_query_heads // num_kv_heads
+    tile_kv = lambda t: jnp.tile(t, (1, 1, nqpk, 1))
+
+    def ref_loss(q, k1_arr, v1_arr, k2_arr, v2_arr):
+      out, _ = common.multi_key_value_dot_product_attention(
+          queries=q,
+          kv_buffers=(
+              (tile_kv(k1_arr), tile_kv(v1_arr), valid_mask1),
+              (tile_kv(k2_arr), tile_kv(v2_arr), valid_mask2),
+          ),
+          logit_bias=None,
+          training=False,
+          attention_logits_soft_cap=10.0,
+          attention_probabilities_dropout=None,
+          per_dim_scale=None,
+          per_dim_key_scale=None,
+          query_scale=None,
+          precision=jax.lax.Precision.HIGHEST,
+          get_logits_fn=None,
+          zero_fully_masked=True,
+          compute_dtype=None,
+      )
+      return jnp.sum(out * cotangent), out
+
+    (_, actual), actual_grads = jax.value_and_grad(
+        flash_loss, argnums=(0, 1, 2, 3, 4), has_aux=True
+    )(queries, keys1, values1, keys2, values2)
+    (_, expected), expected_grads = jax.value_and_grad(
+        ref_loss, argnums=(0, 1, 2, 3, 4), has_aux=True
+    )(queries, keys1, values1, keys2, values2)
+
+    self.assertAllClose(actual, expected, atol=1e-5, rtol=1e-5)
+    for grad_name, actual_grad, expected_grad in zip(
+        ('dq', 'dk1', 'dv1', 'dk2', 'dv2'),
+        actual_grads,
+        expected_grads,
+        strict=True,
+    ):
+      with self.subTest(grad_name):
+        self.assertAllClose(actual_grad, expected_grad, atol=1e-5, rtol=1e-5)
+
+    with self.assertRaisesRegex(ValueError, 'attention_mask_fns'):
+      common.multi_key_value_dot_product_flash_attention(
+          queries=q_bundle_ref,
+          query_block_size=None,
+          kv_bundles=(kv_bundle1_ref, kv_bundle2_ref),
+          kv_block_sizes=None,
+          attention_mask_fns=((causal_mask_fn,),),
+          attention_logits_soft_cap=None,
+          per_dim_scale=None,
+          query_scale=None,
+          precision=None,
+          compute_dtype=None,
+      )
+
 
 class LocalDotProductAttentionHelperTest(test_utils.SequenceLayerTest):
 

@@ -13,6 +13,7 @@
 # limitations under the License.
 """Dot product self attention layer v2."""
 
+from collections.abc import Sequence as TypingSequence
 import dataclasses
 from flax import linen as nn
 import jax
@@ -21,6 +22,67 @@ import numpy as np
 from sequence_layers.jax import utils
 from sequence_layers.jax._src import types
 from sequence_layers.jax.attention import common
+
+
+def _validate_horizons(
+    max_past_horizon: int,
+    max_future_horizon: int,
+    *,
+    allow_both_zero: bool,
+    context: str,
+) -> None:
+  """Validates past and future attention horizon settings."""
+  if max_past_horizon < -1:
+    raise ValueError(
+        f'Expected max_past_horizon >= -1 for {context}, got'
+        f' {max_past_horizon}.'
+    )
+  if max_future_horizon < -1:
+    raise ValueError(
+        f'Expected max_future_horizon >= -1 for {context}, got'
+        f' {max_future_horizon}.'
+    )
+  if not allow_both_zero and max_past_horizon == 0 and max_future_horizon == 0:
+    raise ValueError(
+        'Both max_past_horizon and max_future_horizon are 0, which does not'
+        f' make sense for {context}.'
+    )
+
+
+def _make_subnetwork(
+    config: types.SequenceLayerConfig | None, label: str
+) -> types.SequenceLayer | None:
+  """Instantiates an optional Q/K/V subnetwork and validates ratio/block_size."""
+  if config is None:
+    return None
+  network = config.make()
+  if network.output_ratio != 1 or network.block_size != 1:
+    raise ValueError(
+        f'{label} must have an output_ratio ({network.output_ratio}) of 1 and'
+        f' block_size ({network.block_size}) of 1.'
+    )
+  return network
+
+
+def _make_bundle_mask_fns(
+    max_past_horizon: int, max_future_horizon: int, has_segment_ids: bool
+) -> tuple[common.AttentionMaskFn, ...]:
+  """Builds the attention mask functions for a single KVBundle."""
+  mask_fns: list[common.AttentionMaskFn] = []
+  if max_past_horizon != -1 or max_future_horizon != -1:
+    mask_fns.append(
+        common.LocalCausalMask(
+            max_past_horizon=None
+            if max_past_horizon == -1
+            else max_past_horizon,
+            max_future_horizon=None
+            if max_future_horizon == -1
+            else max_future_horizon,
+        )
+    )
+  if has_segment_ids:
+    mask_fns.append(common.SegmentMask())
+  return tuple(mask_fns)
 
 
 class DotProductSelfAttentionV2(types.Emitting):
@@ -119,8 +181,45 @@ class DotProductSelfAttentionV2(types.Emitting):
     flash_attention_key_block_size: int | None = None
     # Experimental: Whether to remat the entire attention computation.
     experimental_remat_outer: bool = False
-    # Experimental: Whether ot remat the inner query block calculations.
+    # Experimental: Whether to remat the inner query block calculations.
     experimental_remat_inner: bool = False
+
+    # Joint self and cross attention. If set, the sources listed in this
+    # sequence will be used for joint cross attention alongside self attention.
+    @dataclasses.dataclass(frozen=True)
+    class CrossAttentionConfig:
+      """Configuration for a cross-attention source in joint attention."""
+
+      # Key to look up the rank-3 source Sequence in constants.
+      source_name: str
+      # Configuration for the source key and value projections (the query
+      # projection of this config is unused; queries come from the layer's main
+      # input_projection).
+      input_projection: (
+          common.QueryAndKeyValueProjection
+          | common.SeparateQueryKeyValueProjection
+          | common.QueryAndSharedKeyValueProjection
+      ) = dataclasses.field(default_factory=common.QueryAndKeyValueProjection)
+      # The number of past source positions each query position can attend to
+      # (query_pos - key_pos <= max_past_horizon). -1 disables masking of the
+      # past.
+      max_past_horizon: int = -1
+      # The number of future source positions each query position can attend to
+      # (key_pos - query_pos <= max_future_horizon). -1 disables masking of the
+      # future.
+      max_future_horizon: int = -1
+      key_network: types.SequenceLayerConfig | None = None
+      value_network: types.SequenceLayerConfig | None = None
+      # If set, the name of a [b, source_time] position array/sequence in
+      # constants. If unset and horizons are enabled, positions default to
+      # 0..source_time-1.
+      position_name: str | None = None
+      # If set, the name of a [b, source_time] segment IDs array/sequence in
+      # constants. Requires segment_ids_name to also be set on the main Config.
+      segment_ids_name: str | None = None
+      flash_attention_kv_block_size: int | None = None
+
+    cross_attention_sources: TypingSequence[CrossAttentionConfig] = ()
 
     # If True, when training in mixed precision (e.g. query and keys in
     # bfloat16), sets logits einsum `preferred_element_dtype` to float32 to
@@ -150,24 +249,12 @@ class DotProductSelfAttentionV2(types.Emitting):
         param_dtype=self.config.param_dtype,
     )
     nn.share_scope(self, self.input_projection)
-    if self.config.max_past_horizon < -1:
-      raise ValueError(
-          f'Expected max_horizon >= -1 for {self}, got'
-          f' {self.config.max_past_horizon}.'
-      )
-    if self.config.max_future_horizon < -1:
-      raise ValueError(
-          'Expected max_future_horizon >= -1 for '
-          f'{self}, got {self.config.max_future_horizon}.'
-      )
-    if (
-        self.config.max_future_horizon == 0
-        and self.config.max_past_horizon == 0
-    ):
-      raise ValueError(
-          'Both max_horizon and max_future_horizon are 0, which '
-          f'does not make sense for {self}.'
-      )
+    _validate_horizons(
+        self.config.max_past_horizon,
+        self.config.max_future_horizon,
+        allow_both_zero=False,
+        context=str(self),
+    )
 
     if (
         self.config.attention_logits_soft_cap
@@ -177,43 +264,13 @@ class DotProductSelfAttentionV2(types.Emitting):
           f'{self.config.attention_logits_soft_cap=} should be None or non-neg.'
       )
 
-    self.query_network = (
-        self.config.query_network.make() if self.config.query_network else None
+    self.query_network = _make_subnetwork(
+        self.config.query_network, 'Query network'
     )
-    if self.query_network and (
-        self.query_network.output_ratio != 1
-        or self.query_network.block_size != 1
-    ):
-      raise ValueError(
-          'Query network must have an output_ratio'
-          f' ({self.query_network.output_ratio}) of 1 and block_size'
-          f' ({self.query_network.block_size}) of 1.'
-      )
-
-    self.key_network = (
-        self.config.key_network.make() if self.config.key_network else None
+    self.key_network = _make_subnetwork(self.config.key_network, 'Key network')
+    self.value_network = _make_subnetwork(
+        self.config.value_network, 'Value network'
     )
-    if self.key_network and (
-        self.key_network.output_ratio != 1 or self.key_network.block_size != 1
-    ):
-      raise ValueError(
-          'Key network must have an output_ratio'
-          f' ({self.key_network.output_ratio}) of 1 and block_size'
-          f' ({self.key_network.block_size}) of 1.'
-      )
-
-    self.value_network = (
-        self.config.value_network.make() if self.config.value_network else None
-    )
-    if self.value_network and (
-        self.value_network.output_ratio != 1
-        or self.value_network.block_size != 1
-    ):
-      raise ValueError(
-          'Value network must have an output_ratio'
-          f' ({self.value_network.output_ratio}) of 1 and block_size'
-          f' ({self.value_network.block_size}) of 1.'
-      )
 
     self._per_dim_scale = None
     if self.config.per_dim_scale:
@@ -225,6 +282,56 @@ class DotProductSelfAttentionV2(types.Emitting):
           [self.config.units_per_head],
           self.config.param_dtype,
       )
+
+    cross_attention_input_projections = {}
+    cross_attention_key_networks = {}
+    cross_attention_value_networks = {}
+    for source in self.config.cross_attention_sources:
+      if not source.source_name:
+        raise ValueError(
+            f'Expected non-empty cross-attention source_name for {self}.'
+        )
+      if source.source_name in cross_attention_input_projections:
+        raise ValueError(
+            f'Duplicate cross-attention source_name {source.source_name!r} for'
+            f' {self}.'
+        )
+      _validate_horizons(
+          source.max_past_horizon,
+          source.max_future_horizon,
+          allow_both_zero=True,
+          context=f'cross-attention source {source.source_name!r} in {self}',
+      )
+      if source.segment_ids_name and not self.config.segment_ids_name:
+        raise ValueError(
+            f'Cross-attention source {source.source_name!r} sets'
+            f' segment_ids_name={source.segment_ids_name!r}, which requires'
+            f' segment_ids_name to also be set on {self}.'
+        )
+      cross_attention_input_projections[source.source_name] = (
+          source.input_projection.make(
+              num_query_heads=self.config.num_heads,
+              num_kv_heads=num_kv_heads,
+              units_per_head=self.config.units_per_head,
+              use_bias=self.config.use_bias,
+              precision=self.config.precision,
+              compute_dtype=self.config.compute_dtype,  # pyrefly: ignore[bad-argument-type]
+              param_dtype=self.config.param_dtype,
+              allow_combined_qkv=False,
+              name=f'{source.source_name}_projection',
+          )
+      )
+      cross_attention_key_networks[source.source_name] = _make_subnetwork(
+          source.key_network,
+          f'Cross-attention source {source.source_name!r} key network',
+      )
+      cross_attention_value_networks[source.source_name] = _make_subnetwork(
+          source.value_network,
+          f'Cross-attention source {source.source_name!r} value network',
+      )
+    self.cross_attention_input_projections = cross_attention_input_projections
+    self.cross_attention_key_networks = cross_attention_key_networks
+    self.cross_attention_value_networks = cross_attention_value_networks
 
   @property
   def supports_step(self) -> bool:
@@ -259,6 +366,128 @@ class DotProductSelfAttentionV2(types.Emitting):
     start = -np.inf if max_past_horizon == -1 else -max_past_horizon
     end = np.inf if max_future_horizon == -1 else max_future_horizon
     return {0: (start, end)}
+
+  def _get_cross_attention_kv_bundles(
+      self,
+      batch_size: int,
+      *,
+      training: bool,
+      constants: types.Constants | None,
+  ) -> tuple[common.KVBundle, ...]:
+    """Returns key/value bundles for all cross-attention sources."""
+    kv_bundles = []
+
+    for source_config in self.config.cross_attention_sources:
+      source = utils.get_constant_sequence(
+          self, constants, source_config.source_name
+      )
+      if len(source.channel_shape) != 1:
+        raise ValueError(
+            f'{self} requires a rank 3 sequence for cross-attention source'
+            f' {source_config.source_name!r}, got shape {source.shape}.'
+        )
+      if source.shape[0] != batch_size:
+        raise ValueError(
+            f'{self} expected cross-attention source'
+            f' {source_config.source_name!r} to have batch_size={batch_size},'
+            f' got shape {source.shape}.'
+        )
+
+      # Mask invalid source positions before projection so NaN padding in
+      # unmasked Sequence inputs cannot corrupt kernel gradients via 0 * NaN.
+      source = source.mask_invalid()
+
+      input_projection = self.cross_attention_input_projections[
+          source_config.source_name
+      ]
+
+      keys, values = input_projection.get_kv(source)
+
+      if key_network := self.cross_attention_key_networks[
+          source_config.source_name
+      ]:
+        keys = key_network.layer(keys, training=training, constants=constants)
+
+      if value_network := self.cross_attention_value_networks[
+          source_config.source_name
+      ]:
+        values = value_network.layer(
+            values, training=training, constants=constants
+        )
+
+      source_time = keys.shape[1]
+      if source_config.position_name:
+        positions = utils.get_constant_array(
+            self,
+            constants,
+            source_config.position_name,
+            expected_shape=(batch_size, source_time),
+            unpack_sequence=True,
+            allow_broadcastable=True,
+        )
+        if positions.ndim != 2:
+          raise ValueError(
+              f'{self} requires rank 2 positions for'
+              f' {source_config.position_name!r}, got shape {positions.shape}.'
+          )
+      elif (
+          source_config.max_past_horizon != -1
+          or source_config.max_future_horizon != -1
+      ):
+        positions = jnp.arange(source_time, dtype=jnp.int32)[jnp.newaxis, :]
+      else:
+        positions = None
+
+      if source_config.segment_ids_name:
+        segment_ids = utils.get_constant_array(
+            self,
+            constants,
+            source_config.segment_ids_name,
+            expected_shape=(batch_size, source_time),
+            unpack_sequence=True,
+            allow_broadcastable=True,
+        )
+        if segment_ids.ndim != 2:
+          raise ValueError(
+              f'{self} requires rank 2 segment_ids for'
+              f' {source_config.segment_ids_name!r}, got shape'
+              f' {segment_ids.shape}.'
+          )
+      else:
+        segment_ids = None
+
+      # Mask before storing in state:
+      keys = keys.mask_invalid()
+      values = values.mask_invalid()
+      combined_mask = utils.combine_mask(keys.mask, values.mask)
+
+      kv_bundles.append(
+          common.KVBundle(
+              keys.values, values.values, segment_ids, positions, combined_mask
+          )
+      )
+
+    return tuple(kv_bundles)
+
+  @nn.nowrap
+  def _get_attention_mask_fns(
+      self, *, num_self_kv_bundles: int = 1
+  ) -> tuple[tuple[common.AttentionMaskFn, ...], ...]:
+    """Returns per-KVBundle attention mask functions for self and cross attention."""
+    self_mask_fns = _make_bundle_mask_fns(
+        self.config.max_past_horizon,
+        self.config.max_future_horizon,
+        bool(self.config.segment_ids_name),
+    )
+    cross_mask_fns = tuple(
+        _make_bundle_mask_fns(
+            source_config.max_past_horizon,
+            source_config.max_future_horizon,
+            bool(source_config.segment_ids_name),
+        )
+        for source_config in self.config.cross_attention_sources
+    )
+    return (self_mask_fns,) * num_self_kv_bundles + cross_mask_fns
 
   def get_initial_state(
       self,
@@ -373,6 +602,10 @@ class DotProductSelfAttentionV2(types.Emitting):
     else:
       value_network_state = ()
 
+    cross_attention_kv_bundles = self._get_cross_attention_kv_bundles(
+        batch_size, training=training, constants=constants
+    )
+
     return (
         kv_bundle,
         time_step,
@@ -380,6 +613,7 @@ class DotProductSelfAttentionV2(types.Emitting):
         key_network_state,
         value_network_state,
         query_delay_buffer,
+        cross_attention_kv_bundles,
     )
 
   @nn.nowrap
@@ -434,6 +668,7 @@ class DotProductSelfAttentionV2(types.Emitting):
         key_network_state,
         value_network_state,
         query_delay_buffer,
+        cross_attention_kv_bundles,
     ) = state
 
     if self.config.position_name:
@@ -556,27 +791,22 @@ class DotProductSelfAttentionV2(types.Emitting):
           self.config.flash_attention_key_block_size,
           x_keys.shape[1],
       )
+      num_self_kv_bundles = 2
     else:
       kv_buffers = (kv_bundle,)
-      key_block_sizes = self.config.flash_attention_key_block_size
+      key_block_sizes = (self.config.flash_attention_key_block_size,)
+      num_self_kv_bundles = 1
 
-    attention_mask_fns = []
-    if (
-        self.config.max_past_horizon != -1
-        or self.config.max_future_horizon != -1
-    ):
-      attention_mask_fns.append(
-          common.LocalCausalMask(
-              max_past_horizon=None
-              if self.config.max_past_horizon == -1
-              else self.config.max_past_horizon,
-              max_future_horizon=None
-              if self.config.max_future_horizon == -1
-              else self.config.max_future_horizon,
-          )
-      )
-    if self.config.segment_ids_name:
-      attention_mask_fns.append(common.SegmentMask())
+    attention_mask_fns = self._get_attention_mask_fns(
+        num_self_kv_bundles=num_self_kv_bundles
+    )
+
+    cross_attention_kv_block_sizes = tuple(
+        config.flash_attention_kv_block_size
+        for config in self.config.cross_attention_sources
+    )
+    kv_buffers += cross_attention_kv_bundles
+    key_block_sizes += cross_attention_kv_block_sizes
 
     def fn(query_bundle, kv_bundles):
       return common.multi_key_value_dot_product_flash_attention(
@@ -628,6 +858,7 @@ class DotProductSelfAttentionV2(types.Emitting):
         key_network_state,
         value_network_state,
         query_delay_buffer,
+        cross_attention_kv_bundles,
     )
 
     emits = ()
@@ -698,30 +929,22 @@ class DotProductSelfAttentionV2(types.Emitting):
     # keys and values mask. This is inexpensive but would be nice to skip.
     combined_mask = utils.combine_mask(keys.mask, values.mask)
 
-    attention_mask_fns = []
-    if (
-        self.config.max_past_horizon != -1
-        or self.config.max_future_horizon != -1
-    ):
-      attention_mask_fns.append(
-          common.LocalCausalMask(
-              max_past_horizon=None
-              if self.config.max_past_horizon == -1
-              else self.config.max_past_horizon,
-              max_future_horizon=None
-              if self.config.max_future_horizon == -1
-              else self.config.max_future_horizon,
-          )
-      )
-    if self.config.segment_ids_name:
-      attention_mask_fns.append(common.SegmentMask())
+    attention_mask_fns = self._get_attention_mask_fns(num_self_kv_bundles=1)
+
+    kv_block_sizes = (
+        self.config.flash_attention_key_block_size,
+        *[
+            config.flash_attention_kv_block_size
+            for config in self.config.cross_attention_sources
+        ],
+    )
 
     def fn(query_bundle, kv_bundles):
       return common.multi_key_value_dot_product_flash_attention(
           queries=query_bundle,
           query_block_size=self.config.flash_attention_query_block_size,
           kv_bundles=kv_bundles,
-          kv_block_sizes=self.config.flash_attention_key_block_size,
+          kv_block_sizes=kv_block_sizes,
           attention_mask_fns=attention_mask_fns,
           attention_logits_soft_cap=self.config.attention_logits_soft_cap,
           per_dim_scale=self._per_dim_scale,
@@ -735,6 +958,19 @@ class DotProductSelfAttentionV2(types.Emitting):
     if self.config.experimental_remat_outer:
       fn = jax.checkpoint(fn)
 
+    kv_bundles = (
+        common.KVBundle(
+            keys=keys.values,
+            values=values.values,
+            segment_ids=x_segment_ids,
+            position=x_position,
+            mask=combined_mask,
+        ),
+        *self._get_cross_attention_kv_bundles(
+            x.shape[0], training=training, constants=constants
+        ),
+    )
+
     context_vectors = fn(
         common.QBundle(
             queries.values,
@@ -742,15 +978,7 @@ class DotProductSelfAttentionV2(types.Emitting):
             position=x_position,
             mask=None,
         ),
-        (
-            common.KVBundle(
-                keys=keys.values,
-                values=values.values,
-                segment_ids=x_segment_ids,
-                position=x_position,
-                mask=combined_mask,
-            ),
-        ),
+        kv_bundles,
     )
 
     emits = ()
