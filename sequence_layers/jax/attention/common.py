@@ -13,6 +13,7 @@
 # limitations under the License.
 """Common attention logic."""
 
+import abc
 from collections.abc import Sequence as TypingSequence
 import dataclasses
 import functools
@@ -48,8 +49,8 @@ stacked_input_projection_default_kernel_init = nn.initializers.lecun_normal(
 
 
 def _soft_cap_attention_logits(logits: jax.Array, cap: float) -> jax.Array:
-  cap = jnp.asarray(cap, logits.dtype)  # pyrefly: ignore[bad-assignment]
-  return cap * jax.nn.tanh(logits / cap)
+  cap_arr = jnp.asarray(cap, logits.dtype)
+  return cap_arr * jax.nn.tanh(logits / cap_arr)
 
 
 def _mask_attention_logits(
@@ -108,7 +109,7 @@ def _sharded_softmax(
   ]
 
 
-def validate_heads(num_heads: int, units_per_head: int, name: str):
+def validate_heads(num_heads: int, units_per_head: int, name: str | None):
   if num_heads <= 0:
     raise ValueError(f'Expected num_heads > 0 for {name}. Got {num_heads}')
   if units_per_head <= 0:
@@ -118,7 +119,7 @@ def validate_heads(num_heads: int, units_per_head: int, name: str):
 
 
 def validate_attention(
-    source_name: str, num_heads: int, units_per_head: int, name: str
+    source_name: str, num_heads: int, units_per_head: int, name: str | None
 ):
   if not source_name:
     raise ValueError(f'Expected non-empty source_name for {name}.')
@@ -127,8 +128,8 @@ def validate_attention(
 
 def get_source(
     layer: types.SequenceLayer,
-    source_name: str,
-    constants: types.Constants,
+    source_name: str | None,
+    constants: types.Constants | None,
     required_rank: int = 3,
 ) -> types.Sequence:
   """Gets the attention source from constants and does basic validation."""
@@ -136,6 +137,10 @@ def get_source(
     raise ValueError(
         f'{layer} requires the source to be provided via '
         f'constants, got: {constants}'
+    )
+  if source_name is None:
+    raise ValueError(
+        f'{layer} requires source_name to be set, got: {source_name}'
     )
   source = constants.get(source_name)
   if source is None:
@@ -171,7 +176,7 @@ class QueryKeyValueProjectionConfig:
       units_per_head: int,
       use_bias: bool,
       precision: jax.lax.PrecisionLike,
-      compute_dtype: types.DType,
+      compute_dtype: types.DType | None,
       param_dtype: types.DType,
       allow_combined_qkv: bool = True,
       name: str | None = None,
@@ -189,7 +194,7 @@ class InputProjectionModule(nn.Module):
   units_per_head: int
   use_bias: bool
   precision: jax.lax.PrecisionLike
-  compute_dtype: types.DType
+  compute_dtype: types.DType | None
   param_dtype: types.DType
   allow_combined_qkv: bool = True
 
@@ -252,7 +257,7 @@ class CombinedQueryKeyValueProjectionModule(InputProjectionModule):
         bias_init=utils.shard_initializer(
             self.config.bias_init, self.config.bias_sharding
         ),
-        precision=self.precision,  # pyrefly: ignore[bad-argument-type]
+        precision=self.precision,
         compute_dtype=self.compute_dtype,
         param_dtype=self.param_dtype,
         einsum_factory=self.config.einsum_factory,
@@ -319,7 +324,7 @@ class CombinedQueryKeyValueProjection(QueryKeyValueProjectionConfig):
       units_per_head: int,
       use_bias: bool,
       precision: jax.lax.PrecisionLike,
-      compute_dtype: types.DType,
+      compute_dtype: types.DType | None,
       param_dtype: types.DType,
       allow_combined_qkv: bool = True,
       name: str | None = None,
@@ -357,7 +362,7 @@ class SeparateQueryKeyValueProjectionModule(InputProjectionModule):
         bias_init=utils.shard_initializer(
             self.config.bias_init, self.config.bias_sharding
         ),
-        precision=self.precision,  # pyrefly: ignore[bad-argument-type]
+        precision=self.precision,
         compute_dtype=self.compute_dtype,
         param_dtype=self.param_dtype,
         einsum_factory=self.config.einsum_factory,
@@ -377,7 +382,7 @@ class SeparateQueryKeyValueProjectionModule(InputProjectionModule):
         bias_init=utils.shard_initializer(
             self.config.bias_init, self.config.bias_sharding
         ),
-        precision=self.precision,  # pyrefly: ignore[bad-argument-type]
+        precision=self.precision,
         compute_dtype=self.compute_dtype,
         param_dtype=self.param_dtype,
         einsum_factory=self.config.einsum_factory,
@@ -397,7 +402,7 @@ class SeparateQueryKeyValueProjectionModule(InputProjectionModule):
         bias_init=utils.shard_initializer(
             self.config.bias_init, self.config.bias_sharding
         ),
-        precision=self.precision,  # pyrefly: ignore[bad-argument-type]
+        precision=self.precision,
         compute_dtype=self.compute_dtype,
         param_dtype=self.param_dtype,
         einsum_factory=self.config.einsum_factory,
@@ -467,7 +472,7 @@ class SeparateQueryKeyValueProjection(QueryKeyValueProjectionConfig):
       units_per_head: int,
       use_bias: bool,
       precision: jax.lax.PrecisionLike,
-      compute_dtype: types.DType,
+      compute_dtype: types.DType | None,
       param_dtype: types.DType,
       allow_combined_qkv: bool = True,
       name: str | None = None,
@@ -505,7 +510,7 @@ class QueryAndKeyValueProjectionModule(InputProjectionModule):
         bias_init=utils.shard_initializer(
             self.config.q_bias_init, self.config.q_bias_sharding
         ),
-        precision=self.precision,  # pyrefly: ignore[bad-argument-type]
+        precision=self.precision,
         compute_dtype=self.compute_dtype,
         param_dtype=self.param_dtype,
         einsum_factory=self.config.einsum_factory,
@@ -530,7 +535,7 @@ class QueryAndKeyValueProjectionModule(InputProjectionModule):
         bias_init=utils.shard_initializer(
             self.config.kv_bias_init, self.config.kv_bias_sharding
         ),
-        precision=self.precision,  # pyrefly: ignore[bad-argument-type]
+        precision=self.precision,
         compute_dtype=self.compute_dtype,
         param_dtype=self.param_dtype,
         einsum_factory=self.config.einsum_factory,
@@ -600,7 +605,7 @@ class QueryAndKeyValueProjection(QueryKeyValueProjectionConfig):
       units_per_head: int,
       use_bias: bool,
       precision: jax.lax.PrecisionLike,
-      compute_dtype: types.DType,
+      compute_dtype: types.DType | None,
       param_dtype: types.DType,
       allow_combined_qkv: bool = True,
       name: str | None = None,
@@ -638,7 +643,7 @@ class QueryAndSharedKeyValueProjectionModule(InputProjectionModule):
         bias_init=utils.shard_initializer(
             self.config.q_bias_init, self.config.q_bias_sharding
         ),
-        precision=self.precision,  # pyrefly: ignore[bad-argument-type]
+        precision=self.precision,
         compute_dtype=self.compute_dtype,
         param_dtype=self.param_dtype,
         einsum_factory=self.config.einsum_factory,
@@ -662,7 +667,7 @@ class QueryAndSharedKeyValueProjectionModule(InputProjectionModule):
         bias_init=utils.shard_initializer(
             self.config.kv_bias_init, self.config.kv_bias_sharding
         ),
-        precision=self.precision,  # pyrefly: ignore[bad-argument-type]
+        precision=self.precision,
         compute_dtype=self.compute_dtype,
         param_dtype=self.param_dtype,
         einsum_factory=self.config.einsum_factory,
@@ -730,7 +735,7 @@ class QueryAndSharedKeyValueProjection(QueryKeyValueProjectionConfig):
       units_per_head: int,
       use_bias: bool,
       precision: jax.lax.PrecisionLike,
-      compute_dtype: types.DType,
+      compute_dtype: types.DType | None,
       param_dtype: types.DType,
       allow_combined_qkv: bool = True,
       name: str | None = None,
@@ -769,8 +774,9 @@ class RelativePositionEmbedding(nn.Module):
   """Abstract base class for computing relative position biases."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(Protocol):  # pyrefly: ignore[bad-class-definition]
+  class Config(abc.ABC):
 
+    @abc.abstractmethod
     def make(self) -> 'RelativePositionEmbedding':
       ...
 
@@ -852,13 +858,13 @@ def dot_product_attention(
     queries: jt.Float[jt.ArrayT, 'b q nq h'],
     keys: jt.Float[jt.ArrayT, 'b k nk h'],
     values: jt.Float[jt.ArrayT, 'b k nk h'],
-    logit_visibility_mask: jt.Bool[jt.ArrayT, 'b #nq #q k'],  # pyrefly: ignore[unknown-name]
+    logit_visibility_mask: jt.Bool[jt.ArrayT, 'b #nq #q k'],
     logit_bias: jt.Float[jt.ArrayT, '#b #nq #q #k'] | None,
     training: bool,
     attention_logits_soft_cap: float | None,
     attention_probabilities_dropout: simple.Dropout | None,
-    per_dim_scale: jt.Float[jt.ArrayT, 'h'] | None,  # pyrefly: ignore[unknown-name]
-    per_dim_key_scale: jt.Float[jt.ArrayT, 'h'] | None,  # pyrefly: ignore[unknown-name]
+    per_dim_scale: jt.Float[jt.ArrayT, 'h'] | None,
+    per_dim_key_scale: jt.Float[jt.ArrayT, 'h'] | None,
     query_scale: float | jt.ScalarFloat | None,
     precision: nn.linear.PrecisionLike,
     get_logits_fn: (
@@ -982,7 +988,7 @@ def dot_product_attention(
   if logit_bias is not None:
     # Layout matches logits.
     utils.assert_is_compatible_with(
-        logit_bias.shape, [None, num_heads, None, None]  # pyrefly: ignore[bad-argument-type]
+        logit_bias.shape, [None, num_heads, None, None]
     )
     # Check that logit_bias is broadcastable to logits.
     jnp.broadcast_shapes(logit_bias.shape, logits.shape)
@@ -995,6 +1001,7 @@ def dot_product_attention(
     logits = _soft_cap_attention_logits(logits, attention_logits_soft_cap)
 
   if sink_key_logits is not None:
+    assert sink_value_embeddings is not None
     if attention_logits_soft_cap:
       sink_key_logits = _soft_cap_attention_logits(
           sink_key_logits, attention_logits_soft_cap
@@ -1003,7 +1010,7 @@ def dot_product_attention(
     values = jnp.concatenate(
         [
             jnp.tile(
-                sink_value_embeddings[jnp.newaxis], [values.shape[0], 1, 1, 1]  # pyrefly: ignore[unsupported-operation]
+                sink_value_embeddings[jnp.newaxis], [values.shape[0], 1, 1, 1]
             ),
             values,
         ],
@@ -1061,8 +1068,8 @@ def multi_key_value_dot_product_attention(
     training: bool,
     attention_logits_soft_cap: float | None,
     attention_probabilities_dropout: simple.Dropout | None,
-    per_dim_scale: jt.Float[jt.ArrayT, 'h'] | None,  # pyrefly: ignore[unknown-name]
-    per_dim_key_scale: jt.Float[jt.ArrayT, 'h'] | None,  # pyrefly: ignore[unknown-name]
+    per_dim_scale: jt.Float[jt.ArrayT, 'h'] | None,
+    per_dim_key_scale: jt.Float[jt.ArrayT, 'h'] | None,
     query_scale: float | jt.ScalarFloat | None,
     precision: nn.linear.PrecisionLike,
     get_logits_fn: (
@@ -1210,11 +1217,11 @@ def multi_key_value_dot_product_attention(
       assert buffer.ndim == 4, scores
       assert buffer.shape[:-1] == common_shape, scores
 
-    scores = [  # pyrefly: ignore[bad-assignment]
+    masked_scores = [
         _mask_attention_logits(scores_i, mask_i)
         for scores_i, mask_i in zip(scores, valid_masks, strict=True)
     ]
-    return _sharded_softmax(scores, axis=-1, output_dtype=qkv_dtype)
+    return _sharded_softmax(masked_scores, axis=-1, output_dtype=qkv_dtype)
 
   probabilities = utils.run_in_at_least_fp32(
       mask_and_softmax, restore_dtypes=False
@@ -1275,13 +1282,13 @@ def _dot_product_attention_gqa(
     queries: jt.Float[jt.ArrayT, 'b q nq h'],
     keys: jt.Float[jt.ArrayT, 'b k nk h'],
     values: jt.Float[jt.ArrayT, 'b k nk h'],
-    logit_visibility_mask: jt.Bool[jt.ArrayT, 'b #nq #q k'],  # pyrefly: ignore[unknown-name]
+    logit_visibility_mask: jt.Bool[jt.ArrayT, 'b #nq #q k'],
     logit_bias: jt.Float[jt.ArrayT, '#b #nq #q #k'] | None,
     training: bool,
     attention_logits_soft_cap: float | None,
     attention_probabilities_dropout: simple.Dropout | None,
-    per_dim_scale: jt.Float[jt.ArrayT, 'h'] | None,  # pyrefly: ignore[unknown-name]
-    per_dim_key_scale: jt.Float[jt.ArrayT, 'h'] | None,  # pyrefly: ignore[unknown-name]
+    per_dim_scale: jt.Float[jt.ArrayT, 'h'] | None,
+    per_dim_key_scale: jt.Float[jt.ArrayT, 'h'] | None,
     query_scale: float | jt.ScalarFloat | None,
     precision: nn.linear.PrecisionLike,
     zero_fully_masked: bool,
@@ -1400,6 +1407,7 @@ def _dot_product_attention_gqa(
     )
 
   if sink_key_logits is not None:
+    assert sink_value_embeddings is not None
     sink_key_logits = utils.split_dimension(
         sink_key_logits,
         axis=1,
@@ -1413,7 +1421,7 @@ def _dot_product_attention_gqa(
     values = jnp.concatenate(
         [
             jnp.tile(
-                sink_value_embeddings[jnp.newaxis], [values.shape[0], 1, 1, 1]  # pyrefly: ignore[unsupported-operation]
+                sink_value_embeddings[jnp.newaxis], [values.shape[0], 1, 1, 1]
             ),
             values,
         ],
@@ -1670,8 +1678,14 @@ class LocalCausalMask:
     if self.max_past_horizon is None and self.max_future_horizon is None:
       return None
 
+    if query.position is None or key.position is None:
+      raise ValueError(
+          'LocalCausalMask requires position:'
+          f' {query.position=} {key.position=}'
+      )
+
     distance = (
-        query.position[:, :, jnp.newaxis] - key.position[:, jnp.newaxis, :]  # pyrefly: ignore[unsupported-operation]
+        query.position[:, :, jnp.newaxis] - key.position[:, jnp.newaxis, :]
     )
 
     masks = []
@@ -1726,11 +1740,17 @@ class BlockwiseLocalCausalMask:
     ):
       return None
 
-    query_blocks_ids = query.position // self.block_size  # pyrefly: ignore[unsupported-operation]
-    key_blocks_ids = key.position // self.block_size  # pyrefly: ignore[unsupported-operation]
+    if query.position is None or key.position is None:
+      raise ValueError(
+          'BlockwiseLocalCausalMask requires position:'
+          f' {query.position=} {key.position=}'
+      )
+
+    query_blocks_ids = query.position // self.block_size
+    key_blocks_ids = key.position // self.block_size
 
     distance = (
-        query_blocks_ids[:, :, jnp.newaxis] - key_blocks_ids[:, jnp.newaxis, :]  # pyrefly: ignore[bad-index]
+        query_blocks_ids[:, :, jnp.newaxis] - key_blocks_ids[:, jnp.newaxis, :]
     )
 
     masks = []
@@ -1755,7 +1775,7 @@ def multi_key_value_dot_product_flash_attention(
     kv_block_sizes: int | None | TypingSequence[int | None],
     attention_mask_fns: TypingSequence[AttentionMaskFn],
     attention_logits_soft_cap: float | None,
-    per_dim_scale: jt.Float[jt.ArrayT, 'h'] | None,  # pyrefly: ignore[unknown-name]
+    per_dim_scale: jt.Float[jt.ArrayT, 'h'] | None,
     query_scale: float | jt.ScalarFloat | None,
     precision: nn.linear.PrecisionLike,
     compute_dtype: Any | types.DType | None,
@@ -1860,8 +1880,8 @@ def multi_key_value_dot_product_flash_attention(
     num_q_blocks = (q_time + query_block_size - 1) // query_block_size
     q_pad = num_q_blocks * query_block_size - q_time
 
-  use_query_scan = num_q_blocks > 1
-  if use_query_scan:
+  use_query_scan = query_block_size is not None and num_q_blocks > 1
+  if query_block_size is not None and num_q_blocks > 1:
     queries = jax.tree.map(
         functools.partial(
             pad_and_split_blocks,
@@ -1926,12 +1946,18 @@ def multi_key_value_dot_product_flash_attention(
     )
 
   # Always use float32 for online softmax state.
-  if use_query_scan:
-    state_batch_shape = (num_q_blocks, b, query_block_size, nqpk, nk)
+  if query_block_size is not None and num_q_blocks > 1:
+    state_batch_shape: tuple[int, ...] = (
+        num_q_blocks,
+        b,
+        query_block_size,
+        nqpk,
+        nk,
+    )
   else:
     state_batch_shape = (b, q_time, nqpk, nk)
   state = _online_softmax_weighted_sum_initial_state(
-      state_batch_shape, h, jnp.float32  # pyrefly: ignore[bad-argument-type]
+      state_batch_shape, h, jnp.float32
   )
 
   for kv_buffer, key_block_size in zip(kv_bundles, kv_block_sizes, strict=True):
@@ -1949,9 +1975,9 @@ def multi_key_value_dot_product_flash_attention(
     else:
       num_k_blocks = (k_time + key_block_size - 1) // key_block_size
 
-    use_key_scan = num_k_blocks > 1
-    if use_key_scan:
-      k_pad = num_k_blocks * key_block_size - k_time  # pyrefly: ignore[unsupported-operation]
+    use_key_scan = key_block_size is not None and num_k_blocks > 1
+    if key_block_size is not None and num_k_blocks > 1:
+      k_pad = num_k_blocks * key_block_size - k_time
       kv_buffer = jax.tree.map(
           functools.partial(
               pad_and_split_blocks,
@@ -1995,10 +2021,10 @@ def multi_key_value_dot_product_flash_attention(
 
   c = state.to_context().astype(qkv_dtype)
 
-  if use_query_scan:
+  if query_block_size is not None and num_q_blocks > 1:
     assert c.shape == (num_q_blocks, b, query_block_size, nqpk, nk, h), c.shape
     c = jax.tree.map(transpose_for_scan, c)
-    c = c.reshape((b, num_q_blocks * query_block_size, nq, h))  # pyrefly: ignore[unsupported-operation]
+    c = c.reshape((b, num_q_blocks * query_block_size, nq, h))
     # Strip off padded queries (if any).
     if q_pad:
       c = c[:, :-q_pad]
@@ -2020,8 +2046,8 @@ def local_dot_product_attention(
     training: bool,
     attention_logits_soft_cap: float | None,
     attention_probabilities_dropout: simple.Dropout | None,
-    per_dim_scale: jt.Float[jt.ArrayT, 'h'] | None,  # pyrefly: ignore[unknown-name]
-    per_dim_key_scale: jt.Float[jt.ArrayT, 'h'] | None,  # pyrefly: ignore[unknown-name]
+    per_dim_scale: jt.Float[jt.ArrayT, 'h'] | None,
+    per_dim_key_scale: jt.Float[jt.ArrayT, 'h'] | None,
     query_scale: float | jt.ScalarFloat | None,
     precision: nn.linear.PrecisionLike | None,
     get_logits_fn: (
@@ -2192,7 +2218,7 @@ def local_dot_product_attention(
       context_size,
       num_upper=max_past_horizon + max_future_horizon,
       num_lower=0,
-      out_dtype=jnp.bool_,  # pyrefly: ignore[bad-argument-type]
+      out_dtype=jnp.bool_,
   )
 
   # Combine valid timesteps with and.
@@ -2369,7 +2395,7 @@ def self_attention_step_visibility_mask(
         num_lower=0,
         num_upper=max_past_horizon + max_future_horizon,
         out_shape=[1, 1, query_time, key_time],
-        out_dtype=jnp.bool_,  # pyrefly: ignore[bad-argument-type]
+        out_dtype=jnp.bool_,
     )
 
 
@@ -2422,7 +2448,7 @@ def self_attention_layer_visibility_mask(
         # [1, 1, queries_time, keys_time] so it broadcasts across batch size
         # and heads.
         out_shape=[1, 1, time, time],
-        out_dtype=jnp.bool_,  # pyrefly: ignore[bad-argument-type]
+        out_dtype=jnp.bool_,
     )
     utils.assert_is_compatible_with(visibility_mask.shape, [1, 1, time, time])
   else:
@@ -2470,7 +2496,7 @@ def _extract_block_context(
     block_size: int,
     left_context: int,
     right_context: int,
-    padding_val: float | jnp.bool_ = 0.0,  # pyrefly: ignore[not-a-type]
+    padding_val: float | bool | np.bool_ = 0.0,
     axis: int = 1,
 ) -> jax.Array:
   """Extracts temporal context for every block.
@@ -2545,7 +2571,7 @@ def _extract_block_context(
 @jt.typed
 def _scale_query(
     queries: jt.Float[jt.ArrayT, 'b q n h'],
-    per_dim_scale: jt.Float[jt.ArrayT, 'h'] | None,  # pyrefly: ignore[unknown-name]
+    per_dim_scale: jt.Float[jt.ArrayT, 'h'] | None,
     query_scale: float | jt.ScalarFloat | None,
 ) -> jt.Float[jt.ArrayT, 'b q n h']:
   """Scales queries with per_dim_scale or rsqrt(units_per_head)."""
@@ -2562,7 +2588,9 @@ def _scale_query(
     # 1.0/jax.nn.softplus(0.0) = 1.442695041. Hard code this number so that we
     # can avoid unnecessary XLA op fusion mess on TPU.
     r_softplus_0 = 1.442695041
-    scale = jnp.array(r_softplus_0 * query_scale, dtype=queries.dtype)  # pyrefly: ignore[unsupported-operation]
+    scale = jnp.array(r_softplus_0, dtype=queries.dtype) * jnp.array(
+        query_scale, dtype=queries.dtype
+    )
     queries *= scale * jax.nn.softplus(per_dim_scale.astype(queries.dtype))
   else:
     queries *= jnp.array(query_scale, queries.dtype)
@@ -2571,7 +2599,7 @@ def _scale_query(
 
 def _scale_key(
     keys: jt.Float[jt.ArrayT, 'b q n h'],
-    per_dim_scale: jt.Float[jt.ArrayT, 'h'] | None,  # pyrefly: ignore[unknown-name]
+    per_dim_scale: jt.Float[jt.ArrayT, 'h'] | None,
 ) -> jt.Float[jt.ArrayT, 'b q n h']:
   """Scales keys with per_dim_scale or 1.0."""
 

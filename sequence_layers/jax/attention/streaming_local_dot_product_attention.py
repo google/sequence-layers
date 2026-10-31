@@ -112,7 +112,7 @@ class StreamingLocalDotProductAttention(types.Emitting):
     # The dtype of the layer's computations.
     compute_dtype: types.DType | None = None
     # DType of parameters.
-    param_dtype: types.DType = jnp.float32  # pyrefly: ignore[bad-assignment]
+    param_dtype: types.DType = jnp.float32
     # The number of sink embeddings to include in the key and value.
     # Paper: https://arxiv.org/pdf/2309.17453.pdf.
     num_sink_embeddings: int = 0
@@ -151,7 +151,7 @@ class StreamingLocalDotProductAttention(types.Emitting):
 
   def setup(self) -> None:
     common.validate_heads(
-        self.config.num_heads, self.config.units_per_head, self.name  # pyrefly: ignore[bad-argument-type]
+        self.config.num_heads, self.config.units_per_head, self.name
     )
     if self.config.max_past_horizon < 1:
       raise ValueError(
@@ -186,7 +186,7 @@ class StreamingLocalDotProductAttention(types.Emitting):
         units_per_head=self.config.units_per_head,
         use_bias=self.config.use_bias,
         precision=self.config.precision,
-        compute_dtype=self.config.compute_dtype,  # pyrefly: ignore[bad-argument-type]
+        compute_dtype=self.config.compute_dtype,
         param_dtype=self.config.param_dtype,
         # Not possible for cross attention.
         allow_combined_qkv=False,
@@ -534,7 +534,7 @@ class StreamingLocalDotProductAttention(types.Emitting):
     ) = state
     kv_buffer_size = kv_buffer_keys.shape[1]
 
-    source = common.get_source(self, self.config.source_name, constants)  # pyrefly: ignore[bad-argument-type]
+    source = common.get_source(self, self.config.source_name, constants)
 
     if x.shape[1] != source.shape[1]:
       raise ValueError(f'Expected {x.shape[1]=} to match {source.shape[1]=}')
@@ -764,7 +764,7 @@ class StreamingLocalDotProductAttention(types.Emitting):
       training: bool,
       constants: types.Constants | None = None,
   ) -> tuple[types.Sequence, types.Emits]:
-    source = common.get_source(self, self.config.source_name, constants)  # pyrefly: ignore[bad-argument-type]
+    source = common.get_source(self, self.config.source_name, constants)
 
     # No mask required, since query timesteps are independent.
     queries = self.input_projection.get_q(x)

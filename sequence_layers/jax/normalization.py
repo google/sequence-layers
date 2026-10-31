@@ -13,6 +13,7 @@
 # limitations under the License.
 """Normalization layers."""
 
+import abc
 import dataclasses
 from typing import Callable
 
@@ -204,7 +205,7 @@ class LayerNormalization(types.PreservesType, types.StatelessPointwise):
     scale_init: nn.initializers.Initializer = nn.initializers.ones_init()
     sharding: types.Sharding | None = None
     reductions_in_at_least_fp32: bool = True
-    param_dtype: types.DType = jnp.float32  # pyrefly: ignore[bad-assignment]
+    param_dtype: types.DType = jnp.float32
     # If true, guards against "excess precision" introduced by XLA fusions in
     # the backward pass. Equivalent to --noxla_allow_excess_precision but only
     # for the input to this layer.
@@ -321,7 +322,7 @@ class RMSNormalization(types.PreservesType, types.StatelessPointwise):
     scale_init: nn.initializers.Initializer = nn.initializers.ones_init()
     sharding: types.Sharding | None = None
     reductions_in_at_least_fp32: bool = True
-    param_dtype: types.DType = jnp.float32  # pyrefly: ignore[bad-assignment]
+    param_dtype: types.DType = jnp.float32
     # If true, guards against "excess precision" introduced by XLA fusions in
     # the backward pass. Equivalent to --noxla_allow_excess_precision but only
     # for the input to this layer.
@@ -428,7 +429,7 @@ class BatchNormalization(types.PreservesType, types.StatelessPointwise):
     scale_init: nn.initializers.Initializer = nn.initializers.ones_init()
     sharding: types.Sharding | None = None
     use_fast_variance: bool = True
-    param_dtype: types.DType = jnp.float32  # pyrefly: ignore[bad-assignment]
+    param_dtype: types.DType = jnp.float32
     # If true, guards against "excess precision" introduced by XLA fusions in
     # the backward pass. Equivalent to --noxla_allow_excess_precision but only
     # for the input to this layer.
@@ -662,7 +663,7 @@ class GroupNormalization(types.PreservesType, types.StatelessPointwise):
     bias_init: nn.initializers.Initializer = nn.initializers.zeros_init()
     scale_init: nn.initializers.Initializer = nn.initializers.ones_init()
     sharding: types.Sharding | None = None
-    param_dtype: types.DType = jnp.float32  # pyrefly: ignore[bad-assignment]
+    param_dtype: types.DType = jnp.float32
     # If true, guards against "excess precision" introduced by XLA fusions in
     # the backward pass. Equivalent to --noxla_allow_excess_precision but only
     # for the input to this layer.
@@ -955,10 +956,11 @@ class WeightNormalization(nn.Module):
   """Base class for weight normalization."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(abc.ABC):
     """Base config for WeightNormalization."""
 
-    def make(self) -> 'WeightNormalization':  # pyrefly: ignore[bad-override]
+    @abc.abstractmethod
+    def make(self) -> 'WeightNormalization':
       raise NotImplementedError()
 
   @nn.compact
@@ -977,7 +979,7 @@ class L2WeightNormalization(WeightNormalization):
     scale_init: nn.initializers.Initializer = nn.initializers.ones_init()
     sharding: types.Sharding | None = None
     reductions_in_at_least_fp32: bool = False
-    param_dtype: types.DType = jnp.float32  # pyrefly: ignore[bad-assignment]
+    param_dtype: types.DType = jnp.float32
     name: str | None = None
 
     def make(self) -> 'L2WeightNormalization':
@@ -1024,7 +1026,7 @@ class SpectralWeightNormalization(WeightNormalization):
     u_init: nn.initializers.Initializer = nn.initializers.normal()
     epsilon: float = 1e-12
     reductions_in_at_least_fp32: bool = False
-    param_dtype: types.DType = jnp.float32  # pyrefly: ignore[bad-assignment]
+    param_dtype: types.DType = jnp.float32
     error_on_non_matrix: bool = False
     collection_name: str = 'batch_stats'
     name: str | None = None
@@ -1100,14 +1102,16 @@ class SpectralWeightNormalization(WeightNormalization):
     )
 
     # Power iteration for the weight's singular value.
+    v0 = None
     for _ in range(self.config.n_power_iteration):
       v0 = _l2_normalize(
           jnp.matmul(u0, value.transpose([1, 0])),
       )
       u0 = _l2_normalize(jnp.matmul(v0, value))
+    assert v0 is not None
 
     u0 = jax.lax.stop_gradient(u0)
-    v0 = jax.lax.stop_gradient(v0)  # pyrefly: ignore[unbound-name]
+    v0 = jax.lax.stop_gradient(v0)
 
     sigma = jnp.matmul(jnp.matmul(v0, value), jnp.transpose(u0))[0, 0]
 

@@ -14,6 +14,7 @@
 """Combinator tests."""
 
 import dataclasses
+import fractions
 
 from absl.testing import parameterized
 import chex
@@ -53,6 +54,55 @@ class SerialTest(test_utils.SequenceLayerTest):
     self.assertEqual(l.get_output_shape(x.channel_shape), (1,))
     self.verify_contract(l, x, training=False)
     self.assertEmpty(jax.tree_util.tree_leaves(l.variables))
+
+  @parameterized.named_parameters(
+      (
+          'upsample_then_downsample',
+          [simple.Upsample1D.Config(2), simple.Downsample1D.Config(3)],
+          3,
+          fractions.Fraction(2, 3),
+      ),
+      (
+          'upsample_then_two_downsamples',
+          [
+              simple.Upsample1D.Config(3),
+              simple.Downsample1D.Config(2),
+              simple.Downsample1D.Config(3),
+          ],
+          2,
+          fractions.Fraction(1, 2),
+      ),
+      (
+          'downsample_upsample_downsample',
+          [
+              simple.Downsample1D.Config(2),
+              simple.Upsample1D.Config(3),
+              simple.Downsample1D.Config(4),
+          ],
+          8,
+          fractions.Fraction(3, 8),
+      ),
+      (
+          'rate_one_with_internal_downsampling',
+          [simple.Downsample1D.Config(3), simple.Upsample1D.Config(3)],
+          3,
+          fractions.Fraction(1),
+      ),
+  )
+  def test_block_size(
+      self,
+      layer_configs,
+      expected_block_size: int,
+      expected_output_ratio: fractions.Fraction,
+  ):
+    key = jax.random.PRNGKey(1234)
+    l = combinators.Serial.Config(layer_configs).make()
+    x = test_utils.random_sequence(2, 2 * expected_block_size + 1, 3)
+    l = self.init_and_bind_layer(key, l, x)
+
+    self.assertEqual(l.block_size, expected_block_size)
+    self.assertEqual(l.output_ratio, expected_output_ratio)
+    self.verify_contract(l, x, training=False)
 
   def test_serial(self):
     key = jax.random.PRNGKey(1234)
@@ -144,7 +194,7 @@ class SerialTest(test_utils.SequenceLayerTest):
             strides=2,
             padding='causal',
         ).make()
-        self.layers = [self.conv1, self.conv2, self.conv3]  # pyrefly: ignore[bad-assignment]
+        self.layers = (self.conv1, self.conv2, self.conv3)
 
     l = SerialModule(name='serial')
     batch_size, channels = 2, 1
@@ -258,7 +308,7 @@ class SerialTest(test_utils.SequenceLayerTest):
     key = jax.random.PRNGKey(1234)
     l = combinators.Serial.Config([
         dense.DenseShaped.Config([7, 11]),
-        simple.Cast.Config(jnp.float16),  # pyrefly: ignore[bad-argument-type]
+        simple.Cast.Config(jnp.float16),
     ]).make()
 
     x = test_utils.random_sequence(2, 3, 5)
@@ -837,7 +887,7 @@ class ResidualTest(test_utils.SequenceLayerTest):
       class Config(combinators.Residual.Config):
 
         def make(self):
-          return ResidualFunction(self)  # pyrefly: ignore[bad-argument-type, missing-argument]
+          return ResidualFunction(self)
 
       def residual_function(
           self, y_body: types.Sequence, y_shortcut: types.Sequence
@@ -990,11 +1040,11 @@ class ResidualTest(test_utils.SequenceLayerTest):
     l = combinators.Residual.Config(
         [
             dense.DenseShaped.Config([7, 11]),
-            simple.Cast.Config(jnp.float16),  # pyrefly: ignore[bad-argument-type]
+            simple.Cast.Config(jnp.float16),
         ],
         shortcut_layers=[
             dense.DenseShaped.Config([7, 11]),
-            simple.Cast.Config(jnp.float16),  # pyrefly: ignore[bad-argument-type]
+            simple.Cast.Config(jnp.float16),
         ],
     ).make()
 
@@ -1297,11 +1347,11 @@ class BidirectionalTest(test_utils.SequenceLayerTest):
     l = combinators.Bidirectional.Config(
         forward=combinators.Serial.Config([
             dense.DenseShaped.Config([7, 11]),
-            simple.Cast.Config(jnp.float16),  # pyrefly: ignore[bad-argument-type]
+            simple.Cast.Config(jnp.float16),
         ]),
         backward=combinators.Serial.Config([
             dense.DenseShaped.Config([7, 11]),
-            simple.Cast.Config(jnp.float16),  # pyrefly: ignore[bad-argument-type]
+            simple.Cast.Config(jnp.float16),
         ]),
     ).make()
 
@@ -1480,6 +1530,126 @@ class RepeatTest(test_utils.SequenceLayerTest, parameterized.TestCase):
     serial = combinators.Serial.Config([child] * num_repeats).make().bind({})
     self.assertEqual(repeat.input_latency, serial.input_latency)
     self.assertEqual(repeat.output_latency, serial.output_latency)
+
+  @parameterized.named_parameters(
+      ('unit_block_size_rate_one', simple.Identity.Config(), (1, 1, 1)),
+      (
+          'rate_one_downsample_then_upsample',
+          combinators.Serial.Config(
+              [simple.Downsample1D.Config(3), simple.Upsample1D.Config(3)]
+          ),
+          (3, 3, 3),
+      ),
+      (
+          'rate_one_upsample_then_downsample',
+          combinators.Serial.Config(
+              [simple.Upsample1D.Config(3), simple.Downsample1D.Config(3)]
+          ),
+          (1, 1, 1),
+      ),
+      ('downsample_rate_2', simple.Downsample1D.Config(2), (2, 4, 8)),
+      ('downsample_rate_3', simple.Downsample1D.Config(3), (3, 9, 27)),
+      ('upsample_rate_2', simple.Upsample1D.Config(2), (1, 1, 1)),
+      (
+          'upsample_with_block_size_2',
+          combinators.Serial.Config(
+              [simple.Downsample1D.Config(2), simple.Upsample1D.Config(4)]
+          ),
+          (2, 2, 2),
+      ),
+      (
+          'fractional_downsampling_2_over_3',
+          combinators.Serial.Config(
+              [simple.Upsample1D.Config(2), simple.Downsample1D.Config(3)]
+          ),
+          (3, 9, 27),
+      ),
+      (
+          'fractional_upsampling_3_over_2',
+          combinators.Serial.Config(
+              [simple.Upsample1D.Config(3), simple.Downsample1D.Config(2)]
+          ),
+          (2, 4, 8),
+      ),
+      (
+          'non_steppable_fractional_ratio',
+          combinators.Bidirectional.Config(
+              forward=combinators.Serial.Config(
+                  [simple.Upsample1D.Config(2), simple.Downsample1D.Config(3)]
+              ),
+              backward=combinators.Serial.Config(
+                  [simple.Upsample1D.Config(2), simple.Downsample1D.Config(3)]
+              ),
+          ),
+          (1, 3, 9),
+      ),
+  )
+  def test_block_size_matches_serial(
+      self,
+      child: types.SequenceLayerConfig,
+      expected_block_sizes: tuple[int, ...],
+  ):
+    for num_repeats, expected_block_size in enumerate(
+        expected_block_sizes, start=1
+    ):
+      with self.subTest(num_repeats=num_repeats):
+        repeat = (
+            combinators.Repeat.Config(child, num_repeats=num_repeats)
+            .make()
+            .bind({})
+        )
+        serial = (
+            combinators.Serial.Config([child] * num_repeats).make().bind({})
+        )
+        self.assertEqual(repeat.block_size, expected_block_size)
+        self.assertEqual(repeat.block_size, serial.block_size)
+        self.assertEqual(repeat.output_ratio, serial.output_ratio)
+
+  @parameterized.product(
+      num_repeats=(1, 2, 3),
+      unroll_step=(False, True),
+  )
+  def test_non_unit_block_size(self, num_repeats: int, unroll_step: bool):
+    key = jax.random.PRNGKey(1234)
+    l = combinators.Repeat.Config(
+        combinators.Serial.Config(
+            [
+                convolution.Conv1D.Config(
+                    5,
+                    kernel_size=3,
+                    strides=3,
+                    padding='causal',
+                    bias_init=nn.initializers.normal(),
+                    name='conv',
+                ),
+                simple.Upsample1D.Config(3),
+            ],
+            name='serial',
+        ),
+        num_repeats=num_repeats,
+        unroll_step=unroll_step,
+        name='repeat',
+    ).make()
+
+    x = test_utils.random_sequence(2, 24, 5)
+    l = self.init_and_bind_layer(key, l, x)
+
+    self.assertEqual(l.block_size, 3)
+    self.assertEqual(l.output_ratio, 1)
+    self.assertTrue(l.supports_step)
+
+    y = self.verify_contract(l, x, training=False)
+
+    variables = flax.core.meta.unbox(l.variables)
+    child = l.config.layer.make()
+    y_manual = x
+    child_params = {'params': variables['params']['serial']}
+    for i in range(num_repeats):
+      vars_i = jax.tree_util.tree_map(lambda v: v[i], child_params)  # pylint: disable=cell-var-from-loop
+      y_manual = child.apply(
+          vars_i, y_manual, training=False, method=child.layer
+      )
+    self.assertSequencesClose(y, y_manual.mask_invalid())
 
   def test_dot_product_self_attention(self):
     key = jax.random.PRNGKey(1234)
@@ -1844,7 +2014,8 @@ class RepeatTest(test_utils.SequenceLayerTest, parameterized.TestCase):
           vars_i, y_manual, training=False, method=child.layer
       )
 
-    self.assertSequencesClose(y, y_manual.mask_invalid())  # pyrefly: ignore[missing-attribute]
+    assert isinstance(y_manual, types.Sequence)
+    self.assertSequencesClose(y, y_manual.mask_invalid())
 
   @parameterized.product(
       unroll_layer=(True, False),

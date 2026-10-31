@@ -49,13 +49,13 @@ class GmmAttention(types.PreservesType, types.Emitting):
     # Precision config to use for einsums.
     precision: nn.linear.PrecisionLike = None
     # Kernel initializer for the hidden layer.
-    hidden_kernel_init: nn.initializers.Initializer | None = (
+    hidden_kernel_init: nn.initializers.Initializer = (
         nn.linear.default_kernel_init
     )
     # Sharding configuration for the hidden layer.
     hidden_kernel_sharding: types.Sharding | None = None
     # Kernel initializer for the output layer.
-    output_kernel_init: nn.initializers.Initializer | None = (
+    output_kernel_init: nn.initializers.Initializer = (
         nn.linear.default_kernel_init
     )
     # Whether to learn a bias in the output layer.
@@ -87,7 +87,7 @@ class GmmAttention(types.PreservesType, types.Emitting):
         self.config.source_name,
         self.config.num_heads,
         self.config.units_per_head,
-        self.name,  # pyrefly: ignore[bad-argument-type]
+        self.name,
     )
     if self.config.num_components <= 0:
       raise ValueError(
@@ -101,7 +101,7 @@ class GmmAttention(types.PreservesType, types.Emitting):
         output_shape=(self.config.num_heads, self.config.units_per_head),
         precision=self.config.precision,
         kernel_init=utils.shard_initializer(
-            self.config.hidden_kernel_init,  # pyrefly: ignore[bad-argument-type]
+            self.config.hidden_kernel_init,
             self.config.hidden_kernel_sharding,
             projectable=True,
             axes_types=(meta.AxisType.FANIN, None, None),
@@ -117,7 +117,7 @@ class GmmAttention(types.PreservesType, types.Emitting):
         precision=self.config.precision,
         bias_axes='ncl' if self.config.output_use_bias else None,
         kernel_init=utils.shard_initializer(
-            self.config.output_kernel_init,  # pyrefly: ignore[bad-argument-type]
+            self.config.output_kernel_init,
             self.config.output_kernel_sharding,
             projectable=True,
             axes_types=(None, meta.AxisType.FANIN, None, meta.AxisType.STACKED),
@@ -176,7 +176,7 @@ class GmmAttention(types.PreservesType, types.Emitting):
           'GmmAttention requires rank 3 input got:'
           f' {(None, None) + tuple(input_shape)}'
       )
-    source = common.get_source(self, self.config.source_name, constants)  # pyrefly: ignore[bad-argument-type]
+    source = common.get_source(self, self.config.source_name, constants)
     # Unlike other multi-headed attention classes in this file,
     # get_output_shape()[1] is the number of source channels (rather than
     # units_per_head) because GmmAttention does not perform a values projection.
@@ -207,7 +207,7 @@ class GmmAttention(types.PreservesType, types.Emitting):
       )
       return context_vector, attention_weights
 
-    source = common.get_source(self, self.config.source_name, constants)  # pyrefly: ignore[bad-argument-type]
+    source = common.get_source(self, self.config.source_name, constants)
     # Compute in parallel, since either not monotonic, or num_timesteps=1.
     context_vector, _, attention_weights = self.attention(
         source=source,
@@ -225,7 +225,7 @@ class GmmAttention(types.PreservesType, types.Emitting):
       *,
       constants: types.Constants | None = None,
   ) -> tuple[types.Sequence, types.State, types.Emits]:
-    source = common.get_source(self, self.config.source_name, constants)  # pyrefly: ignore[bad-argument-type]
+    source = common.get_source(self, self.config.source_name, constants)
     if self.config.monotonic and x.shape[1] != 1:
       # step_by_step_static return types already match those of this function:
       # Sequence(context_vector), State(new_position), Emits(attention_weights).
@@ -387,31 +387,31 @@ class GmmAttention(types.PreservesType, types.Emitting):
     # [b, query_time, num_heads, num_components].
     utils.assert_is_compatible_with(
         priors.shape,
-        [None, None, self.config.num_heads, self.config.num_components],  # pyrefly: ignore[bad-argument-type]
+        [None, None, self.config.num_heads, self.config.num_components],
     )
     utils.assert_is_compatible_with(
         position_offset.shape,
-        [None, None, self.config.num_heads, self.config.num_components],  # pyrefly: ignore[bad-argument-type]
+        [None, None, self.config.num_heads, self.config.num_components],
     )
     utils.assert_is_compatible_with(
         variances.shape,
-        [None, None, self.config.num_heads, self.config.num_components],  # pyrefly: ignore[bad-argument-type]
+        [None, None, self.config.num_heads, self.config.num_components],
     )
     # prev_position is [b, 1, num_heads, num_components].
     if self.config.monotonic:
       utils.assert_is_compatible_with(
           prev_position.shape,
-          [None, 1, self.config.num_heads, self.config.num_components],  # pyrefly: ignore[bad-argument-type]
+          [None, 1, self.config.num_heads, self.config.num_components],
       )
       # If we're monotonic, then query time is always 1.
       utils.assert_is_compatible_with(
           position_offset.shape,
-          [None, 1, self.config.num_heads, self.config.num_components],  # pyrefly: ignore[bad-argument-type]
+          [None, 1, self.config.num_heads, self.config.num_components],
       )
       new_position = prev_position + position_offset
       utils.assert_is_compatible_with(
           new_position.shape,
-          [None, 1, self.config.num_heads, self.config.num_components],  # pyrefly: ignore[bad-argument-type]
+          [None, 1, self.config.num_heads, self.config.num_components],
       )
     else:
       new_position = position_offset

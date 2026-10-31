@@ -13,9 +13,10 @@
 # limitations under the License.
 """Parameter metadata."""
 
+from collections.abc import Sequence
 import enum
 import functools
-from typing import Any, Callable, Optional, Tuple, Union
+from typing import Any, Callable, cast
 
 import flax
 
@@ -38,7 +39,7 @@ Partitioned = flax.core.meta.Partitioned
 
 def with_meta(
     fn: Callable[..., Any],
-    names: Optional[Tuple[Union[Tuple[str, ...], str, None], ...]] = None,
+    names: Sequence[Any] | None = None,
     **kwargs,
 ) -> Callable[..., flax.core.meta.Partitioned]:
   """Wraps the function to return a Partitioned value with extra metadata."""
@@ -46,11 +47,13 @@ def with_meta(
   # Extra arguments are currently ignored.
   del kwargs
 
-  names = names if names is not None else ()
+  names_tuple = cast(
+      tuple[str | None, ...], tuple(names) if names is not None else ()
+  )
 
   @functools.wraps(fn)
   def wrapper(*args, **kwargs):
     value = fn(*args, **kwargs)
-    return flax.core.meta.Partitioned(value, names)  # pyrefly: ignore[bad-argument-type]
+    return flax.core.meta.Partitioned(value, names_tuple)
 
   return wrapper

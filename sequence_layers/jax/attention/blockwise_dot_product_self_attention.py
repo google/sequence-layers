@@ -90,7 +90,7 @@ class BlockwiseDotProductSelfAttention(types.Emitting):
     # The dtype of the layer's computations.
     compute_dtype: types.DType | None = None
     # The dtype of the layer's parameters.
-    param_dtype: types.DType = jnp.float32  # pyrefly: ignore[bad-assignment]
+    param_dtype: types.DType = jnp.float32
 
     # If enabled, the name of the segment IDs in the constants. Only timesteps
     # with the same segment ID will be allowed to attend to each other.
@@ -126,7 +126,7 @@ class BlockwiseDotProductSelfAttention(types.Emitting):
 
   def setup(self) -> None:
     common.validate_heads(
-        self.config.num_heads, self.config.units_per_head, self.name  # pyrefly: ignore[bad-argument-type]
+        self.config.num_heads, self.config.units_per_head, self.name
     )
     num_kv_heads = self.config.num_kv_heads or self.config.num_heads
     self.input_projection = self.config.input_projection.make(
@@ -135,7 +135,7 @@ class BlockwiseDotProductSelfAttention(types.Emitting):
         units_per_head=self.config.units_per_head,
         use_bias=self.config.use_bias,
         precision=self.config.precision,
-        compute_dtype=self.config.compute_dtype,  # pyrefly: ignore[bad-argument-type]
+        compute_dtype=self.config.compute_dtype,
         param_dtype=self.config.param_dtype,
     )
     nn.share_scope(self, self.input_projection)

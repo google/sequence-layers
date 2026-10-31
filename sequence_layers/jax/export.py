@@ -122,11 +122,11 @@ def _jax_key_path_to_str(key_path) -> str:
 def _get_shape(
     input_shape: types.ShapeLike, unknown_batch: bool, unknown_time: bool
 ) -> tuple[int | None, ...]:
-  shape = list(input_shape)
+  shape: list[int | None] = [*input_shape]
   if unknown_batch:
-    shape[0] = None  # pyrefly: ignore[unsupported-operation]
+    shape[0] = None
   if unknown_time:
-    shape[1] = None  # pyrefly: ignore[unsupported-operation]
+    shape[1] = None
   return tuple(shape)
 
 

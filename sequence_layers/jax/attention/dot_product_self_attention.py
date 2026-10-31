@@ -105,7 +105,7 @@ class DotProductSelfAttention(types.Emitting):
     # The dtype of the layer's computations.
     compute_dtype: types.DType | None = None
     # The dtype of the layer's parameters.
-    param_dtype: types.DType = jnp.float32  # pyrefly: ignore[bad-assignment]
+    param_dtype: types.DType = jnp.float32
     # The number of sink embeddings to include in the key and value.
     # Paper: https://arxiv.org/pdf/2309.17453.pdf.
     num_sink_embeddings: int = 0
@@ -146,7 +146,7 @@ class DotProductSelfAttention(types.Emitting):
 
   def setup(self) -> None:
     common.validate_heads(
-        self.config.num_heads, self.config.units_per_head, self.name  # pyrefly: ignore[bad-argument-type]
+        self.config.num_heads, self.config.units_per_head, self.name
     )
     num_kv_heads = self.config.num_kv_heads or self.config.num_heads
     self.input_projection = self.config.input_projection.make(
@@ -155,7 +155,7 @@ class DotProductSelfAttention(types.Emitting):
         units_per_head=self.config.units_per_head,
         use_bias=self.config.use_bias,
         precision=self.config.precision,
-        compute_dtype=self.config.compute_dtype,  # pyrefly: ignore[bad-argument-type]
+        compute_dtype=self.config.compute_dtype,
         param_dtype=self.config.param_dtype,
     )
     nn.share_scope(self, self.input_projection)

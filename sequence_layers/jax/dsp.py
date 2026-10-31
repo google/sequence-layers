@@ -173,7 +173,7 @@ class Frame(types.PreservesType, types.SequenceLayer):
   @property
   def receptive_field_per_step(self) -> dict[int, types.ReceptiveField]:
     return convolution.conv_receptive_field_per_step(
-        self.config.frame_length, self.config.frame_step, 1, self.config.padding  # pyrefly: ignore[bad-argument-type]
+        self.config.frame_length, self.config.frame_step, 1, self.config.padding
     )
 
   @property
@@ -580,7 +580,7 @@ class OverlapAdd(types.PreservesType, types.SequenceLayer):
 
 def _validate_and_normalize_axis(
     axis: int,
-    input_shape: types.Shape,
+    input_shape: tuple[int | None, ...],
 ) -> int:
   """Normalizes user-provided axis and checks batch/time are not specified."""
   if axis < 0:
@@ -636,7 +636,7 @@ def _pad_or_truncate_for_fft(
       return x.apply_values(slice_in_dim, 0, required_input_length)
 
 
-def _validate(fft_length: int, padding: str):
+def _validate(fft_length: int | None, padding: str):
   if fft_length is not None and fft_length <= 0:
     raise ValueError('fft_length must be positive, got: %d' % fft_length)
   if padding not in ('center', 'right'):
@@ -682,7 +682,7 @@ class FFTBase(types.Stateless, metaclass=abc.ABCMeta):
   ) -> tuple[int, ...]:
     input_shape = list(input_shape)
     axis = _validate_and_normalize_axis(
-        self._axis, (None, None) + tuple(input_shape)  # pyrefly: ignore[bad-argument-type]
+        self._axis, (None, None) + tuple(input_shape)
     )
     axis -= 2
     input_shape[axis] = self._get_output_length(input_shape[axis])
@@ -843,13 +843,13 @@ class RFFT(FFTBase):
   ) -> types.DType:
     match input_dtype:
       case jnp.bfloat16:
-        return jnp.complex64  # pyrefly: ignore[bad-return]
+        return jnp.complex64
       case jnp.float16:
-        return jnp.complex64  # pyrefly: ignore[bad-return]
+        return jnp.complex64
       case jnp.float32:
-        return jnp.complex64  # pyrefly: ignore[bad-return]
+        return jnp.complex64
       case jnp.float64:
-        return jnp.complex128  # pyrefly: ignore[bad-return]
+        return jnp.complex128
       case _:
         raise ValueError(f'Unsupported input dtype: {input_dtype}')
 
@@ -883,7 +883,7 @@ class IRFFT(FFTBase):
     return self.config.padding
 
   def setup(self) -> None:
-    _validate(self.config.fft_length, self.config.padding)  # pyrefly: ignore[bad-argument-type]
+    _validate(self.config.fft_length, self.config.padding)
 
   @nn.nowrap
   def get_output_dtype(
@@ -894,9 +894,9 @@ class IRFFT(FFTBase):
   ) -> types.DType:
     match input_dtype:
       case jnp.complex64:
-        return jnp.float32  # pyrefly: ignore[bad-return]
+        return jnp.float32
       case jnp.complex128:
-        return jnp.float64  # pyrefly: ignore[bad-return]
+        return jnp.float64
       case _:
         raise ValueError(f'Unsupported input dtype: {input_dtype}')
 
@@ -1005,7 +1005,9 @@ class STFT(types.SequenceLayer):
     receptive_field = self.framer.receptive_field
     assert receptive_field is not None, 'Layer has no receptive field.'
     start, end = receptive_field
-    receptive_field_list = np.array(range(start, end + 1)).astype(np.int32)  # pyrefly: ignore[bad-argument-type]
+    receptive_field_list = np.array(range(int(start), int(end) + 1)).astype(
+        np.int32
+    )
 
     if self.config.fft_length < self.config.frame_length:
       if self.config.fft_padding == 'center':
@@ -1073,9 +1075,9 @@ class STFT(types.SequenceLayer):
     if self.config.output_magnitude:
       match fft_output_type:
         case jnp.complex64:
-          return jnp.float32  # pyrefly: ignore[bad-return]
+          return jnp.float32
         case jnp.complex128:
-          return jnp.float64  # pyrefly: ignore[bad-return]
+          return jnp.float64
         case _:
           raise ValueError(
               f'Unsupported FFT output dtype: {input_dtype=} {fft_output_type=}'
@@ -1418,7 +1420,7 @@ class LinearToMelSpectrogram(types.PreservesType, types.Stateless):
   config: Config
 
   @nn.nowrap
-  def get_output_shape(  # pyrefly: ignore[bad-override]
+  def get_output_shape(
       self,
       input_shape: types.ShapeLike,
       *,
@@ -1710,9 +1712,11 @@ class Window(types.PreservesShape, types.PreservesType, types.Stateless):
   ) -> types.Sequence:
 
     axis = self._get_axis(x)
+    if self.config.window_fn is None:
+      return x
 
-    window = self.config.window_fn(x.shape[axis], dtype=x.dtype)  # pyrefly: ignore[not-callable]
-    shape_broadcast = [jnp.newaxis] * x.ndim
-    shape_broadcast[axis] = slice(None, None)  # pyrefly: ignore[unsupported-operation]
+    window = self.config.window_fn(x.shape[axis], dtype=x.dtype)
+    shape_broadcast: list[None | slice] = [jnp.newaxis] * x.ndim
+    shape_broadcast[axis] = slice(None, None)
 
     return x.apply_values(lambda v: v * window[tuple(shape_broadcast)])

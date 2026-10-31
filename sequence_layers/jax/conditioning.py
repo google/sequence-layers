@@ -16,6 +16,7 @@
 import abc
 import dataclasses
 import enum
+import typing
 
 import flax.linen as nn
 import jax
@@ -56,7 +57,7 @@ def _get_conditioning(
         f'type: {type(conditioning)}: {conditioning=}'
     )
 
-  return conditioning  # pyrefly: ignore[bad-return]
+  return typing.cast(jax.Array | types.Sequence, conditioning)
 
 
 class BaseConditioning(
@@ -209,9 +210,10 @@ class BaseConditioning(
       constants: types.Constants | None = None,
   ) -> types.Shape:
     self._validate()
+    input_shape = tuple(input_shape)
     conditioning_channel_shape = self._get_conditioning_channel_shape(constants)
     projected_conditioning_shape = self._projected_condition_shape(
-        input_shape, conditioning_channel_shape  # pyrefly: ignore[bad-argument-type]
+        input_shape, conditioning_channel_shape
     )
     match self._combination:
       case (
@@ -382,7 +384,7 @@ class Conditioning(BaseConditioning):
     # The dtype to use for layer compute.
     compute_dtype: types.DType | None = None
     # The dtype to use for layer parameters.
-    param_dtype: types.DType = jnp.float32  # pyrefly: ignore[bad-assignment]
+    param_dtype: types.DType = jnp.float32
     # Initializer for the kernel.
     kernel_init: nn.initializers.Initializer = nn.linear.default_kernel_init
     # Optional sharding for the kernel. Any axes that are present in the input

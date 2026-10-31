@@ -147,7 +147,7 @@ class DotProductSelfAttentionV2Test(test_utils.SequenceLayerTest):
         l,
         x,
         training=False,
-        **test_utils.get_grad_tols(l, x, param_dtype, compute_dtype),  # pyrefly: ignore[bad-argument-type]
+        **test_utils.get_grad_tols(l, x, param_dtype, compute_dtype),
     )
 
   def test_query_key_value_network_supports_step(
@@ -523,26 +523,24 @@ class DotProductSelfAttentionV2Test(test_utils.SequenceLayerTest):
           method=layer_pos.step_with_emits,
       )
 
-    y_step_no_pos, state_no_pos, _ = layer_no_pos.apply(  # pyrefly: ignore[bad-unpacking]
-        variables_no_pos,
+    y_step_no_pos, state_no_pos, _ = layer_no_pos.bind(
+        variables_no_pos
+    ).step_with_emits(
         x_step,
         state_no_pos,
         training=False,
-        method=layer_no_pos.step_with_emits,
     )
 
-    y_step_pos, state_pos, _ = layer_pos.apply(  # pyrefly: ignore[bad-unpacking]
-        variables_pos,
+    y_step_pos, state_pos, _ = layer_pos.bind(variables_pos).step_with_emits(
         x_step,
         state_pos,
         training=False,
         constants=constants_step0,
-        method=layer_pos.step_with_emits,
     )
 
     self.assertSequencesClose(y_step_no_pos, y_step_pos)
-    self.assertIsNotNone(state_no_pos[1])  # pyrefly: ignore[bad-index]
-    self.assertIsNone(state_pos[1])  # pyrefly: ignore[bad-index]
+    self.assertIsNotNone(state_no_pos[1])
+    self.assertIsNone(state_pos[1])
 
 
 if __name__ == '__main__':

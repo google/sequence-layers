@@ -99,7 +99,7 @@ class MultiSourceDotProductAttention(types.Emitting):
     # The dtype of the layer's computations.
     compute_dtype: types.DType | None = None
     # The dtype of the layer's parameters.
-    param_dtype: types.DType = jnp.float32  # pyrefly: ignore[bad-assignment]
+    param_dtype: types.DType = jnp.float32
     # If True, when training in mixed precision (e.g. query and keys in
     # bfloat16), sets logits einsum `preferred_element_dtype` to float32 to
     # accumulate the logits in float32 instead of simply upcasting the output of
@@ -132,7 +132,7 @@ class MultiSourceDotProductAttention(types.Emitting):
         'unused',
         self.config.num_heads,
         self.config.units_per_head,
-        self.name,  # pyrefly: ignore[bad-argument-type]
+        self.name,
     )
     if (
         self.config.attention_logits_soft_cap
@@ -163,7 +163,7 @@ class MultiSourceDotProductAttention(types.Emitting):
               units_per_head=self.config.units_per_head,
               use_bias=self.config.use_bias,
               precision=self.config.precision,
-              compute_dtype=self.config.compute_dtype,  # pyrefly: ignore[bad-argument-type]
+              compute_dtype=self.config.compute_dtype,
               param_dtype=self.config.param_dtype,
               # Not possible for cross attention.
               allow_combined_qkv=False,
@@ -178,7 +178,7 @@ class MultiSourceDotProductAttention(types.Emitting):
         units_per_head=self.config.units_per_head,
         use_bias=self.config.use_bias,
         precision=self.config.precision,
-        compute_dtype=self.config.compute_dtype,  # pyrefly: ignore[bad-argument-type]
+        compute_dtype=self.config.compute_dtype,
         param_dtype=self.config.param_dtype,
         # Not possible for cross attention.
         allow_combined_qkv=False,
@@ -243,7 +243,7 @@ class MultiSourceDotProductAttention(types.Emitting):
       self, constants: types.Constants | None
   ) -> types.Sequence:
     return common.get_source(
-        self, self.config.query_positions_name, constants, required_rank=2  # pyrefly: ignore[bad-argument-type]
+        self, self.config.query_positions_name, constants, required_rank=2
     )
 
   @jt.typed
@@ -304,7 +304,7 @@ class MultiSourceDotProductAttention(types.Emitting):
 
     if not self.config.use_separate_kv_projections:
       source_channel_shapes = {
-          common.get_source(self, source_name, constants).channel_shape  # pyrefly: ignore[bad-argument-type]
+          common.get_source(self, source_name, constants).channel_shape
           for source_name in self._source_names
       }
 
@@ -321,7 +321,7 @@ class MultiSourceDotProductAttention(types.Emitting):
         strict=True,
     ):
       # Pre-process sources with key/value projections and networks.
-      source = common.get_source(self, source_name, constants)  # pyrefly: ignore[bad-argument-type]
+      source = common.get_source(self, source_name, constants)
       if self.config.use_separate_kv_projections:
         keys, values = self.input_projections[source_name].get_kv(source)
       else:
@@ -338,14 +338,14 @@ class MultiSourceDotProductAttention(types.Emitting):
 
       if position_name:
         positions = common.get_source(
-            self, position_name, constants, required_rank=2  # pyrefly: ignore[bad-argument-type]
+            self, position_name, constants, required_rank=2
         )
       else:
         positions = jnp.arange(keys.shape[1])[jnp.newaxis, :]
 
       if segment_ids_name:
         segment_ids = common.get_source(
-            self, segment_ids_name, constants, required_rank=2  # pyrefly: ignore[bad-argument-type]
+            self, segment_ids_name, constants, required_rank=2
         )
       else:
         segment_ids = None
@@ -492,7 +492,7 @@ class MultiSourceDotProductAttention(types.Emitting):
       query_segment_ids = common.get_source(
           self,
           self.config.query_segment_ids_name,
-          constants,  # pyrefly: ignore[bad-argument-type]
+          constants,
           required_rank=2,
       )
     else:

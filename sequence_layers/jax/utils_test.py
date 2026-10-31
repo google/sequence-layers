@@ -175,6 +175,7 @@ class StepByStepTest(test_utils.SequenceLayerTest):
     key = jax.random.PRNGKey(1234)
     l = AddCountLayer()
 
+    constants: types.Constants
     if stream_constants:
       constants = {'test': test_utils.random_sequence(2, 15)}
     else:
@@ -193,7 +194,7 @@ class StepByStepTest(test_utils.SequenceLayerTest):
     for t in range(15, 20):
       for blocks_per_step in range(1, 4):
         if stream_constants:
-          constants['test'] = test_utils.random_sequence(2, t)  # pyrefly: ignore[unsupported-operation]
+          constants['test'] = test_utils.random_sequence(2, t)
         x = test_utils.random_sequence(2, t, *channel_shape)
         y_layer, y_layer_emits = l.layer_with_emits(
             x, training=False, constants=constants
@@ -228,6 +229,7 @@ class StepByStepTest(test_utils.SequenceLayerTest):
     key = jax.random.PRNGKey(1234)
     l = AddCountLayer()
 
+    constants: types.Constants
     if stream_constants:
       constants = {'test': test_utils.random_sequence(2, 15)}
     else:
@@ -246,7 +248,7 @@ class StepByStepTest(test_utils.SequenceLayerTest):
     for t in range(15, 20):
       for blocks_per_step in range(1, 4):
         if stream_constants:
-          constants['test'] = test_utils.random_sequence(2, t)  # pyrefly: ignore[unsupported-operation]
+          constants['test'] = test_utils.random_sequence(2, t)
         x = test_utils.random_sequence(2, t, *channel_shape)
         y_layer, y_layer_emits = l.layer_with_emits(x, training=False)
         y_step, _, y_step_emits = utils.step_by_step_dynamic(
@@ -1041,14 +1043,14 @@ class ConvolutionPaddingOutputSizeTest(test_utils.SequenceLayerTest):
     for i in range(10):
       with self.subTest(f'{i}'):
         x = jnp.zeros((1, i, 1))
-        padding = utils.convolution_explicit_padding(  # pyrefly: ignore[bad-assignment]
+        explicit_padding = utils.convolution_explicit_padding(
             padding, kernel_size, stride, dilation_rate
         )
         y = jax.lax.conv_general_dilated(
             x,
             kernel,
             window_strides=[stride],
-            padding=(padding,),  # pyrefly: ignore[bad-argument-type]
+            padding=(explicit_padding,),
             lhs_dilation=[1],
             rhs_dilation=[dilation_rate],
             dimension_numbers=('NHC', 'HIO', 'NHC'),
@@ -1272,12 +1274,12 @@ class SplitDimensionTest(test_utils.SequenceLayerTest):
 class DTypeTest(test_utils.SequenceLayerTest):
 
   def test_is_floating(self):
-    self.assertTrue(utils.is_floating(jnp.bfloat16))  # pyrefly: ignore[bad-argument-type]
-    self.assertTrue(utils.is_floating(jnp.float16))  # pyrefly: ignore[bad-argument-type]
-    self.assertTrue(utils.is_floating(jnp.float32))  # pyrefly: ignore[bad-argument-type]
-    self.assertTrue(utils.is_floating(jnp.float64))  # pyrefly: ignore[bad-argument-type]
-    self.assertFalse(utils.is_floating(jnp.int32))  # pyrefly: ignore[bad-argument-type]
-    self.assertFalse(utils.is_floating(jnp.bool_))  # pyrefly: ignore[bad-argument-type]
+    self.assertTrue(utils.is_floating(jnp.bfloat16))
+    self.assertTrue(utils.is_floating(jnp.float16))
+    self.assertTrue(utils.is_floating(jnp.float32))
+    self.assertTrue(utils.is_floating(jnp.float64))
+    self.assertFalse(utils.is_floating(jnp.int32))
+    self.assertFalse(utils.is_floating(jnp.bool_))
 
     self.assertTrue(utils.is_floating(jnp.zeros((), jnp.bfloat16).dtype))
     self.assertTrue(utils.is_floating(jnp.zeros((), jnp.float16).dtype))
@@ -1287,15 +1289,15 @@ class DTypeTest(test_utils.SequenceLayerTest):
     self.assertFalse(utils.is_floating(jnp.zeros((), jnp.bool_).dtype))
 
   def test_is_integral(self):
-    self.assertFalse(utils.is_integral(jnp.bfloat16))  # pyrefly: ignore[bad-argument-type]
-    self.assertFalse(utils.is_integral(jnp.float16))  # pyrefly: ignore[bad-argument-type]
-    self.assertFalse(utils.is_integral(jnp.float32))  # pyrefly: ignore[bad-argument-type]
-    self.assertFalse(utils.is_integral(jnp.float64))  # pyrefly: ignore[bad-argument-type]
-    self.assertTrue(utils.is_integral(jnp.int8))  # pyrefly: ignore[bad-argument-type]
-    self.assertTrue(utils.is_integral(jnp.int16))  # pyrefly: ignore[bad-argument-type]
-    self.assertTrue(utils.is_integral(jnp.int32))  # pyrefly: ignore[bad-argument-type]
-    self.assertTrue(utils.is_integral(jnp.int64))  # pyrefly: ignore[bad-argument-type]
-    self.assertFalse(utils.is_integral(jnp.bool_))  # pyrefly: ignore[bad-argument-type]
+    self.assertFalse(utils.is_integral(jnp.bfloat16))
+    self.assertFalse(utils.is_integral(jnp.float16))
+    self.assertFalse(utils.is_integral(jnp.float32))
+    self.assertFalse(utils.is_integral(jnp.float64))
+    self.assertTrue(utils.is_integral(jnp.int8))
+    self.assertTrue(utils.is_integral(jnp.int16))
+    self.assertTrue(utils.is_integral(jnp.int32))
+    self.assertTrue(utils.is_integral(jnp.int64))
+    self.assertFalse(utils.is_integral(jnp.bool_))
 
     self.assertFalse(utils.is_integral(jnp.zeros((), jnp.bfloat16).dtype))
     self.assertFalse(utils.is_integral(jnp.zeros((), jnp.float16).dtype))
@@ -1340,7 +1342,7 @@ class GetConstantTest(test_utils.SequenceLayerTest):
     constants = {'foo': foo}
     self.assertAllEqual(
         utils.get_constant_array(
-            layer, constants, 'foo', (2, 3, 5), jnp.float32  # pyrefly: ignore[bad-argument-type]
+            layer, constants, 'foo', (2, 3, 5), jnp.float32
         ),
         foo,
     )
@@ -1355,7 +1357,7 @@ class GetConstantTest(test_utils.SequenceLayerTest):
             constants,
             'foo_seq',
             (2, 3, 5),
-            jnp.float32,  # pyrefly: ignore[bad-argument-type]
+            jnp.float32,
             unpack_sequence=True,
         ),
         foo_seq.values,
@@ -1367,7 +1369,7 @@ class GetConstantTest(test_utils.SequenceLayerTest):
     constants = {'foo_seq': foo_seq}
     self.assertSequencesEqual(
         utils.get_constant_sequence(
-            layer, constants, 'foo_seq', (2, 3, 5), jnp.float32  # pyrefly: ignore[bad-argument-type]
+            layer, constants, 'foo_seq', (2, 3, 5), jnp.float32
         ),
         foo_seq,
     )
@@ -1380,13 +1382,13 @@ class GetConstantTest(test_utils.SequenceLayerTest):
     constants = {'foo': foo, 'foo_seq': foo_seq}
     self.assertIsInstance(
         utils.get_constant_array(
-            layer, constants, 'foo', (2, 3, 5), jnp.float32  # pyrefly: ignore[bad-argument-type]
+            layer, constants, 'foo', (2, 3, 5), jnp.float32
         ),
         jax.Array,
     )
     self.assertIsInstance(
         utils.get_constant_sequence(
-            layer, constants, 'foo_seq', (2, 3, 5), jnp.float32  # pyrefly: ignore[bad-argument-type]
+            layer, constants, 'foo_seq', (2, 3, 5), jnp.float32
         ),
         types.Sequence,
     )
@@ -1407,10 +1409,10 @@ class GetConstantTest(test_utils.SequenceLayerTest):
       utils.get_constant_sequence(layer, constants, 'foo_seq', (2, 3, 6), None)
 
     with self.assertRaises(ValueError):
-      utils.get_constant_array(layer, constants, 'foo', (2, 3, 5), jnp.int32)  # pyrefly: ignore[bad-argument-type]
+      utils.get_constant_array(layer, constants, 'foo', (2, 3, 5), jnp.int32)
     with self.assertRaises(ValueError):
       utils.get_constant_sequence(
-          layer, constants, 'foo_seq', (2, 3, 5), jnp.int32  # pyrefly: ignore[bad-argument-type]
+          layer, constants, 'foo_seq', (2, 3, 5), jnp.int32
       )
 
 
@@ -1715,12 +1717,12 @@ class ReceptiveFieldUtilsTest(test_utils.SequenceLayerTest):
       layer_prev: _MockSequenceLayer,
       expected_rf_dict: dict[int, types.ReceptiveField | None],
   ):
-    layer_prev = typing.cast(types.SequenceLayer, layer_prev)  # pyrefly: ignore[bad-assignment]
+    prev_layer = typing.cast(types.SequenceLayer, layer_prev)
     self.assertEqual(
         utils.propagate_receptive_field_to_prev_layer(
             layer_rf_per_step_next,
-            layer_prev.receptive_field_per_step,  # pyrefly: ignore[bad-argument-type]
-            layer_prev.output_ratio,  # pyrefly: ignore[bad-argument-type]
+            prev_layer.receptive_field_per_step,
+            prev_layer.output_ratio,
         ),
         expected_rf_dict,
     )
@@ -1766,9 +1768,9 @@ class ReceptiveFieldUtilsTest(test_utils.SequenceLayerTest):
       layers: list[_MockSequenceLayer],
       expected_rf_dict: dict[int, types.ReceptiveField | None],
   ):
-    layers = [typing.cast(types.SequenceLayer, layer) for layer in layers]  # pyrefly: ignore[bad-assignment]
+    seq_layers = [typing.cast(types.SequenceLayer, layer) for layer in layers]
     self.assertEqual(
-        utils.receptive_field_per_step_of_serial_layers(layers),  # pyrefly: ignore[bad-argument-type]
+        utils.receptive_field_per_step_of_serial_layers(seq_layers),
         expected_rf_dict,
     )
 

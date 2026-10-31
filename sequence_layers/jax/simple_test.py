@@ -348,17 +348,20 @@ class GatedUnitTest(test_utils.SequenceLayerTest):
 
   @parameterized.parameters(
       itertools.product(
-          (simple.GatedUnit.Config(None, None),  # Bilinear
-           simple.GatedUnit.Config(None, jax.nn.swish),  # SwiGLU  # pyrefly: ignore[bad-argument-type]
-           simple.GatedUnit.Config(None, jax.nn.gelu),  # GeGLU  # pyrefly: ignore[bad-argument-type]
-           simple.GatedUnit.Config(lambda x: x, None),  # Bilinear
-           simple.GatedUnit.Config(jax.nn.swish, jax.nn.tanh),  # pyrefly: ignore[bad-argument-type]
-           simple.GatedTanhUnit.Config(),
-           simple.GatedTanhUnit.Config(in_at_least_fp32=True),
-           simple.GatedLinearUnit.Config(),
-           simple.GatedLinearUnit.Config(in_at_least_fp32=True)),
-          ((2, 13, 6), (2, 13, 5, 10)))
-      )  # pyformat: disable
+          (
+              simple.GatedUnit.Config(None, None),  # Bilinear
+              simple.GatedUnit.Config(None, jax.nn.swish),  # SwiGLU
+              simple.GatedUnit.Config(None, jax.nn.gelu),  # GeGLU
+              simple.GatedUnit.Config(lambda x: x, None),  # Bilinear
+              simple.GatedUnit.Config(jax.nn.swish, jax.nn.tanh),
+              simple.GatedTanhUnit.Config(),
+              simple.GatedTanhUnit.Config(in_at_least_fp32=True),
+              simple.GatedLinearUnit.Config(),
+              simple.GatedLinearUnit.Config(in_at_least_fp32=True),
+          ),
+          ((2, 13, 6), (2, 13, 5, 10)),
+      )
+  )  # pyformat: disable
   def test_gated_activation(self, layer_config, shape):
     key = jax.random.PRNGKey(1234)
     x = test_utils.random_sequence(*shape)
@@ -404,28 +407,28 @@ class DropoutTest(test_utils.SequenceLayerTest):
         rate=0.0, rng_collection='foo', name='dropout'
     ).make()
     x = test_utils.random_sequence(2, 13, 5, random_mask=True)
-    y = l.apply({}, x, training=True, rngs={'foo': jax.random.key(1)})
-    self.assertSequencesEqual(y, x)  # pyrefly: ignore[bad-argument-type]
+    y = l.bind({}, rngs={'foo': jax.random.key(1)}).layer(x, training=True)
+    self.assertSequencesEqual(y, x)
 
   def test_rate_one(self):
     l = simple.Dropout.Config(
         rate=1.0, rng_collection='foo', name='dropout'
     ).make()
     x = test_utils.random_sequence(2, 13, 5, random_mask=True)
-    y = l.apply({}, x, training=True, rngs={'foo': jax.random.key(1)})
-    self.assertAllEqual(y.values, jnp.zeros_like(x.values))  # pyrefly: ignore[missing-attribute]
+    y = l.bind({}, rngs={'foo': jax.random.key(1)}).layer(x, training=True)
+    self.assertAllEqual(y.values, jnp.zeros_like(x.values))
 
   def test_broadcast_dims(self):
     l = simple.Dropout.Config(
         rate=0.5, broadcast_dims=(0,), rng_collection='foo', name='dropout'
     ).make()
     x = types.Sequence(jnp.ones((2, 13, 5)), jnp.ones((2, 13), dtype=jnp.bool_))
-    y = l.apply({}, x, training=True, rngs={'foo': jax.random.key(1)})
+    y = l.bind({}, rngs={'foo': jax.random.key(1)}).layer(x, training=True)
 
     # Variance should be zero if same dropout mask is applied to all batch
     # items.
     chex.assert_trees_all_equal(
-        jnp.var(y.values, axis=0), jnp.zeros_like(y.values[0])  # pyrefly: ignore[missing-attribute]
+        jnp.var(y.values, axis=0), jnp.zeros_like(y.values[0])
     )
 
   def test_integer_input(self):
@@ -433,8 +436,8 @@ class DropoutTest(test_utils.SequenceLayerTest):
         rate=0.5, broadcast_dims=(0,), rng_collection='foo', name='dropout'
     ).make()
     x = types.Sequence.from_values(jnp.ones((2, 13, 5), jnp.int32))
-    y = l.apply({}, x, training=True, rngs={'foo': jax.random.key(1)})
-    self.assertTrue(jnp.all(jnp.logical_or(y.values == 1, y.values == 0)))  # pyrefly: ignore[missing-attribute]
+    y = l.bind({}, rngs={'foo': jax.random.key(1)}).layer(x, training=True)
+    self.assertTrue(jnp.all(jnp.logical_or(y.values == 1, y.values == 0)))
 
 
 class AddNoiseTest(test_utils.SequenceLayerTest):
@@ -485,13 +488,13 @@ class AddNoiseTest(test_utils.SequenceLayerTest):
     l = self.init_and_bind_layer(key, l, x)
 
     # Noise should be applied when training=True.
-    y = l.apply({}, x, training=True, rngs={l.config.rng_collection: key})
+    y = l.bind({}, rngs={l.config.rng_collection: key}).layer(x, training=True)
     y_expected = x.apply_values(lambda v: v + 1.0).mask_invalid()
-    self.assertSequencesClose(y, y_expected)  # pyrefly: ignore[bad-argument-type]
+    self.assertSequencesClose(y, y_expected)
 
     # Noise should not be applied when training=False.
-    y = l.apply({}, x, training=False)
-    self.assertSequencesEqual(y, x)  # pyrefly: ignore[bad-argument-type]
+    y = l.bind({}).layer(x, training=False)
+    self.assertSequencesEqual(y, x)
 
   def test_noise_always(self):
     key = jax.random.PRNGKey(1234)
@@ -506,12 +509,12 @@ class AddNoiseTest(test_utils.SequenceLayerTest):
     y_expected = x.apply_values(lambda v: v + 1.0).mask_invalid()
 
     # Noise should be applied when training=True.
-    y = l.apply({}, x, training=True, rngs={l.config.rng_collection: key})
-    self.assertSequencesClose(y, y_expected)  # pyrefly: ignore[bad-argument-type]
+    y = l.bind({}, rngs={l.config.rng_collection: key}).layer(x, training=True)
+    self.assertSequencesClose(y, y_expected)
 
     # Noise should also be applied when training=False.
-    y = l.apply({}, x, training=False, rngs={l.config.rng_collection: key})
-    self.assertSequencesClose(y, y_expected)  # pyrefly: ignore[bad-argument-type]
+    y = l.bind({}, rngs={l.config.rng_collection: key}).layer(x, training=False)
+    self.assertSequencesClose(y, y_expected)
 
 
 class SliceTest(test_utils.SequenceLayerTest):
@@ -774,12 +777,17 @@ class SwapAxesTest(test_utils.SequenceLayerTest):
   def test_swapaxes(self, input_shape, axis1, axis2, output_shape):
     key = jax.random.PRNGKey(1234)
     x = test_utils.random_sequence(*input_shape)
-    l = simple.SwapAxes.Config(axis1, axis2, name='swapaxes').make()
+    cfg = simple.SwapAxes.Config(axis1, axis2, name='swapaxes')
+    l = cfg.make()
     l = self.init_and_bind_layer(key, l, x)
 
+    self.assertEqual(l.config, cfg)
     self.assertEqual(l.block_size, 1)
     self.assertEqual(l.output_ratio, 1)
     self.assertEqual(l.get_output_shape_for_sequence(x), output_shape)
+    self.assertEqual(
+        l.config.make().bind({}).get_output_shape_for_sequence(x), output_shape
+    )
     self.assertEqual(l.name, 'swapaxes')
 
     y = self.verify_contract(l, x, training=False)
@@ -1151,8 +1159,8 @@ class StopGradientTest(test_utils.SequenceLayerTest):
 
     def loss_fn(x_values):
       seq = types.Sequence(x_values, x.mask)
-      out = l.apply(variables, seq, training=False)
-      return jnp.sum(out.values)  # pyrefly: ignore[missing-attribute]
+      out = l.bind(variables).layer(seq, training=False)
+      return jnp.sum(out.values)
 
     grad = jax.grad(loss_fn)(x.values)
     # Gradients should be zero because of stop_gradient.
@@ -1196,7 +1204,7 @@ def embedding_layer_from_weights(
     weights: jax.Array,
     query: jax.Array,
     compute_dtype: types.DType | None = None,
-    param_dtype: types.DType = jnp.float32,  # pyrefly: ignore[bad-function-definition]
+    param_dtype: types.DType = jnp.float32,
 ) -> simple.Embedding:
   num_embeddings, dimension = weights.shape
   key = jax.random.PRNGKey(1234)
@@ -1351,7 +1359,7 @@ class EmbeddingTest(test_utils.SequenceLayerTest):
     )
 
     layer = embedding_layer_from_weights(
-        embeddings, query, compute_dtype=None, param_dtype=default_dtype  # pyrefly: ignore[bad-argument-type]
+        embeddings, query, compute_dtype=None, param_dtype=default_dtype
     )
 
     outputs = layer.attend(
@@ -1411,8 +1419,8 @@ class EmbeddingTransposeTest(test_utils.SequenceLayerTest):
     embedding = embedding_layer_from_weights(
         embeddings,
         jnp.zeros((batch_size, 1), dtype=jnp.int32),
-        compute_dtype=default_dtype,  # pyrefly: ignore[bad-argument-type]
-        param_dtype=default_dtype,  # pyrefly: ignore[bad-argument-type]
+        compute_dtype=default_dtype,
+        param_dtype=default_dtype,
     )
 
     layer = simple.EmbeddingTranspose.Config(
@@ -1429,7 +1437,7 @@ class EmbeddingTransposeTest(test_utils.SequenceLayerTest):
         layer,
         inputs,
         training=False,
-        **test_utils.get_grad_tols(layer, inputs, param_dtype, compute_dtype),  # pyrefly: ignore[bad-argument-type]
+        **test_utils.get_grad_tols(layer, inputs, param_dtype, compute_dtype),
     )
 
     with self.subTest('config'):
@@ -1542,7 +1550,7 @@ class AffineTest(test_utils.SequenceLayerTest):
               use_bias=True,
               scale_init=nn.initializers.constant(0.1),
               bias_init=nn.initializers.constant(0.5),
-              param_dtype=jnp.float32,  # pyrefly: ignore[bad-argument-type]
+              param_dtype=jnp.float32,
           )
       ),
       (
@@ -1551,7 +1559,7 @@ class AffineTest(test_utils.SequenceLayerTest):
               use_bias=True,
               scale_init=nn.initializers.constant(0.1 + 0.2j),
               bias_init=nn.initializers.constant(0.5 - 0.1j),
-              param_dtype=jnp.complex64,  # pyrefly: ignore[bad-argument-type]
+              param_dtype=jnp.complex64,
           )
       ),
       (
@@ -1559,7 +1567,7 @@ class AffineTest(test_utils.SequenceLayerTest):
               use_scale=True,
               use_bias=False,
               scale_init=nn.initializers.constant(0.1 + 0.2j),
-              param_dtype=jnp.complex64,  # pyrefly: ignore[bad-argument-type]
+              param_dtype=jnp.complex64,
           )
       ),
       (
@@ -1568,7 +1576,7 @@ class AffineTest(test_utils.SequenceLayerTest):
               use_bias=False,
               shape=(4, 3),
               scale_init=nn.initializers.constant(0.1),
-              param_dtype=jnp.float32,  # pyrefly: ignore[bad-argument-type]
+              param_dtype=jnp.float32,
           )
       ),
       (
@@ -1578,7 +1586,7 @@ class AffineTest(test_utils.SequenceLayerTest):
               shape=(4, 3),
               scale_init=nn.initializers.constant(0.5),
               bias_init=nn.initializers.constant(-0.1),
-              param_dtype=jnp.float32,  # pyrefly: ignore[bad-argument-type]
+              param_dtype=jnp.float32,
           )
       ),
       (
@@ -1587,7 +1595,7 @@ class AffineTest(test_utils.SequenceLayerTest):
               use_bias=False,
               shape=(3,),
               scale_init=nn.initializers.constant(0.1),
-              param_dtype=jnp.float32,  # pyrefly: ignore[bad-argument-type]
+              param_dtype=jnp.float32,
           )
       ),
       (
@@ -1597,7 +1605,7 @@ class AffineTest(test_utils.SequenceLayerTest):
               shape=(3,),
               scale_init=nn.initializers.constant(0.5),
               bias_init=nn.initializers.constant(-0.1),
-              param_dtype=jnp.float32,  # pyrefly: ignore[bad-argument-type]
+              param_dtype=jnp.float32,
           )
       ),
       (
@@ -1606,7 +1614,7 @@ class AffineTest(test_utils.SequenceLayerTest):
               use_bias=True,
               shape=(3,),
               bias_init=nn.initializers.constant(-0.1),
-              param_dtype=jnp.float32,  # pyrefly: ignore[bad-argument-type]
+              param_dtype=jnp.float32,
           )
       ),
       (
@@ -1615,7 +1623,7 @@ class AffineTest(test_utils.SequenceLayerTest):
               use_bias=True,
               shape=(4, 3),
               bias_init=nn.initializers.constant(-0.1),
-              param_dtype=jnp.float32,  # pyrefly: ignore[bad-argument-type]
+              param_dtype=jnp.float32,
           )
       ),
   )
@@ -1676,7 +1684,7 @@ class AffineTest(test_utils.SequenceLayerTest):
             shape=(3, 5, 1),
             scale_init=nn.initializers.constant(0.5),
             bias_init=nn.initializers.constant(-0.1),
-            param_dtype=jnp.float32,  # pyrefly: ignore[bad-argument-type]
+            param_dtype=jnp.float32,
         )
         .make()
         .bind(variables)
@@ -1701,7 +1709,7 @@ class AffineTest(test_utils.SequenceLayerTest):
             shape=(5, 5),
             scale_init=nn.initializers.constant(0.5),
             bias_init=nn.initializers.constant(-0.1),
-            param_dtype=jnp.float32,  # pyrefly: ignore[bad-argument-type]
+            param_dtype=jnp.float32,
         )
         .make()
         .bind(variables)
@@ -1722,7 +1730,7 @@ class PointwiseMathTest(test_utils.SequenceLayerTest):
       (simple.Gelu.Config(), jax.nn.gelu, (jnp.float32,), None),
       (simple.LeakyRelu.Config(), jax.nn.leaky_relu, (jnp.float32,), None),
       (
-          simple.PRelu.Config(param_dtype=jnp.float32),  # pyrefly: ignore[bad-argument-type]
+          simple.PRelu.Config(param_dtype=jnp.float32),
           jax.nn.leaky_relu,
           (jnp.float32,),
           {'negative_slope': {'shape': [], 'dtype': jnp.float32}},
@@ -2296,7 +2304,7 @@ class ReduceTest(test_utils.SequenceLayerTest):
       raise ValueError(f'Unknown layer config: {layer_config}')
 
     y_expected = x.apply_values(
-        op, axis=jnp_axis, keepdims=keepdims
+        lambda v: op(v, axis=jnp_axis, keepdims=keepdims)
     ).mask_invalid()
     self.assertSequencesClose(y, y_expected)
 

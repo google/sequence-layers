@@ -43,7 +43,7 @@ class TransformerXLRelativePositionEmbedding(common.RelativePositionEmbedding):
     u_sharding: types.Sharding | None = None
     v_sharding: types.Sharding | None = None
     pos_proj_sharding: types.Sharding | None = None
-    param_dtype: types.DType = jnp.float32  # pyrefly: ignore[bad-assignment]
+    param_dtype: types.DType = jnp.float32
     einsum_factory: types.EinsumFactoryT | None = None
     quantization_provider: types.QuantizationProviderT | None = None
 

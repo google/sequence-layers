@@ -13,6 +13,8 @@
 # limitations under the License.
 """Tests for 3D convolution layers."""
 
+from typing import Any
+
 from absl.testing import parameterized
 import chex
 import flax
@@ -234,7 +236,7 @@ class Conv3DTest(test_utils.SequenceLayerTest):
     )
     l = self.init_and_bind_layer(key, l, x)
     variables = flax.core.meta.unbox(l.variables)
-    expected_variables = {
+    expected_variables: dict[str, dict[str, Any]] = {
         'params': {
             'kernel': jnp.zeros(
                 (kernel_size, kernel_size, kernel_size, channels, filters),
@@ -283,7 +285,7 @@ class Conv3DTest(test_utils.SequenceLayerTest):
     )
     l = self.init_and_bind_layer(key, l, x)
     variables = flax.core.meta.unbox(l.variables)
-    expected_variables = {
+    expected_variables: dict[str, dict[str, Any]] = {
         'params': {
             'kernel': jnp.zeros(
                 (kernel_size, kernel_size, kernel_size, channels, filters),
@@ -293,7 +295,7 @@ class Conv3DTest(test_utils.SequenceLayerTest):
         }
     }
     if kernel_constraint is not None:
-      expected_variables['params']['kernel_constraint'] = {  # pyrefly: ignore[bad-assignment]
+      expected_variables['params']['kernel_constraint'] = {
           'scale': jnp.ones((filters), param_dtype)
       }
     chex.assert_trees_all_equal_shapes_and_dtypes(

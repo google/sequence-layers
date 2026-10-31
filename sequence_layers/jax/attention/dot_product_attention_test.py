@@ -179,24 +179,20 @@ class DotProductAttentionTest(test_utils.SequenceLayerTest):
     l = self.init_and_bind_layer(key, l, x, constants=constants)
     rngs = {'dropout': jax.random.key(1)}
 
-    y_dropout = l.apply(
-        l.variables,
-        x,
-        training=True,
-        constants=constants,
-        rngs=rngs,
+    y_dropout = l.bind(l.variables, rngs=rngs).layer(
+        x, training=True, constants=constants
     )
-    y_no_dropout = l.apply(
-        l.variables, x, training=False, constants=constants, rngs=rngs
+    y_no_dropout = l.bind(l.variables, rngs=rngs).layer(
+        x, training=False, constants=constants
     )
-    y_no_dropout2 = l.apply(
-        l.variables, x, training=False, constants=constants, rngs=rngs
+    y_no_dropout2 = l.bind(l.variables, rngs=rngs).layer(
+        x, training=False, constants=constants
     )
 
     chex.assert_trees_all_equal(
-        y_dropout.values, jnp.zeros_like(y_dropout.values)  # pyrefly: ignore[missing-attribute]
+        y_dropout.values, jnp.zeros_like(y_dropout.values)
     )
-    self.assertSequencesClose(y_no_dropout, y_no_dropout2)  # pyrefly: ignore[bad-argument-type]
+    self.assertSequencesClose(y_no_dropout, y_no_dropout2)
 
   def test_logits_soft_cap(self):
     key = jax.random.PRNGKey(1234)
@@ -496,7 +492,7 @@ class DotProductAttentionTest(test_utils.SequenceLayerTest):
         x,
         training=False,
         constants=constants,
-        **test_utils.get_grad_tols(l, x, param_dtype, compute_dtype),  # pyrefly: ignore[bad-argument-type]
+        **test_utils.get_grad_tols(l, x, param_dtype, compute_dtype),
     )
 
   @parameterized.parameters(
@@ -666,7 +662,7 @@ class DotProductAttentionTest(test_utils.SequenceLayerTest):
     l = self.init_and_bind_layer(key, l, x, constants=constants)
 
     bf16_params = test_utils.cast_from_to(
-        l.variables, jnp.float32, jnp.bfloat16  # pyrefly: ignore[bad-argument-type]
+        l.variables, jnp.float32, jnp.bfloat16
     )
     l = l.bind(bf16_params)
     y = l.layer(x, training=False, constants=constants)

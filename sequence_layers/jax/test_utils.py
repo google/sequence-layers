@@ -18,7 +18,7 @@ import functools
 import logging
 import random
 import sys
-from typing import Any, Callable, Iterable, Mapping, cast, override
+from typing import Any, Callable, Iterable, Mapping, TypedDict, cast, override
 from typing import Sequence as TypingSequence
 from typing import TypeVar
 
@@ -276,12 +276,17 @@ def named_product(
   return spec.named_product(first, second)
 
 
+class GradTols(TypedDict, total=False):
+  grad_rtol: float
+  grad_atol: float
+
+
 def get_grad_tols(
     l: types.SequenceLayer,
     x: types.Sequence,
     param_dtype: types.DType | None,
     compute_dtype: types.DType | None,
-) -> dict[str, float | None]:
+) -> GradTols:
   """Estimate reasonable tolerances given the layer, inputs, and dtypes."""
   del l, x
   supported_param_dtypes = {jnp.float32, jnp.bfloat16, jnp.float16, None}
@@ -349,9 +354,11 @@ def sl_layer(
   should_jit = kwargs.pop('jit', True)
 
   def layer_fn(params, *args, **kwargs):
-    return layer.apply(  # pyrefly: ignore[missing-attribute]
-        params, *args, **kwargs, training=training, method=method
-    ).mask_invalid()
+    output = cast(
+        types.Sequence,
+        layer.apply(params, *args, **kwargs, training=training, method=method),
+    )
+    return cast(types.MaskedSequence, output.mask_invalid())
 
   if should_jit:
     layer_fn = jax.jit(layer_fn)
@@ -498,7 +505,7 @@ def _prep_input_for_receptive_field(
 def _gradient_receptive_field(
     l: types.SequenceLayer,
     layer_fn: Callable[
-        [types.SequenceLayer, types.Sequence, types.Constants],
+        [types.SequenceLayer, types.Sequence, types.Constants | None],
         types.Sequence,
     ],
     x: types.Sequence,
@@ -509,9 +516,9 @@ def _gradient_receptive_field(
   def fn(
       x: jt.Float[jt.ArrayT, 'b t *'],
       x_fn: Callable[[jt.Float[jt.ArrayT, 'b t *']], types.Sequence],
-      y_fn: Callable[[types.Sequence], jt.Float[jt.ArrayT, 'b t *']],
+      y_fn: Callable[[jax.Array], jt.Float[jt.ArrayT, 'b t *']],
   ):
-    y = y_fn(layer_fn(l, x_fn(x), constants).mask_invalid().values)  # pyrefly: ignore[bad-argument-type]
+    y = y_fn(layer_fn(l, x_fn(x), constants).mask_invalid().values)
     # Reduce y to sum of absolute values of individual y channel values to
     # avoid large gradient matrices.
     return jax.lax.reduce_sum(jnp.abs(y), axes=list(range(2, y.ndim)))
@@ -519,15 +526,15 @@ def _gradient_receptive_field(
   x_real_fn = lambda x_: types.Sequence(x_ + 1j * jnp.imag(x.values), x.mask)
   x_imag_fn = lambda x_: types.Sequence(jnp.real(x.values) + 1j * x_, x.mask)
   jac_fn_real_y = functools.partial(
-      fn, x_fn=lambda x_: types.Sequence(x_, x.mask), y_fn=jnp.real  # pyrefly: ignore[bad-argument-type]
+      fn, x_fn=lambda x_: types.Sequence(x_, x.mask), y_fn=jnp.real
   )
   jac_fn_imag_y = functools.partial(
-      fn, x_fn=lambda x_: types.Sequence(x_, x.mask), y_fn=jnp.real  # pyrefly: ignore[bad-argument-type]
+      fn, x_fn=lambda x_: types.Sequence(x_, x.mask), y_fn=jnp.real
   )
-  jac_fn_real_x_real_y = functools.partial(fn, x_fn=x_real_fn, y_fn=jnp.real)  # pyrefly: ignore[bad-argument-type]
-  jac_fn_imag_x_real_y = functools.partial(fn, x_fn=x_imag_fn, y_fn=jnp.real)  # pyrefly: ignore[bad-argument-type]
-  jac_fn_real_x_imag_y = functools.partial(fn, x_fn=x_real_fn, y_fn=jnp.imag)  # pyrefly: ignore[bad-argument-type]
-  jac_fn_imag_x_imag_y = functools.partial(fn, x_fn=x_imag_fn, y_fn=jnp.imag)  # pyrefly: ignore[bad-argument-type]
+  jac_fn_real_x_real_y = functools.partial(fn, x_fn=x_real_fn, y_fn=jnp.real)
+  jac_fn_imag_x_real_y = functools.partial(fn, x_fn=x_imag_fn, y_fn=jnp.real)
+  jac_fn_real_x_imag_y = functools.partial(fn, x_fn=x_real_fn, y_fn=jnp.imag)
+  jac_fn_imag_x_imag_y = functools.partial(fn, x_fn=x_imag_fn, y_fn=jnp.imag)
 
   x_dtype = x.values.dtype
   y_dtype = l.get_output_dtype(x_dtype)
@@ -762,13 +769,13 @@ class SequenceLayerTest(
       The provided layer, bound with initialized weights.
     """
 
-    def init_fn(x: types.Sequence, constants: types.Constants):
+    def init_fn(x: types.Sequence, constants: types.Constants | None):
       return layer.init(key, x, training=False, constants=constants)
 
     if jit:
       init_fn = jax.jit(init_fn)
 
-    variables = init_fn(x, constants)  # pyrefly: ignore[bad-argument-type]
+    variables = init_fn(x, constants)
 
     if randomize_weights:
 
@@ -921,7 +928,9 @@ class SequenceLayerTest(
     input_latency = l.input_latency
 
     def get_initial_state_fn(
-        l: types.SequenceLayer, batch_size: int, constants: types.Constants
+        l: types.SequenceLayer,
+        batch_size: int,
+        constants: types.Constants | None,
     ) -> types.State:
       return l.get_initial_state(
           batch_size, x_spec, training=training, constants=constants
@@ -934,12 +943,16 @@ class SequenceLayerTest(
       return type(y)(dy, dmask)
 
     def layer_fn(
-        l: types.SequenceLayer, x: types.Sequence, constants: types.Constants
+        l: types.SequenceLayer,
+        x: types.Sequence,
+        constants: types.Constants | None,
     ) -> types.Sequence:
       return l.layer(x, training=training, constants=constants).mask_invalid()
 
     def layer_vjp_fn(
-        l: types.SequenceLayer, x: types.Sequence, constants: types.Constants
+        l: types.SequenceLayer,
+        x: types.Sequence,
+        constants: types.Constants | None,
     ):
       y, layer_vjp_fn = nn.vjp(layer_fn, l, x, constants)
       params_grad, x_grad, unused_constants_grad = layer_vjp_fn(get_dy(y))
@@ -949,7 +962,7 @@ class SequenceLayerTest(
     def step_fn(
         l: types.SequenceLayer,
         x: types.Sequence,
-        constants: types.Constants,
+        constants: types.Constants | None,
         stream_constants_list: list[types.Constants] | None = None,
         *,
         blocks_per_step: int = 1,
@@ -973,7 +986,7 @@ class SequenceLayerTest(
     def step_vjp_fn(
         l: types.SequenceLayer,
         x: types.Sequence,
-        constants: types.Constants,
+        constants: types.Constants | None,
     ):
       (y, new_state), step_vjp_fn = nn.vjp(
           step_fn, l, x, constants, stream_constants_list
@@ -992,10 +1005,10 @@ class SequenceLayerTest(
 
     if test_gradients:
       y_layer, y_layer_x_grad, y_layer_params_grad = layer_vjp_fn(
-          l, x, constants  # pyrefly: ignore[bad-argument-type]
+          l, x, constants
       )
     else:
-      y_layer = layer_fn(l, x, constants)  # pyrefly: ignore[bad-argument-type]
+      y_layer = layer_fn(l, x, constants)
       y_layer_x_grad = None
       y_layer_params_grad = None
 
@@ -1027,19 +1040,21 @@ class SequenceLayerTest(
     )
     if test_padding_invariance:
       x_padded = _pad(x, pad_amount)
-      if pad_constants and constants_padded is not None:
+      if pad_constants and constants is not None:
         constants_padded = {
             k: (
                 _pad(v, pad_amount * pad_constants_ratio)
                 if isinstance(v, types.Sequence)
                 else v
             )
-            for k, v in constants.items()  # pyrefly: ignore[missing-attribute]
+            for k, v in constants.items()
         }
-      if pad_constants and stream_constants_padded_list is not None:
-        stream_constants_padded_list = stream_constants_list
-        stream_constants_padded_list += stream_constants_list[:-1] * pad_amount  # pyrefly: ignore[unsupported-operation]
-      y_layer_padded = layer_fn(l, x_padded, constants_padded)  # pyrefly: ignore[bad-argument-type]
+      if pad_constants and stream_constants_list is not None:
+        stream_constants_padded_list = (
+            list(stream_constants_list)
+            + stream_constants_list[:-1] * pad_amount
+        )
+      y_layer_padded = layer_fn(l, x_padded, constants_padded)
       self.assertSequencesClose(y_layer, y_layer_padded, rtol=rtol, atol=atol)
 
     x_batch = None
@@ -1063,16 +1078,16 @@ class SequenceLayerTest(
 
       if test_gradients:
         y_step, _, y_step_x_grad, y_step_params_grad = step_vjp_fn(
-            l, x, constants  # pyrefly: ignore[bad-argument-type]
+            l, x, constants
         )
       else:
-        y_step, _ = step_fn(l, x, constants, stream_constants_list)  # pyrefly: ignore[bad-argument-type]
+        y_step, _ = step_fn(l, x, constants, stream_constants_list)
         y_step_x_grad = None
         y_step_params_grad = None
 
       if test_2x_step:
         y_step_2x, _ = step_fn(
-            l, x, constants, stream_constants_list, blocks_per_step=2  # pyrefly: ignore[bad-argument-type]
+            l, x, constants, stream_constants_list, blocks_per_step=2
         )
       else:
         y_step_2x = None
@@ -1081,20 +1096,20 @@ class SequenceLayerTest(
         assert x_batch is not None
         x_batch = x_batch.pad_time(0, input_latency, valid=False)
         y_step_batch, _ = step_fn(
-            l, x_batch, constants_batch, stream_constants_list_batch  # pyrefly: ignore[bad-argument-type]
+            l, x_batch, constants_batch, stream_constants_list_batch
         )
         y_step_batch = strip_batch_axis_of_garbage(y_step_batch)
         self.assertSequencesClose(y_step, y_step_batch, rtol=rtol, atol=atol)
 
       # Property 1: Check layer-wise and step-wise equivalence.
       self.assertSequencesClose(y_layer, y_step, rtol=rtol, atol=atol)
-      if test_2x_step:
-        self.assertSequencesClose(y_layer, y_step_2x, rtol=rtol, atol=atol)  # pyrefly: ignore[bad-argument-type]
+      if y_step_2x is not None:
+        self.assertSequencesClose(y_layer, y_step_2x, rtol=rtol, atol=atol)
 
       # Property 2: Padding invariance.
       if test_padding_invariance:
         y_step_padded, _ = step_fn(
-            l, x_padded, constants_padded, stream_constants_padded_list  # pyrefly: ignore[bad-argument-type]
+            l, x_padded, constants_padded, stream_constants_padded_list
         )
         self.assertSequencesClose(y_step, y_step_padded, rtol=rtol, atol=atol)
 
@@ -1103,10 +1118,10 @@ class SequenceLayerTest(
         # Skip comparison of JAX float0 types, which are used in
         # jvp/linearization of integers / booleans. This likely means the input
         # is an integer type. go/jax-integer-autodiff
-        assert y_layer_x_grad is not None
+        assert y_layer_x_grad is not None and y_step_x_grad is not None
         if y_layer_x_grad.dtype != jax.dtypes.float0:
           self.assertSequencesClose(
-              y_layer_x_grad, y_step_x_grad, rtol=grad_rtol, atol=grad_atol  # pyrefly: ignore[bad-argument-type]
+              y_layer_x_grad, y_step_x_grad, rtol=grad_rtol, atol=grad_atol
           )
         chex.assert_trees_all_close(
             y_layer_params_grad,
@@ -1142,30 +1157,33 @@ class SequenceLayerTest(
 
         if receptive_field is None:
           self.assertIsNone(expected_receptive_field)
-        elif receptive_field[0] == -np.inf:
-          if test_receptive_field_relaxed:
-            self.assertGreaterEqual(
-                receptive_field[1], expected_receptive_field[1]  # pyrefly: ignore[unsupported-operation]
-            )
-          else:
-            self.assertEqual(receptive_field[1], expected_receptive_field[1])  # pyrefly: ignore[unsupported-operation]
-        elif receptive_field[1] == np.inf:
-          if test_receptive_field_relaxed:
-            self.assertLessEqual(
-                receptive_field[0], expected_receptive_field[0]  # pyrefly: ignore[unsupported-operation]
-            )
-          else:
-            self.assertEqual(receptive_field[0], expected_receptive_field[0])  # pyrefly: ignore[unsupported-operation]
         else:
-          if test_receptive_field_relaxed:
-            self.assertLessEqual(
-                receptive_field[0], expected_receptive_field[0]  # pyrefly: ignore[unsupported-operation]
-            )
-            self.assertGreaterEqual(
-                receptive_field[1], expected_receptive_field[1]  # pyrefly: ignore[unsupported-operation]
-            )
+          self.assertIsNotNone(expected_receptive_field)
+          assert expected_receptive_field is not None
+          if receptive_field[0] == -np.inf:
+            if test_receptive_field_relaxed:
+              self.assertGreaterEqual(
+                  receptive_field[1], expected_receptive_field[1]
+              )
+            else:
+              self.assertEqual(receptive_field[1], expected_receptive_field[1])
+          elif receptive_field[1] == np.inf:
+            if test_receptive_field_relaxed:
+              self.assertLessEqual(
+                  receptive_field[0], expected_receptive_field[0]
+              )
+            else:
+              self.assertEqual(receptive_field[0], expected_receptive_field[0])
           else:
-            self.assertEqual(receptive_field, expected_receptive_field)
+            if test_receptive_field_relaxed:
+              self.assertLessEqual(
+                  receptive_field[0], expected_receptive_field[0]
+              )
+              self.assertGreaterEqual(
+                  receptive_field[1], expected_receptive_field[1]
+              )
+            else:
+              self.assertEqual(receptive_field, expected_receptive_field)
     return y_layer
 
   @override

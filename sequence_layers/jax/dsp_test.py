@@ -984,6 +984,13 @@ class WindowTest(test_utils.SequenceLayerTest, parameterized.TestCase):
     with self.assertRaises(ValueError):
       module.layer(seq_in, training=False, constants=None)
 
+  def test_window_none(self):
+    seq_in = test_utils.random_sequence(2, 5, 4, dtype=jnp.float32)
+    module = dsp.Window.Config(axis=2, window_fn=None, name='test').make()
+    module = self.init_and_bind_layer(jax.random.PRNGKey(0), module, seq_in)
+    seq_out = self.verify_contract(module, seq_in, training=False)
+    self.assertSequencesEqual(seq_in.mask_invalid(), seq_out)
+
 
 if __name__ == '__main__':
   test_utils.main()

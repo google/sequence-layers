@@ -59,7 +59,7 @@ class StyleToken(sl.Stateless):
     # The dtype to use for layer compute.
     compute_dtype: sl.DType | None = None
     # The dtype to use for layer parameters.
-    param_dtype: sl.DType = jnp.float32  # pyrefly: ignore[bad-assignment]
+    param_dtype: sl.DType = jnp.float32
     # An optional precision to use for the einsum.
     precision: nn.linear.PrecisionLike = None
     # An optional name for the layer.
@@ -130,7 +130,7 @@ class StyleToken(sl.Stateless):
       *,
       constants: sl.Constants | None = None,
   ) -> sl.DType:
-    return utils.get_promoted_dtype(input_dtype, jnp.float32)  # pyrefly: ignore[bad-argument-type]
+    return utils.get_promoted_dtype(input_dtype, jnp.float32)
 
   @sl.check_layer
   def layer(

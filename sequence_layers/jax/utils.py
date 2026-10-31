@@ -34,13 +34,19 @@ from sequence_layers.jax._src import types
 
 
 @jt.typed
-def combine_mask(
-    *masks: TypingSequence[jt.Bool[jt.ArrayT, '#B #T']]
+def _combine_mask(
+    masks: tuple[jt.Bool[jt.ArrayT, '#B #T'], ...],
 ) -> jt.Bool[jt.ArrayT, '#B #T']:
-  """Combines masks with logical AND or a shortcut when reference equal."""
   if all(x is masks[0] for x in masks[1:]):
     return masks[0]
-  return functools.reduce(jnp.logical_and, masks)  # pyrefly: ignore[bad-argument-type]
+  return functools.reduce(jnp.logical_and, masks)
+
+
+def combine_mask(
+    *masks: jt.Bool[jt.ArrayT, '#B #T'],
+) -> jt.Bool[jt.ArrayT, '#B #T']:
+  """Combines masks with logical AND or a shortcut when reference equal."""
+  return _combine_mask(masks)
 
 
 def convolution_effective_kernel_size(
@@ -114,7 +120,9 @@ def convolution_explicit_padding(
       raise ValueError(f'Unsupported padding: {padding}')
 
 
-def assert_is_compatible_with(a: types.ShapeLike, b: types.ShapeLike):
+def assert_is_compatible_with(
+    a: TypingSequence[int | None], b: TypingSequence[int | None]
+):
   """TODO(rryan): Replace with JAX asserts module."""
   a, b = tuple(a), tuple(b)
   if len(a) != len(b):
@@ -401,14 +409,14 @@ def step_by_step_dynamic(
           inputs,
           state,
           training=training,
-          constants=static_constants | step_constants,  # pyrefly: ignore[unsupported-operation]
+          constants={**static_constants, **step_constants},
       )
     else:
       output, state = layer.step(
           inputs,
           state,
           training=training,
-          constants=static_constants | step_constants,  # pyrefly: ignore[unsupported-operation]
+          constants={**static_constants, **step_constants},
       )
       emits = ()
 
@@ -736,7 +744,7 @@ class EinsumCommon(Protocol):
   def param(
       self,
       name: str,
-      init_fn: Callable[..., nn.initializers.Initializer],
+      init_fn: Callable[..., Any],
       *init_args,
   ):
     """Existence of the param() function (as in an nn.Module) is assumed."""
@@ -751,12 +759,14 @@ class EinsumCommon(Protocol):
       training: bool,
       activation: Callable[[jax.Array], jax.Array] | None = None,
       compute_dtype: types.DType | None = None,
-      param_dtype: types.DType = jnp.float32,  # pyrefly: ignore[bad-function-definition]
-      precision: nn.linear.PrecisionLike = None,
+      param_dtype: types.DType = jnp.float32,
+      precision: jax.lax.PrecisionLike = None,
       kernel_init: nn.initializers.Initializer = nn.linear.default_kernel_init,
       kernel_constraint: nn.Module | None = None,
       kernel_sharding: types.Sharding | None = None,
-      bias_init: nn.initializers.Initializer = nn.initializers.zeros_init(),
+      bias_init: nn.initializers.Initializer | None = (
+          nn.initializers.zeros_init()
+      ),
       bias_sharding: types.Sharding | None = None,
       einsum_factory: types.EinsumFactoryT | None = None,
       quantization_provider: types.QuantizationProviderT | None = None,
@@ -767,26 +777,29 @@ class EinsumCommon(Protocol):
       raise ValueError(
           'quantization_provider and einsum_factory cannot both be set.'
       )
-    if quantization_provider is not None:
-      assert isinstance(self, nn.Module)  # make pytype happy
     kernel_init = shard_initializer(
         kernel_init, kernel_sharding, **kernel_init_kwargs
     )
     if quantization_provider is not None:
+      assert isinstance(self, nn.Module)
       kernel = quantization_provider.create_weight_with_eqn(
-          self,  # pyrefly: ignore[bad-argument-type]
+          self,
           'kernel',
           equation,
           kernel_init,
           kernel_shape,
       )
     else:
-      kernel = self.param('kernel', kernel_init, kernel_shape, param_dtype)  # pyrefly: ignore[bad-argument-type]
+      kernel = self.param('kernel', kernel_init, kernel_shape, param_dtype)
     if kernel_constraint is not None:
       kernel = kernel_constraint(kernel, training=training)
     if bias_shape is not None:
+      if bias_init is None:
+        raise ValueError(
+            'bias_init must not be None when bias_shape is specified.'
+        )
       bias_init = shard_initializer(bias_init, bias_sharding)
-      bias = self.param('bias', bias_init, bias_shape, param_dtype)  # pyrefly: ignore[bad-argument-type]
+      bias = self.param('bias', bias_init, bias_shape, param_dtype)
     else:
       bias = None
 
@@ -794,11 +807,12 @@ class EinsumCommon(Protocol):
         inputs, kernel, bias, dtype=compute_dtype
     )
 
-    if einsum_factory is not None or quantization_provider is not None:
-      if quantization_provider is not None:
-        einsum_func = quantization_provider.get_einsum(self)  # pyrefly: ignore[bad-argument-type]
-      else:
-        einsum_func = einsum_factory()  # pyrefly: ignore[not-callable]
+    if quantization_provider is not None:
+      assert isinstance(self, nn.Module)
+      einsum_func = quantization_provider.get_einsum(self)
+      ret = einsum_func(equation, inputs, kernel)
+    elif einsum_factory is not None:
+      einsum_func = einsum_factory()
       ret = einsum_func(equation, inputs, kernel)
     else:
       ret = jnp.einsum(equation, inputs, kernel, precision=precision)
@@ -831,11 +845,11 @@ class FlaxEinsumDense(nn.Module, EinsumCommon):
   bias_axes: str | None = None
   activation: Callable[[jax.Array], jax.Array] | None = None
   compute_dtype: types.DType | None = None
-  param_dtype: types.DType = jnp.float32  # pyrefly: ignore[bad-assignment]
-  precision: nn.linear.PrecisionLike = None
+  param_dtype: types.DType = jnp.float32
+  precision: jax.lax.PrecisionLike = None
   kernel_init: nn.initializers.Initializer = nn.linear.default_kernel_init
   kernel_sharding: types.Sharding | None = None
-  bias_init: nn.initializers.Initializer = nn.initializers.zeros_init()
+  bias_init: nn.initializers.Initializer | None = nn.initializers.zeros_init()
   bias_sharding: types.Sharding | None = None
   # Optional einsum factory to replace the default jnp.einsum callable.
   einsum_factory: types.EinsumFactoryT | None = None
@@ -852,9 +866,10 @@ class FlaxEinsumDense(nn.Module, EinsumCommon):
     if self.is_initializing():
       param_dtype = jnp.float32
     else:
-      param_dtype = jax.tree_util.tree_leaves(self.scope.variables())[0].dtype  # pyrefly: ignore[missing-attribute]
+      assert self.scope is not None
+      param_dtype = jax.tree_util.tree_leaves(self.scope.variables())[0].dtype
     return get_promoted_dtype(
-        input_dtype, param_dtype, dtype=self.compute_dtype  # pyrefly: ignore[bad-argument-type]
+        input_dtype, param_dtype, dtype=self.compute_dtype
     )
 
   def project_sequence(self, inputs: types.Sequence) -> types.Sequence:
@@ -904,7 +919,10 @@ def _analyze_einsum_string(equation, bias_axes, input_shape, output_shape):
   )
   if split_string:
     return einsum_analyze_split_string(
-        split_string.groups(), bias_axes, input_shape, output_shape  # pyrefly: ignore[bad-argument-type]
+        typing.cast(tuple[str, str, str], split_string.groups()),
+        bias_axes,
+        input_shape,
+        output_shape,
     )
 
   # This is the case where ellipses are present on the left.
@@ -913,7 +931,7 @@ def _analyze_einsum_string(equation, bias_axes, input_shape, output_shape):
   )
   if split_string:
     return einsum_analyze_split_string(
-        split_string.groups(),  # pyrefly: ignore[bad-argument-type]
+        typing.cast(tuple[str, str, str], split_string.groups()),
         bias_axes,
         input_shape,
         output_shape,
@@ -926,7 +944,10 @@ def _analyze_einsum_string(equation, bias_axes, input_shape, output_shape):
   )
   if split_string:
     return einsum_analyze_split_string(
-        split_string.groups(), bias_axes, input_shape, output_shape  # pyrefly: ignore[bad-argument-type]
+        typing.cast(tuple[str, str, str], split_string.groups()),
+        bias_axes,
+        input_shape,
+        output_shape,
     )
 
   raise ValueError(
@@ -937,7 +958,7 @@ def _analyze_einsum_string(equation, bias_axes, input_shape, output_shape):
 
 def einsum_analyze_split_string(
     split_string: tuple[str, str, str],
-    bias_axes: str,
+    bias_axes: str | None,
     input_shape: types.ShapeLike,
     output_shape: types.ShapeLike,
     left_elided: bool = False,
@@ -1049,7 +1070,7 @@ def shard_initializer(
   """Applies sharding to initializer (if provided)."""
   if sharding is None and not kwargs:
     return initializer
-  return meta.with_meta(initializer, sharding, **kwargs)  # pyrefly: ignore[bad-argument-type]
+  return meta.with_meta(initializer, sharding, **kwargs)
 
 
 def bias_add(y: jax.Array, bias: jax.Array) -> jax.Array:
@@ -1260,16 +1281,17 @@ def _run_with_min_dtype(
         promote: bool = False,
     ) -> _CastableOrNoneT:
       if value is not None and dtype is not None:
+        castable = typing.cast(Castable, value)
         if promote:
           try:
-            dtype = jnp.promote_types(value.dtype, dtype)  # pyrefly: ignore[missing-attribute]
+            dtype = jnp.promote_types(castable.dtype, dtype)
           except Exception as e:
             raise TypeError(
                 f'Cannot promote {value=} of type {type(value)} with {dtype=}.'
             ) from e
         try:
-          if value.dtype != dtype:  # pyrefly: ignore[missing-attribute]
-            value = value.astype(dtype)  # pyrefly: ignore[missing-attribute]
+          if castable.dtype != dtype:
+            value = typing.cast(_CastableOrNoneT, castable.astype(dtype))
         except Exception as e:
           raise TypeError(
               f'Cannot cast {value=} of type {type(value)} into {dtype=}.'
@@ -1295,14 +1317,20 @@ def _run_with_min_dtype(
         )
       if isinstance(results, tuple):
         return tuple(
-            _maybe_cast(value, arg.dtype if arg is not None else None)  # pyrefly: ignore[missing-attribute]
+            _maybe_cast(
+                value,
+                typing.cast(Castable, arg).dtype if arg is not None else None,
+            )
             for value, arg in zip(results, args)
         )
       else:
         value, arg = results, args[0]
-        return _maybe_cast(value, arg.dtype if arg is not None else None)  # pyrefly: ignore[missing-attribute]
+        return _maybe_cast(
+            value,
+            typing.cast(Castable, arg).dtype if arg is not None else None,
+        )
 
-    return wrapped  # pyrefly: ignore[bad-return]
+    return typing.cast(_PreservesDTypeFnT, wrapped)
 
   return _decorator
 
@@ -1346,7 +1374,7 @@ def run_in_at_least_fp32(
       promoted with float32, a result could not be cast back to an input DType,
       or `fn` did not return the same number of arguments as it received.
   """
-  decorator = _run_with_min_dtype(jnp.float32, restore_dtypes=restore_dtypes)  # pyrefly: ignore[bad-argument-type]
+  decorator = _run_with_min_dtype(jnp.float32, restore_dtypes=restore_dtypes)
   return decorator(fn) if fn else decorator
 
 
@@ -1355,7 +1383,7 @@ def maybe_in_at_least_fp32(
 ) -> PreservesDTypeFnDecorator[PreservesDTypeFn]:
   """Variant of `run_in_at_least_fp32` that is conditional on promote=True."""
   return (
-      _run_with_min_dtype(jnp.float32, restore_dtypes=restore_dtypes)  # pyrefly: ignore[bad-argument-type]
+      _run_with_min_dtype(jnp.float32, restore_dtypes=restore_dtypes)
       if promote
       else lambda fn: fn
   )
@@ -1535,7 +1563,7 @@ def get_timing_signal_1d_pos(
     channels: int,
     min_timescale: float = 1.0,
     max_timescale: float = 1.0e4,
-    dtype: types.DType = jnp.float32,  # pyrefly: ignore[bad-function-definition]
+    dtype: types.DType = jnp.float32,
 ) -> jax.Array:
   """Sinusoidal position embeddings with explicit positions.
 
@@ -1598,7 +1626,7 @@ def ones_matrix_band_part(
     cols: int,
     num_lower: int,
     num_upper: int,
-    out_dtype: types.DType = jnp.float32,  # pyrefly: ignore[bad-function-definition]
+    out_dtype: types.DType = jnp.float32,
     out_shape: types.ShapeLike | None = None,
 ):
   """Matrix band part of ones.
@@ -1722,28 +1750,30 @@ def get_output_ratio(config: types.SequenceLayerConfig) -> fractions.Fraction:
 
 @jt.typed
 def batch_where(
-    cond: jt.Bool[jt.ArrayT, 'B'], a: jt.AnyPyTree, b: jt.AnyPyTree  # pyrefly: ignore[unknown-name]
+    cond: jt.Bool[jt.ArrayT, 'B'], a: jt.AnyPyTree, b: jt.AnyPyTree
 ) -> jt.AnyPyTree:
   """A jnp.where-like operation switching on the outermost batch dimension."""
 
   def where_a(a: jax.Array, b: jax.Array) -> jax.Array:
     if a.shape != b.shape:
       raise ValueError(f'{a.shape=} != {b.shape=}')
-    if a.shape[:1] != cond.shape:  # pyrefly: ignore[missing-attribute]
+    if a.shape[:1] != cond.shape:
       raise ValueError(
-          f'Batch dimension of {a.shape=} and {cond.shape=} must match.'  # pyrefly: ignore[missing-attribute]
+          f'Batch dimension of {a.shape=} and {cond.shape=} must match.'
       )
 
-    c = cond.reshape(cond.shape + (1,) * (a.ndim - 1))  # pyrefly: ignore[missing-attribute]
+    c = cond.reshape(cond.shape + (1,) * (a.ndim - 1))
     return jnp.where(c, a, b)
 
   try:
     return jax.tree.map(where_a, a, b)
   except ValueError as e:
-    cond = pformat_tree_shapes_types(cond)
-    a = pformat_tree_shapes_types(a)
-    b = pformat_tree_shapes_types(b)
-    raise ValueError(f'batch_where failed with {cond=} {a=} {b=}') from e
+    cond_str = pformat_tree_shapes_types(cond)
+    a_str = pformat_tree_shapes_types(a)
+    b_str = pformat_tree_shapes_types(b)
+    raise ValueError(
+        f'batch_where failed with cond={cond_str} a={a_str} b={b_str}'
+    ) from e
 
 
 def split_dimension(
@@ -1764,22 +1794,16 @@ def split_dimension(
   return x.reshape(new_shape)
 
 
-def is_integral(dtype: np.dtype) -> bool:
+def is_integral(dtype: types.DType) -> bool:
   """Returns true if the dtype is integral."""
-  # Follow .dtype if passed a jnp.bfloat16/float32/etc. constructor.
-  if hasattr(dtype, 'dtype'):
-    dtype = dtype.dtype
-
-  return issubclass(dtype.type, jnp.integer)
+  np_dtype = jnp.dtype(dtype)
+  return issubclass(np_dtype.type, jnp.integer)
 
 
-def is_floating(dtype: np.dtype) -> bool:
+def is_floating(dtype: types.DType) -> bool:
   """Returns true if the dtype is floating point."""
-  # Follow .dtype if passed a jnp.bfloat16/float32/etc. constructor.
-  if hasattr(dtype, 'dtype'):
-    dtype = dtype.dtype
-
-  return dtype == jnp.bfloat16 or issubclass(dtype.type, jnp.floating)
+  np_dtype = jnp.dtype(dtype)
+  return np_dtype == jnp.bfloat16 or issubclass(np_dtype.type, jnp.floating)
 
 
 def pprint_tree_shapes_types(tree: Any) -> None:
@@ -1996,7 +2020,10 @@ def serial_block_size(layers: TypingSequence[types.SequenceLayer]) -> int:
     layer_output_ratio = child_layer.output_ratio
     layer_block_size = child_layer.block_size
     block_size = (
-        np.lcm(block_size * output_ratio, layer_block_size) / output_ratio  # pyrefly: ignore[no-matching-overload]
+        fractions.Fraction(
+            math.lcm((block_size * output_ratio).numerator, layer_block_size)
+        )
+        / output_ratio
     )
     assert block_size.denominator == 1
     output_ratio *= layer_output_ratio
@@ -2090,16 +2117,15 @@ def reduce_receptive_field_per_step(
   types.validate_receptive_field_per_step(rf_per_step)
 
   # Pick the steps that have receptive field.
-  rf_per_step = {k: v for k, v in rf_per_step.items() if v is not None}
-  if not rf_per_step:
+  valid_rf_per_step = {k: v for k, v in rf_per_step.items() if v is not None}
+  if not valid_rf_per_step:
     # No receptive field if all steps have no receptive field.
     return None
 
   # Compute the overall union of the receptive fields.
   min_start = np.inf
   max_end = -np.inf
-  for rf in rf_per_step.values():
-    start, end = rf  # pyrefly: ignore[not-iterable]
+  for start, end in valid_rf_per_step.values():
     min_start = min(min_start, start)
     max_end = max(max_end, end)
   return min_start, max_end
@@ -2178,7 +2204,7 @@ def propagate_receptive_field_to_prev_layer(
       end = end + 1 if end != np.inf else start + 1
       rf_prev_list.extend([
           receptive_field_at(layer_rf_per_step_prev, layer_output_ratio_prev, i)
-          for i in range(start, end)  # pyrefly: ignore[bad-argument-type]
+          for i in range(int(start), int(end))
       ])
       rf_prev_list = [rf for rf in rf_prev_list if rf is not None]
     if not rf_prev_list:
@@ -2214,16 +2240,18 @@ def receptive_field_per_step_of_serial_layers(
   # Note extra steps does not affect the result, and LCM is the
   # upperbound of what we need, and we can reduce it to speed up computation.
   num_steps = math.lcm(*[len(r) for r in receptive_field_per_step_list])
-  rf_per_step = {k: (0, 0) for k in range(num_steps)}
+  rf_per_step: dict[int, types.ReceptiveField] = {
+      k: (0, 0) for k in range(num_steps)
+  }
   accumulated_ratio = fractions.Fraction(1)
   for output_ratio_i, rf_per_step_i in zip(
       reversed(output_ratio_list), reversed(receptive_field_per_step_list)
   ):
     rf_per_step = propagate_receptive_field_to_prev_layer(
-        rf_per_step, rf_per_step_i, output_ratio_i, accumulated_ratio  # pyrefly: ignore[bad-argument-type]
+        rf_per_step, rf_per_step_i, output_ratio_i, accumulated_ratio
     )
     accumulated_ratio *= output_ratio_i
-  return rf_per_step  # pyrefly: ignore[bad-return]
+  return rf_per_step
 
 
 def layer_with_emits_spec(

@@ -13,6 +13,8 @@
 # limitations under the License.
 """Tests for 2D convolution layers."""
 
+from typing import Any
+
 from absl.testing import parameterized
 import chex
 import flax
@@ -253,7 +255,7 @@ class Conv2DTest(test_utils.SequenceLayerTest):
     )
     l = self.init_and_bind_layer(key, l, x)
     variables = flax.core.meta.unbox(l.variables)
-    expected_variables = {
+    expected_variables: dict[str, dict[str, Any]] = {
         'params': {
             'kernel': jnp.zeros(
                 (kernel_size, kernel_size, channels, filters), param_dtype
@@ -301,7 +303,7 @@ class Conv2DTest(test_utils.SequenceLayerTest):
     )
     l = self.init_and_bind_layer(key, l, x)
     variables = flax.core.meta.unbox(l.variables)
-    expected_variables = {
+    expected_variables: dict[str, dict[str, Any]] = {
         'params': {
             'kernel': jnp.zeros(
                 (kernel_size, kernel_size, channels, filters), param_dtype
@@ -310,7 +312,7 @@ class Conv2DTest(test_utils.SequenceLayerTest):
         }
     }
     if kernel_constraint is not None:
-      expected_variables['params']['kernel_constraint'] = {  # pyrefly: ignore[bad-assignment]
+      expected_variables['params']['kernel_constraint'] = {
           'scale': jnp.ones((2), param_dtype)
       }
     chex.assert_trees_all_equal_shapes_and_dtypes(
@@ -484,7 +486,7 @@ class Conv2DTransposeTest(test_utils.SequenceLayerTest):
     l = self.init_and_bind_layer(key, l, x)
 
     variables = flax.core.meta.unbox(l.variables)
-    expected_variables = {
+    expected_variables: dict[str, dict[str, Any]] = {
         'params': {
             'kernel': jnp.zeros(
                 (kernel_size, kernel_size, channels, 2), param_dtype
@@ -533,7 +535,7 @@ class Conv2DTransposeTest(test_utils.SequenceLayerTest):
     l = self.init_and_bind_layer(key, l, x)
 
     variables = flax.core.meta.unbox(l.variables)
-    expected_variables = {
+    expected_variables: dict[str, dict[str, Any]] = {
         'params': {
             'kernel': jnp.zeros(
                 (kernel_size, kernel_size, channels, 2), param_dtype
@@ -542,7 +544,7 @@ class Conv2DTransposeTest(test_utils.SequenceLayerTest):
         }
     }
     if kernel_constraint is not None:
-      expected_variables['params']['kernel_constraint'] = {  # pyrefly: ignore[bad-assignment]
+      expected_variables['params']['kernel_constraint'] = {
           'scale': jnp.ones((2), param_dtype)
       }
     chex.assert_trees_all_equal_shapes_and_dtypes(

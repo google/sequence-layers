@@ -164,7 +164,7 @@ class MultiSourceDotProductAttentionTest(test_utils.SequenceLayerTest):
         x,
         training=False,
         constants=constants,
-        **test_utils.get_grad_tols(l, x, param_dtype, compute_dtype),  # pyrefly: ignore[bad-argument-type]
+        **test_utils.get_grad_tols(l, x, param_dtype, compute_dtype),
     )
 
   @parameterized.product(
@@ -215,7 +215,7 @@ class MultiSourceDotProductAttentionTest(test_utils.SequenceLayerTest):
     l = self.init_and_bind_layer(key, l, x, constants=constants)
 
     bf16_params = test_utils.cast_from_to(
-        l.variables, jnp.float32, jnp.bfloat16  # pyrefly: ignore[bad-argument-type]
+        l.variables, jnp.float32, jnp.bfloat16
     )
     l = l.bind(bf16_params)
     y = l.layer(x, training=False, constants=constants)

@@ -14,7 +14,8 @@
 """Recurrent layers."""
 
 import dataclasses
-from typing import Callable, Literal
+import typing
+from typing import Callable, Literal, Protocol, TypeAlias
 
 import einops
 import flax.linen as nn
@@ -88,7 +89,7 @@ class LSTM(types.SequenceLayer):
 
     units: int
     compute_dtype: types.DType | None = None
-    param_dtype: types.DType | None = jnp.float32  # pyrefly: ignore[bad-assignment]
+    param_dtype: types.DType = jnp.float32
     precision: nn.linear.PrecisionLike = None
     activation: Callable[[jax.Array], jax.Array] = jax.nn.tanh
     recurrent_activation: Callable[[jax.Array], jax.Array] = jax.nn.sigmoid
@@ -148,7 +149,7 @@ class LSTM(types.SequenceLayer):
         '...d,dh->...h',
         output_shape=(4 * self.config.units,),
         compute_dtype=self.config.compute_dtype,
-        param_dtype=self.config.param_dtype,  # pyrefly: ignore[bad-argument-type]
+        param_dtype=self.config.param_dtype,
         precision=self.config.precision,
         kernel_init=self.config.kernel_init,
         kernel_sharding=self.config.kernel_sharding,
@@ -159,7 +160,7 @@ class LSTM(types.SequenceLayer):
         '...u,uh->...h',
         output_shape=(4 * self.config.units,),
         compute_dtype=self.config.compute_dtype,
-        param_dtype=self.config.param_dtype,  # pyrefly: ignore[bad-argument-type]
+        param_dtype=self.config.param_dtype,
         precision=self.config.precision,
         kernel_init=self.config.recurrent_kernel_init,
         kernel_sharding=self.config.recurrent_kernel_sharding,
@@ -272,8 +273,8 @@ def _rnn_real_param_init(
   def init(
       key: jax.Array,
       shape: types.Shape,
-      dtype: types.DType = jnp.float32,  # pyrefly: ignore[bad-function-definition]
-  ) -> jt.Float[jt.ArrayT, 'e']:  # pyrefly: ignore[unknown-name]
+      dtype: types.DType = jnp.float32,
+  ) -> jt.Float[jt.ArrayT, 'e']:
     unif = jax.random.uniform(key, shape=shape)
     # Proportional to area in a ring.
     a_real = 0.5 * jnp.log(unif * (max_rad**2 - min_rad**2) + min_rad**2 + eps)
@@ -295,12 +296,31 @@ def _rnn_imag_param_init(
   def init(
       key: jax.Array,
       shape: types.ShapeLike,
-      dtype: types.DType = jnp.float32,  # pyrefly: ignore[bad-function-definition]
-  ) -> jt.Float[jt.ArrayT, 'e']:  # pyrefly: ignore[unknown-name]
+      dtype: types.DType = jnp.float32,
+  ) -> jt.Float[jt.ArrayT, 'e']:
     unif = jax.random.uniform(key, shape=shape)
     return (jnp.pi * max_rad * unif).astype(dtype)
 
   return init
+
+
+_RealOrComplex: TypeAlias = jax.Array | recurrentgemma.complex_lib.Complex
+
+
+class _LinearScanFn(Protocol):
+  """Type protocol for recurrentgemma.scan.linear_scan."""
+
+  def __call__(
+      self,
+      *,
+      x: _RealOrComplex,
+      a: _RealOrComplex,
+      h0: _RealOrComplex | None = None,
+      scan_type: recurrentgemma.common.ScanType = ...,
+      sharding_spec: recurrentgemma.scan.ShardingSpec | None = None,
+      unroll: int = 1,
+  ) -> tuple[_RealOrComplex, _RealOrComplex]:
+    ...
 
 
 class RGLRU(types.SequenceLayer):
@@ -326,7 +346,7 @@ class RGLRU(types.SequenceLayer):
     units: int
     num_heads: int
     scan_type: 'RGLRU.ScanType' = 'auto'
-    scan_sharding: types.Sharding | None = None
+    scan_sharding: recurrentgemma.scan.ShardingSpec | None = None
     only_real: bool = True
     min_rad: float = 0.9
     # Sharding for the `A` real and imaginary parameters.
@@ -343,7 +363,7 @@ class RGLRU(types.SequenceLayer):
     # (2 * units_per_head)] if complex.
     gate_bias_sharding: types.Sharding | None = None
     compute_dtype: types.DType | None = None
-    param_dtype: types.DType | None = jnp.float32  # pyrefly: ignore[bad-assignment]
+    param_dtype: types.DType = jnp.float32
     # An optional name for the layer.
     name: str | None = None
 
@@ -414,7 +434,7 @@ class RGLRU(types.SequenceLayer):
   def merged_to_complex(
       self,
       x: jt.Float[jt.ArrayT, '*b'],
-  ) -> recurrentgemma.complex_lib.RealOrComplex:
+  ) -> _RealOrComplex:
     """Returns a (complex) array from a merged array.
 
     A merged array is one where the first half over the last axis represents the
@@ -438,7 +458,7 @@ class RGLRU(types.SequenceLayer):
       self,
       real: jt.Float[jt.ArrayT, '*b'],
       imag: jt.Float[jt.ArrayT, '*b'] | None,
-  ) -> recurrentgemma.complex_lib.RealOrComplex:
+  ) -> _RealOrComplex:
     """Based on the settings, creates a (complex) number in the correct format.
 
     Args:
@@ -455,10 +475,11 @@ class RGLRU(types.SequenceLayer):
       assert imag is None
       return real
 
+    assert imag is not None
     if self.use_custom_complex(real.dtype):
-      return recurrentgemma.complex_lib.Complex(real, imag)  # pyrefly: ignore[bad-argument-type, bad-return]
+      return recurrentgemma.complex_lib.Complex(real, imag)
     else:
-      return real + 1j * imag  # pyrefly: ignore[unsupported-operation]
+      return real + 1j * imag
 
   def use_custom_complex(self, real_dtype: jnp.dtype) -> bool:
     return (
@@ -469,7 +490,7 @@ class RGLRU(types.SequenceLayer):
   @jt.typed
   def complex_to_merged(
       self,
-      x: recurrentgemma.complex_lib.RealOrComplex,
+      x: _RealOrComplex,
   ) -> jt.Float[jt.ArrayT, '*b']:
     """Returns a merged array from a (complex) array.
 
@@ -499,7 +520,7 @@ class RGLRU(types.SequenceLayer):
       segment_pos: jax.Array,
   ) -> tuple[types.Sequence, jax.Array]:
     mask = x.mask
-    x = x.values
+    x_values = x.values
 
     width_output = (
         self.config.units if self.config.only_real else self.config.units // 2
@@ -544,7 +565,7 @@ class RGLRU(types.SequenceLayer):
         kernel_sharding=self.config.gate_kernel_sharding,
         bias_sharding=self.config.gate_bias_sharding,
         compute_dtype=self.config.compute_dtype,
-        param_dtype=self.config.param_dtype,  # pyrefly: ignore[bad-argument-type]
+        param_dtype=self.config.param_dtype,
         name='input_gate',
     )
     a_gate = utils.FlaxEinsumDense(
@@ -559,12 +580,12 @@ class RGLRU(types.SequenceLayer):
         kernel_sharding=self.config.gate_kernel_sharding,
         bias_sharding=self.config.gate_bias_sharding,
         compute_dtype=self.config.compute_dtype,
-        param_dtype=self.config.param_dtype,  # pyrefly: ignore[bad-argument-type]
+        param_dtype=self.config.param_dtype,
         name='a_gate',
     )
 
-    x, a_real_param, a_imag_param = nn.dtypes.promote_dtype(
-        x,
+    x_values, a_real_param, a_imag_param = nn.dtypes.promote_dtype(
+        x_values,
         a_real_param,
         a_imag_param,
         dtype=self.config.compute_dtype,
@@ -572,7 +593,7 @@ class RGLRU(types.SequenceLayer):
 
     # Group x into heads.
     x_heads = einops.rearrange(
-        x, '... (h i) -> ... h i', h=self.config.num_heads
+        x_values, '... (h i) -> ... h i', h=self.config.num_heads
     )
 
     # Compute input and `A` gates.
@@ -591,24 +612,30 @@ class RGLRU(types.SequenceLayer):
         -8.0 * gate_a * recurrentgemma.complex_lib.softplus(a_real_param)
     )
 
+    a: _RealOrComplex
     if self.config.only_real:
       a = recurrentgemma.complex_lib.exp(log_a_real)
     else:
       log_a_imag = a_imag_param * gate_a
       log_a_complex = self.real_imag_complex(log_a_real, log_a_imag)
-      a = recurrentgemma.complex_lib.exp(log_a_complex)
+      # TODO(b/578058002): Collapse branches once recurrentgemma.complex_lib.exp
+      # accepts the Real | Complex union directly.
+      if isinstance(log_a_complex, recurrentgemma.complex_lib.Complex):
+        a = recurrentgemma.complex_lib.exp(log_a_complex)
+      else:
+        a = recurrentgemma.complex_lib.exp(log_a_complex)
 
     # Since A = |A| e^(i*θ), log A = log |A| + i*θ.
     # Real(log A) = log |A| therefore |A|^2 = e^(2*Real(log A))
     mag_a_squared = recurrentgemma.complex_lib.exp(2 * log_a_real)
 
-    x = self.merged_to_complex(x)
+    x_complex = self.merged_to_complex(x_values)
 
     assert h.dtype == jnp.float32, h.dtype
-    h = self.merged_to_complex(h)
+    h_complex = self.merged_to_complex(h)
 
     # Gate the input.
-    gated_x = x * gate_x  # pyrefly: ignore[unsupported-operation]
+    gated_x = x_complex * gate_x
 
     # Apply gamma normalization to the input. We need to clip the derivatives of
     # `sqrt` in order to prevent NaNs during training in bfloat16.
@@ -623,17 +650,18 @@ class RGLRU(types.SequenceLayer):
 
     # TODO(b/398200724): Add masking support to the scan and skip state updates
     # on invalid timesteps.
-    y, h = recurrentgemma.scan.linear_scan(
+    linear_scan = typing.cast(_LinearScanFn, recurrentgemma.scan.linear_scan)
+    y_complex, h_complex = linear_scan(
         x=normalized_x,
         a=a * (1 - reset[..., jnp.newaxis]),
-        h0=h,
+        h0=h_complex,
         scan_type=self._scan_type,
-        sharding_spec=self.config.scan_sharding,  # pyrefly: ignore[bad-argument-type]
+        sharding_spec=self.config.scan_sharding,
         unroll=128,
     )
 
-    y = self.complex_to_merged(y)
-    h = self.complex_to_merged(h)
+    y = self.complex_to_merged(y_complex)
+    h = self.complex_to_merged(h_complex)
     assert h.dtype == jnp.float32, h.dtype
     return types.Sequence(y, mask), h
 

@@ -27,7 +27,7 @@ import reprlib
 import sys
 import types
 import typing
-from typing import Any, Callable, Generic, Iterable, MutableMapping, ParamSpec, Protocol, Self, Sequence as TypingSequence, TypeVar, override
+from typing import Any, Callable, Concatenate, Generic, Iterable, MutableMapping, ParamSpec, Protocol, Self, Sequence as TypingSequence, TypeAlias, TypeVar, override
 
 from absl import logging
 from flax import linen as nn
@@ -177,11 +177,27 @@ class QuantizationProviderT(Protocol):
     """
 
 
+class _JnpScalarType(Protocol):
+  """A `jnp` scalar type such as `jnp.float32` (mirrors JAX's private `_ScalarType`)."""
+
+  @property
+  def dtype(self) -> np.dtype:
+    ...
+
+  @property
+  def __numpy_dtype__(self) -> np.dtype:
+    ...
+
+  def __call__(self, x: Any, /) -> jax.Array:
+    ...
+
+
 # SequenceLayer type aliases:
 State = jt.AnyPyTree
 ShapeLike = list[int] | tuple[int, ...]
 Shape = tuple[int, ...]
-DType = np.dtype
+_DTypeT = TypeVar('_DTypeT', bound=np.generic)
+DType: TypeAlias = np.dtype[_DTypeT] | _JnpScalarType
 ShapeDType = jax.ShapeDtypeStruct
 Constants = MutableMapping[str, jt.AnyPyTree]
 Emits = jt.AnyPyTree
@@ -288,9 +304,9 @@ def validate_receptive_field_per_step(
     validate_receptive_field(rf)
 
 
-def sequence_mask(lengths: LengthsT, maxlen: int) -> MaskT:
+def sequence_mask(lengths: LengthsT, maxlen: int) -> jt.Bool[jax.Array, 'B T']:
   return (
-      jnp.arange(maxlen)[jnp.newaxis, :] < jnp.asarray(lengths)[:, jnp.newaxis]  # pyrefly: ignore[bad-return]
+      jnp.arange(maxlen)[jnp.newaxis, :] < jnp.asarray(lengths)[:, jnp.newaxis]
   )
 
 
@@ -383,7 +399,7 @@ class Sequence(
 
   @property
   @override
-  def dtype(self) -> DType:
+  def dtype(self) -> np.dtype:
     """Returns the dtype of the sequence values."""
     return self.values.dtype
 
@@ -393,9 +409,13 @@ class Sequence(
       cls, values: ValuesT, lengths: LengthsT, is_masked: bool = False
   ) -> 'Sequence':
     """Returns a Sequence for values, with masking information from lengths."""
-    values = jnp.asarray(values)  # pyrefly: ignore[bad-assignment]
-    mask = sequence_mask(lengths, maxlen=values.shape[1])
-    return MaskedSequence(values, mask) if is_masked else Sequence(values, mask)
+    values_arr = jnp.asarray(values)
+    mask = sequence_mask(lengths, maxlen=values_arr.shape[1])
+    return (
+        MaskedSequence(values_arr, mask)
+        if is_masked
+        else Sequence(values_arr, mask)
+    )
 
   @classmethod
   @override
@@ -443,9 +463,9 @@ class Sequence(
   @override
   def apply_values(
       self,
-      values_fn: Callable[..., NewValuesT],
-      *args: ApplyValuesParams.args,  # pyrefly: ignore[not-a-type]
-      **kwargs: ApplyValuesParams.kwargs,  # pyrefly: ignore[not-a-type]
+      values_fn: Callable[Concatenate[ValuesT, ApplyValuesParams], NewValuesT],
+      *args: ApplyValuesParams.args,
+      **kwargs: ApplyValuesParams.kwargs,
   ) -> 'Sequence[NewValuesT, MaskT]':
     """Transforms values with values_fn, assuming result is unmasked."""
     return Sequence(values_fn(self.values, *args, **kwargs), self.mask)
@@ -453,9 +473,11 @@ class Sequence(
   @override
   def apply_values_masked(
       self,
-      values_fn: Callable[..., NewValuesT],
-      *args: ApplyValuesMaskedParams.args,  # pyrefly: ignore[not-a-type]
-      **kwargs: ApplyValuesMaskedParams.kwargs,  # pyrefly: ignore[not-a-type]
+      values_fn: Callable[
+          Concatenate[ValuesT, ApplyValuesMaskedParams], NewValuesT
+      ],
+      *args: ApplyValuesMaskedParams.args,
+      **kwargs: ApplyValuesMaskedParams.kwargs,
   ) -> 'Sequence[NewValuesT, MaskT]':
     """Transforms values with values_fn, preserving masked state."""
     return type(self)(values_fn(self.values, *args, **kwargs), self.mask)
@@ -463,9 +485,11 @@ class Sequence(
   @override
   def apply(
       self,
-      apply_fn: Callable[..., tuple[NewValuesT, NewMaskT]],
-      *args: ApplyParams.args,  # pyrefly: ignore[not-a-type]
-      **kwargs: ApplyParams.kwargs,  # pyrefly: ignore[not-a-type]
+      apply_fn: Callable[
+          Concatenate[ValuesT, MaskT, ApplyParams], tuple[NewValuesT, NewMaskT]
+      ],
+      *args: ApplyParams.args,
+      **kwargs: ApplyParams.kwargs,
   ) -> 'Sequence[NewValuesT, NewMaskT]':
     """Transforms values/mask with apply_fn, assuming result is unmasked."""
     values, mask = apply_fn(self.values, self.mask, *args, **kwargs)
@@ -474,14 +498,14 @@ class Sequence(
   @override
   def apply_masked(
       self,
-      apply_fn: Callable[..., tuple[NewValuesT, NewMaskT]],
-      *args: ApplyMaskedParams.args,  # pyrefly: ignore[not-a-type]
-      **kwargs: ApplyMaskedParams.kwargs,  # pyrefly: ignore[not-a-type]
+      apply_fn: Callable[
+          Concatenate[ValuesT, MaskT, ApplyMaskedParams],
+          tuple[NewValuesT, NewMaskT],
+      ],
+      *args: ApplyMaskedParams.args,
+      **kwargs: ApplyMaskedParams.kwargs,
   ) -> 'Sequence[NewValuesT, NewMaskT]':
     """Transforms values/mask with apply_fn, preserving masked state."""
-    # TODO(rryan): Dig into bug preventing the use of
-    # Callable[Concatenate[ValuesT, MaskT, ApplyMaskedParams], tuple[ValuesT,
-    # MaskT]] for apply_fn.
     values, mask = apply_fn(self.values, self.mask, *args, **kwargs)
     return type(self)(values, mask)
 
@@ -519,8 +543,8 @@ class Sequence(
   @override
   def pad_time(
       self,
-      pad_left: jt.ScalarInt,
-      pad_right: jt.ScalarInt,
+      pad_left: int | jax.Array | np.integer,
+      pad_right: int | jax.Array | np.integer,
       valid: bool,
       pad_value: jt.Scalar | None = None,
   ) -> Self:
@@ -539,14 +563,16 @@ class Sequence(
     pad_value = 0.0 if pad_value is None else pad_value
     if not pad_left and not pad_right:
       return self
+    # jnp.pad's stub omits np.integer from PadValueLike.
+    time_pad = typing.cast(list[int | jax.Array], [pad_left, pad_right])
     values = jnp.pad(
         self.values,
-        [[0, 0], [pad_left, pad_right]] + [[0, 0]] * (values_rank - 2),
+        [[0, 0], time_pad] + [[0, 0]] * (values_rank - 2),
         constant_values=jnp.asarray(pad_value).astype(self.values.dtype),
     )
     mask = jnp.pad(
         self.mask,
-        [[0, 0], [pad_left, pad_right]],  # pyrefly: ignore[bad-argument-type]
+        [[0, 0], time_pad],
         constant_values=valid,
     )
     return_type = type(self)
@@ -554,7 +580,7 @@ class Sequence(
     # a MaskedSequence, even if the input was.
     if isinstance(self, MaskedSequence) and not valid and pad_value != 0.0:
       return_type = Sequence
-    return return_type(values, mask)  # pyrefly: ignore[bad-return]
+    return typing.cast(Self, return_type(values, mask))
 
   def reverse_time(self) -> Self:
     """Reverses the sequence along the time dimension.
@@ -570,16 +596,16 @@ class Sequence(
         jnp.flip(self.values, axis=1), jnp.flip(self.mask, axis=1)
     )
 
-  def pad_to_multiple(self, block_size: jt.ScalarInt) -> Self:
-    pad_length = (  # pyrefly: ignore[unsupported-operation]
-        self.shape[1] + block_size - 1  # pyrefly: ignore[unsupported-operation]
+  def pad_to_multiple(self, block_size: int | jax.Array | np.integer) -> Self:
+    pad_length = (
+        self.shape[1] + block_size - 1
     ) // block_size * block_size - self.shape[1]
     return self.pad_time(pad_left=0, pad_right=pad_length, valid=False)
 
   @override
   def mask_invalid(self, mask_value: complex | None = None) -> 'Sequence':
     """Returns a sequence with invalid timesteps replaced with mask_value."""
-    raise NotImplementedError('Replaced below.')
+    return mask_invalid(self, mask_value)
 
   @override
   def unmask(self) -> 'Sequence':
@@ -598,9 +624,11 @@ class MaskedSequence(
   @override
   def apply_values_masked(
       self,
-      values_fn: Callable[..., NewValuesT],
-      *args: ApplyValuesMaskedParams.args,  # pyrefly: ignore[not-a-type]
-      **kwargs: ApplyValuesMaskedParams.kwargs,  # pyrefly: ignore[not-a-type]
+      values_fn: Callable[
+          Concatenate[ValuesT, ApplyValuesMaskedParams], NewValuesT
+      ],
+      *args: ApplyValuesMaskedParams.args,
+      **kwargs: ApplyValuesMaskedParams.kwargs,
   ) -> 'MaskedSequence[NewValuesT, MaskT]':
     return typing.cast(
         MaskedSequence,
@@ -610,9 +638,12 @@ class MaskedSequence(
   @override
   def apply_masked(
       self,
-      apply_fn: Callable[..., tuple[NewValuesT, NewMaskT]],
-      *args: ApplyMaskedParams.args,  # pyrefly: ignore[not-a-type]
-      **kwargs: ApplyMaskedParams.kwargs,  # pyrefly: ignore[not-a-type]
+      apply_fn: Callable[
+          Concatenate[ValuesT, MaskT, ApplyMaskedParams],
+          tuple[NewValuesT, NewMaskT],
+      ],
+      *args: ApplyMaskedParams.args,
+      **kwargs: ApplyMaskedParams.kwargs,
   ) -> 'MaskedSequence[NewValuesT, NewMaskT]':
     return typing.cast(
         MaskedSequence,
@@ -649,10 +680,6 @@ def mask_invalid(
     result_type = Sequence
   masked_values = jnp.where(expanded_mask, sequence.values, masked_values)
   return result_type(masked_values, sequence.mask)
-
-
-# Defined outside of Sequence so that mask_invalid can return a MaskedSequence.
-Sequence.mask_invalid = mask_invalid  # pyrefly: ignore[bad-assignment]
 
 
 class MetaSequenceT(abc.ABCMeta):
@@ -728,9 +755,11 @@ def _add_custom_checker_lookup_fn(lookup_fn):
   if hasattr(typeguard, 'checker_lookup_functions'):
     # Recent `typeguard` has different API.
     checker_lookup_fns = typeguard.checker_lookup_functions
-  elif hasattr(typeguard, 'config'):
+  elif hasattr(typeguard, 'config') and hasattr(
+      typeguard.config, 'checker_lookup_functions'
+  ):
     # TODO(rryan): Remove once typeguard is updated
-    checker_lookup_fns = typeguard.config.checker_lookup_functions  # pyrefly: ignore[missing-attribute]
+    checker_lookup_fns = getattr(typeguard.config, 'checker_lookup_functions')
   else:
     # This typeguard version (e.g. 2.13.3) doesn't support custom checkers.
     return
@@ -1904,7 +1933,7 @@ class SequenceLayerConfig(spec.SequenceLayerConfig, abc.ABC):
         (a proxy for immutability, to avoid accidental mutation via e.g. shared
         child configs).
     """
-    if not dataclasses.is_dataclass(self):
+    if not dataclasses.is_dataclass(self) or isinstance(self, type):
       raise TypeError(f'SequenceLayerConfig {self=} is not a dataclass.')
 
     unhashable = dict()
@@ -1918,7 +1947,7 @@ class SequenceLayerConfig(spec.SequenceLayerConfig, abc.ABC):
       )
 
     try:
-      return typing.cast(Self, dataclasses.replace(self, **kwargs))  # pyrefly: ignore[bad-specialization]
+      return typing.cast(Self, dataclasses.replace(self, **kwargs))
     except TypeError as type_error:
       raise AttributeError(
           'Failed to copy SequenceLayerConfig. Make sure that the kwargs keys '

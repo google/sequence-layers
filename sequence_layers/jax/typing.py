@@ -13,27 +13,35 @@
 # limitations under the License.
 """Wrappers for making jaxtyping easier to use and understand."""
 
+import typing
+from typing import Any, Callable, TypeAlias, TypeVar, Union, cast
+
 import jax
 import jax.numpy as jnp
-from jaxtyping import AbstractDtype, Bool, config as jaxtyping_config, Float, Int, PyTree, Shaped, jaxtyped, TypeCheckError
+from jaxtyping import AbstractDtype, Bool, Float, Int, PyTree, Shaped, TypeCheckError, config as jaxtyping_config, jaxtyped
 import numpy as np
 import typeguard
-from typing import Callable, TypeVar, Union
 
 
-class _MetaArrayT(type):
-  types = ()
+# TODO(b/573732454): Narrow ArrayT to jax.Array | np.ndarray internally
+# (matching OSS b259192) and fix resulting call-site errors (e.g.
+# attention/common.py).
+if typing.TYPE_CHECKING:
+  ArrayT: TypeAlias = Any
+  JaxArrayT: TypeAlias = Any
+else:
 
-  def __instancecheck__(cls, obj):
-    return isinstance(obj, cls.types)
+  class _MetaArrayT(type):
+    types = ()
 
+    def __instancecheck__(cls, obj):
+      return isinstance(obj, cls.types)
 
-class JaxArrayT(metaclass=_MetaArrayT):
-  types = (jax.Array, jax.ShapeDtypeStruct)
+  class JaxArrayT(metaclass=_MetaArrayT):
+    types = (jax.Array, jax.ShapeDtypeStruct)
 
-
-class ArrayT(metaclass=_MetaArrayT):
-  types = (JaxArrayT, np.ndarray)
+  class ArrayT(metaclass=_MetaArrayT):
+    types = (JaxArrayT, np.ndarray)
 
 
 Scalar = Shaped[ArrayT, ''] | Shaped[np.generic, ''] | Shaped[jnp.generic, '']
@@ -43,7 +51,7 @@ ScalarFloat = Float[ArrayT, ''] | Float[np.generic, ''] | Float[jnp.generic, '']
 AnyArray = Shaped[ArrayT, '...']
 
 AnyPyTree = PyTree[AnyArray]
-_F = TypeVar('_F', bound=Callable)
+_F = TypeVar('_F', bound=Callable[..., Any])
 
 # Configure jaxtyping for cleaner error messages.
 jaxtyping_config.update('jaxtyping_remove_typechecker_stack', True)
@@ -55,5 +63,5 @@ runtime_type_checking_enabled = False
 def typed(function: _F) -> _F:
   """A decorator that enables runtime type checking."""
   if runtime_type_checking_enabled:
-    return jaxtyped(function, typechecker=typeguard.typechecked)  # pyrefly: ignore[bad-return]
+    return cast(_F, jaxtyped(function, typechecker=typeguard.typechecked))
   return function

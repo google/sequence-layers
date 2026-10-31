@@ -96,7 +96,7 @@ class DotProductAttention(types.Emitting):
     # The dtype of the layer's computations.
     compute_dtype: types.DType | None = None
     # The dtype of the layer's parameters.
-    param_dtype: types.DType = jnp.float32  # pyrefly: ignore[bad-assignment]
+    param_dtype: types.DType = jnp.float32
     # The number of sink embeddings to include in the key and value.
     # Paper: https://arxiv.org/pdf/2309.17453.pdf.
     num_sink_embeddings: int = 0
@@ -139,7 +139,7 @@ class DotProductAttention(types.Emitting):
         self.config.source_name,
         self.config.num_heads,
         self.config.units_per_head,
-        self.name,  # pyrefly: ignore[bad-argument-type]
+        self.name,
     )
     if (
         self.config.attention_logits_soft_cap
@@ -190,7 +190,7 @@ class DotProductAttention(types.Emitting):
         units_per_head=self.config.units_per_head,
         use_bias=self.config.use_bias,
         precision=self.config.precision,
-        compute_dtype=self.config.compute_dtype,  # pyrefly: ignore[bad-argument-type]
+        compute_dtype=self.config.compute_dtype,
         param_dtype=self.config.param_dtype,
         # Not possible for cross attention.
         allow_combined_qkv=False,
@@ -322,14 +322,14 @@ class DotProductAttention(types.Emitting):
 
   def _get_source(self, constants: types.Constants | None) -> types.Sequence:
     return common.get_source(
-        self, self.config.source_name, constants, required_rank=3  # pyrefly: ignore[bad-argument-type]
+        self, self.config.source_name, constants, required_rank=3
     )
 
   def _get_query_positions_from_constants(
       self, constants: types.Constants | None
   ) -> types.Sequence:
     return common.get_source(
-        self, self.config.query_positions_name, constants, required_rank=2  # pyrefly: ignore[bad-argument-type]
+        self, self.config.query_positions_name, constants, required_rank=2
     )
 
   @jt.typed

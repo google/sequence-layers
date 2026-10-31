@@ -209,6 +209,17 @@ class SequenceTest(test_utils.SequenceLayerTest, spec.SequenceTest):
     y = fn(x)
     self.assertSequencesEqual(y, x)
 
+  def test_pad_numpy_integer(self):
+    x = types.Sequence(jnp.ones((2, 3, 4)), jnp.ones((2, 3), dtype=jnp.bool_))
+    self.assertSequencesEqual(
+        x.pad_time(np.int32(1), np.int64(2), valid=False),
+        x.pad_time(1, 2, valid=False),
+    )
+    self.assertSequencesEqual(
+        x.pad_to_multiple(np.int32(4)),
+        x.pad_to_multiple(4),
+    )
+
 
 class SequenceLayerConfigTest(
     test_utils.SequenceLayerTest, spec.SequenceLayerConfigTest
@@ -606,6 +617,33 @@ class StatelessPointwiseFunctorTest(
 
 class HashableArrayTest(test_utils.SequenceLayerTest, spec.HashableArrayTest):
   pass
+
+
+class DTypeAnnotationTest(test_utils.SequenceLayerTest):
+
+  def test_dtype_runtime_type_checking(self):
+    if not jt.runtime_type_checking_enabled:
+      self.skipTest('Type checking is disabled.')
+
+    @jt.typed
+    def f(dtype: types.DType) -> types.DType:
+      return dtype
+
+    @jt.typed
+    def f_subscripted(dtype: types.DType[Any]) -> types.DType[Any]:
+      return dtype
+
+    for fn in (f, f_subscripted):
+      self.assertEqual(fn(jnp.float32), jnp.float32)
+      self.assertEqual(fn(jnp.bfloat16), jnp.bfloat16)
+      self.assertEqual(fn(np.dtype('int32')), np.dtype('int32'))
+
+      with self.assertRaises(jaxtyping.TypeCheckError):
+        bad_array: Any = jnp.zeros((2, 3))
+        fn(bad_array)
+      with self.assertRaises(jaxtyping.TypeCheckError):
+        bad_str: Any = 'not_a_dtype'
+        fn(bad_str)
 
 
 if __name__ == '__main__':

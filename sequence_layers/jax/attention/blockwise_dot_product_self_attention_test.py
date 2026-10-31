@@ -186,7 +186,7 @@ class BlockwiseDotProductSelfAttentionTest(test_utils.SequenceLayerTest):
         l,
         x,
         training=False,
-        **test_utils.get_grad_tols(l, x, param_dtype, compute_dtype),  # pyrefly: ignore[bad-argument-type]
+        **test_utils.get_grad_tols(l, x, param_dtype, compute_dtype),
     )
 
   def test_query_key_value_network_supports_step(
@@ -402,38 +402,28 @@ class BlockwiseDotProductSelfAttentionTest(test_utils.SequenceLayerTest):
           method=layer_pos.layer_with_emits,
       )
 
-    y_no_pos, _ = layer_no_pos.apply(
-        variables_no_pos,
-        x,
-        training=False,
-        method=layer_no_pos.layer_with_emits,
-    )
-    y_pos, _ = layer_pos.apply(
-        variables_pos,
-        x,
-        training=False,
-        constants=constants,
-        method=layer_pos.layer_with_emits,
+    bound_no_pos = layer_no_pos.bind(variables_no_pos)
+    bound_pos = layer_pos.bind(variables_pos)
+
+    y_no_pos, _ = bound_no_pos.layer_with_emits(x, training=False)
+    y_pos, _ = bound_pos.layer_with_emits(
+        x, training=False, constants=constants
     )
     self.assertSequencesClose(y_no_pos, y_pos)
 
-    state_pos = layer_pos.apply(
-        variables_pos,
+    state_pos = bound_pos.get_initial_state(
         batch_size,
         x.channel_spec,
         training=False,
         constants=constants,
-        method=layer_pos.get_initial_state,
     )
     # state tuple: (kv_bundle, time_step, ...)
     self.assertIsNone(state_pos[1])
 
-    state_no_pos = layer_no_pos.apply(
-        variables_no_pos,
+    state_no_pos = bound_no_pos.get_initial_state(
         batch_size,
         x.channel_spec,
         training=False,
-        method=layer_no_pos.get_initial_state,
     )
     self.assertIsNotNone(state_no_pos[1])
 
@@ -448,45 +438,37 @@ class BlockwiseDotProductSelfAttentionTest(test_utils.SequenceLayerTest):
     constants_step0 = {'pos': pos_step0, 'seg': seg_step0}
 
     with self.assertRaises(ValueError):
-      layer_pos.apply(
-          variables_pos,
+      bound_pos.step_with_emits(
           x_step,
           state_pos,
           training=False,
           constants={'seg': seg_step0},
-          method=layer_pos.step_with_emits,
       )
 
     with self.assertRaises(ValueError):
-      layer_pos.apply(
-          variables_pos,
+      bound_pos.step_with_emits(
           x_step,
           state_pos,
           training=False,
           constants={'pos': pos_step0},
-          method=layer_pos.step_with_emits,
       )
 
-    y_step_no_pos, state_no_pos, _ = layer_no_pos.apply(  # pyrefly: ignore[bad-unpacking]
-        variables_no_pos,
+    y_step_no_pos, state_no_pos, _ = bound_no_pos.step_with_emits(
         x_step,
         state_no_pos,
         training=False,
-        method=layer_no_pos.step_with_emits,
     )
 
-    y_step_pos, state_pos, _ = layer_pos.apply(  # pyrefly: ignore[bad-unpacking]
-        variables_pos,
+    y_step_pos, state_pos, _ = bound_pos.step_with_emits(
         x_step,
         state_pos,
         training=False,
         constants=constants_step0,
-        method=layer_pos.step_with_emits,
     )
 
     self.assertSequencesClose(y_step_no_pos, y_step_pos)
-    self.assertIsNotNone(state_no_pos[1])  # pyrefly: ignore[bad-index]
-    self.assertIsNone(state_pos[1])  # pyrefly: ignore[bad-index]
+    self.assertIsNotNone(state_no_pos[1])
+    self.assertIsNone(state_pos[1])
 
 
 if __name__ == '__main__':

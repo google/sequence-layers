@@ -237,7 +237,7 @@ class DotProductSelfAttentionTest(test_utils.SequenceLayerTest):
         l,
         x,
         training=False,
-        **test_utils.get_grad_tols(l, x, param_dtype, compute_dtype),  # pyrefly: ignore[bad-argument-type]
+        **test_utils.get_grad_tols(l, x, param_dtype, compute_dtype),
     )
 
   @parameterized.parameters(
@@ -358,7 +358,7 @@ class DotProductSelfAttentionTest(test_utils.SequenceLayerTest):
         l,
         x,
         training=False,
-        **test_utils.get_grad_tols(l, x, param_dtype, compute_dtype),  # pyrefly: ignore[bad-argument-type]
+        **test_utils.get_grad_tols(l, x, param_dtype, compute_dtype),
     )
 
   @parameterized.parameters(True, False)
@@ -376,14 +376,14 @@ class DotProductSelfAttentionTest(test_utils.SequenceLayerTest):
     l = self.init_and_bind_layer(key, l, x)
     rngs = {'dropout': jax.random.key(1)}
 
-    y_dropout = l.apply(l.variables, x, training=True, rngs=rngs)
-    y_no_dropout = l.apply(l.variables, x, training=False, rngs=rngs)
-    y_no_dropout2 = l.apply(l.variables, x, training=False, rngs=rngs)
+    y_dropout = l.bind(l.variables, rngs=rngs).layer(x, training=True)
+    y_no_dropout = l.bind(l.variables, rngs=rngs).layer(x, training=False)
+    y_no_dropout2 = l.bind(l.variables, rngs=rngs).layer(x, training=False)
 
     chex.assert_trees_all_equal(
-        y_dropout.values, jnp.zeros_like(y_dropout.values)  # pyrefly: ignore[missing-attribute]
+        y_dropout.values, jnp.zeros_like(y_dropout.values)
     )
-    self.assertSequencesClose(y_no_dropout, y_no_dropout2)  # pyrefly: ignore[bad-argument-type]
+    self.assertSequencesClose(y_no_dropout, y_no_dropout2)
 
   def test_emit_outputs(self):
     key = jax.random.PRNGKey(1234)
@@ -555,7 +555,7 @@ class DotProductSelfAttentionTest(test_utils.SequenceLayerTest):
         l,
         x,
         training=False,
-        **test_utils.get_grad_tols(l, x, param_dtype, compute_dtype),  # pyrefly: ignore[bad-argument-type]
+        **test_utils.get_grad_tols(l, x, param_dtype, compute_dtype),
     )
 
   @parameterized.product(
@@ -598,7 +598,7 @@ class DotProductSelfAttentionTest(test_utils.SequenceLayerTest):
     l = self.init_and_bind_layer(key, l, x)
 
     bf16_params = test_utils.cast_from_to(
-        l.variables, jnp.float32, jnp.bfloat16  # pyrefly: ignore[bad-argument-type]
+        l.variables, jnp.float32, jnp.bfloat16
     )
     l = l.bind(bf16_params)
 

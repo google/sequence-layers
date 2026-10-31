@@ -99,7 +99,7 @@ class L2NormalizeTest(test_utils.SequenceLayerTest):
         layer,
         inputs,
         training=training,
-        **test_utils.get_grad_tols(layer, inputs, jnp.float32, input_dtype),  # pyrefly: ignore[bad-argument-type]
+        **test_utils.get_grad_tols(layer, inputs, jnp.float32, input_dtype),
     )
 
 
@@ -210,7 +210,7 @@ class LayerNormalizationTest(test_utils.SequenceLayerTest):
         layer,
         inputs,
         training=training,
-        **test_utils.get_grad_tols(layer, inputs, param_dtype, input_dtype),  # pyrefly: ignore[bad-argument-type]
+        **test_utils.get_grad_tols(layer, inputs, param_dtype, input_dtype),
     )
 
 
@@ -310,7 +310,7 @@ class RMSNormalizationTest(test_utils.SequenceLayerTest):
         layer,
         inputs,
         training=training,
-        **test_utils.get_grad_tols(layer, inputs, param_dtype, input_dtype),  # pyrefly: ignore[bad-argument-type]
+        **test_utils.get_grad_tols(layer, inputs, param_dtype, input_dtype),
     )
 
 
@@ -484,7 +484,7 @@ class BatchNormalizationTest(test_utils.SequenceLayerTest):
         layer,
         inputs,
         training=False,
-        **test_utils.get_grad_tols(layer, inputs, param_dtype, input_dtype),  # pyrefly: ignore[bad-argument-type]
+        **test_utils.get_grad_tols(layer, inputs, param_dtype, input_dtype),
     )
 
 
@@ -587,15 +587,17 @@ class GroupNormalizationTest(test_utils.SequenceLayerTest):
       # TODO(rryan): Test cumulative mode numerically.
       return
 
-    reduction_dims = [a for a in range(y_grouped.ndim) if a not in (0, axis)]
+    reduction_dims = tuple(
+        a for a in range(y_grouped.ndim) if a not in (0, axis)
+    )
 
     expanded_mask = types.Sequence(y_grouped, x.mask).expanded_mask()
 
     # Check each group is mean zero and unit variance.
-    mean = np.mean(  # pyrefly: ignore[no-matching-overload]
+    mean = np.mean(
         y_grouped, axis=reduction_dims, keepdims=True, where=expanded_mask
     )
-    var = np.var(  # pyrefly: ignore[no-matching-overload]
+    var = np.var(
         y_grouped, axis=reduction_dims, keepdims=True, where=expanded_mask
     )
 
@@ -653,7 +655,7 @@ class GroupNormalizationTest(test_utils.SequenceLayerTest):
         layer,
         inputs,
         training=training,
-        **test_utils.get_grad_tols(layer, inputs, param_dtype, input_dtype),  # pyrefly: ignore[bad-argument-type]
+        **test_utils.get_grad_tols(layer, inputs, param_dtype, input_dtype),
     )
 
   def test_group_normalization_zero_length_sequence(self):

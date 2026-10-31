@@ -44,8 +44,8 @@ class ShawRelativePositionEmbedding(common.RelativePositionEmbedding):
     units_per_head: int
     embedding_init: nn.initializers.Initializer = nn.linear.default_embed_init
     embedding_sharding: types.Sharding | None = None
-    param_dtype: types.DType = jnp.float32  # pyrefly: ignore[bad-assignment]
-    compute_dtype: types.DType = jnp.float32  # pyrefly: ignore[bad-assignment]
+    param_dtype: types.DType = jnp.float32
+    compute_dtype: types.DType = jnp.float32
 
     def make(self) -> 'ShawRelativePositionEmbedding':
       return ShawRelativePositionEmbedding(self)
