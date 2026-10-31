@@ -38,6 +38,7 @@ __all__ = (
     'Blockwise',
     'CheckpointGradient',
     'CombinationMode',
+    'DenseMixtureOfExperts',
     'Parallel',
     'ParallelChannels',
     'Repeat',
@@ -2014,3 +2015,427 @@ class Blockwise(WrapperMixin, types.SequenceLayer):
   @property
   def block_size(self) -> int:
     return self.config.block_size
+
+
+class DenseMixtureOfExperts(types.Emitting):
+  """A non-sparse mixture of experts layer.
+
+  All sequences are processed by all experts. The router network must output
+  unnormalized floating-point logits with channel shape `(len(layers),)`, to
+  which a softmax is applied in at least float32. Expert outputs are combined as
+  a weighted sum in at least float32 and cast to the promoted expert output
+  dtype. Emits are returned as `{'router': router_emits, 'layers':
+  layer_emits}`.
+  """
+
+  @dataclasses.dataclass(frozen=True)
+  class Config(types.SequenceLayerConfig):
+    """Config for DenseMixtureOfExperts."""
+
+    layers: TypingSequence[types.SequenceLayerConfig]
+    router: types.SequenceLayerConfig
+    # If true, or a sequence of boolean values for each layer in `layers`,
+    # indicates whether to share this DenseMixtureOfExperts's Flax parameter
+    # scope with that layer. This is useful to avoid representing the
+    # DenseMixtureOfExperts layer in the parameter tree. If child layers have
+    # conflicting parameter names, a flax.errors.NameInUseError is thrown. No
+    # parameter sharing will occur.
+    share_scope: bool | TypingSequence[bool] = False
+    name: str | None = None
+
+    def __post_init__(self):
+      # Use hashable types for sequences.
+      object.__setattr__(self, 'layers', tuple(self.layers))
+      if not isinstance(self.share_scope, bool):
+        object.__setattr__(self, 'share_scope', tuple(self.share_scope))
+
+    def make(self) -> 'DenseMixtureOfExperts':
+      return DenseMixtureOfExperts(self, name=self.name)
+
+  config: Config
+
+  def setup(self) -> None:
+    self.layers = tuple(l.make() for l in self.config.layers)
+    self.router = self.config.router.make()
+
+    utils.setup_shared_scope(self, self.layers, self.config.share_scope)
+
+    if not self.layers:
+      self._output_ratio = fractions.Fraction(1)
+      return
+
+    first, *rest = (*self.layers, self.router)
+    self._output_ratio = first.output_ratio
+    for child_layer in rest:
+      if child_layer.output_ratio != self._output_ratio:
+        raise ValueError(
+            f'{self.name}: DenseMixtureOfExperts layers and router must have'
+            f' equal output ratios: {self._output_ratio} !='
+            f' {child_layer.output_ratio} for {child_layer}.'
+        )
+
+    input_latency = first.input_latency
+    for child_layer in rest:
+      if (child_input_latency := child_layer.input_latency) != input_latency:
+        raise ValueError(
+            f'{self.name}: DenseMixtureOfExperts layers and router must have'
+            f' the same input latency. Child layer {child_layer.name} has'
+            f' input_latency={child_input_latency} which is not equal to the'
+            f" first layer's input latency ({input_latency=})."
+            f' ({self.layers=}, {self.router=})'
+        )
+
+    if self.supports_step:
+      output_latency = first.output_latency
+      for child_layer in rest:
+        if (
+            child_output_latency := child_layer.output_latency
+        ) != output_latency:
+          raise ValueError(
+              f'{self.name}: DenseMixtureOfExperts layers and router must have'
+              f' the same output latency. Child layer {child_layer.name} has'
+              f' output_latency={child_output_latency} which is not equal to'
+              f" the first layer's output latency ({output_latency=})."
+              f' ({self.layers=}, {self.router=})'
+          )
+
+  @property
+  def supports_step(self) -> bool:
+    if not self.layers:
+      return True
+    children_supports_step = all(
+        child_layer.supports_step for child_layer in self.layers
+    )
+    return children_supports_step and self.router.supports_step
+
+  @property
+  def input_latency(self) -> int:
+    return self.get_accumulated_input_latency(0)
+
+  @property
+  def output_latency(self) -> int:
+    return self.get_accumulated_output_latency(0)
+
+  @functools.cached_property
+  def receptive_field_per_step(self) -> dict[int, types.ReceptiveField]:
+    if not self.layers:
+      return {0: (0, 0)}
+    all_layers = (*self.layers, self.router)
+    for layer in all_layers:
+      types.validate_receptive_field_per_step(layer.receptive_field_per_step)
+    num_steps = math.lcm(
+        *(len(layer.receptive_field_per_step) for layer in all_layers)
+    )
+    rf_per_step = {}
+    for step in range(num_steps):
+      rf_abs = None
+      for layer in all_layers:
+        rf_abs = utils.receptive_field_union(
+            rf_abs,
+            utils.layer_receptive_field_at(layer, step),
+        )
+      if rf_abs is not None:
+        offset = step // self.output_ratio
+        rf_per_step[step] = (rf_abs[0] - offset, rf_abs[1] - offset)
+      else:
+        rf_per_step[step] = None
+    types.validate_receptive_field_per_step(rf_per_step)
+    return rf_per_step
+
+  def get_accumulated_input_latency(self, input_latency: int) -> int:
+    """Latency of DenseMixtureOfExperts is the same for all layers and router."""
+    if not self.layers:
+      return input_latency
+
+    latencies = [
+        layer.get_accumulated_input_latency(input_latency)
+        for layer in (*self.layers, self.router)
+    ]
+
+    if len(set(latencies)) > 1:
+      raise ValueError(
+          f'{self.name}: DenseMixtureOfExperts layers and router must have the'
+          f' same accumulated input latency. Got: {latencies} for'
+          f' {input_latency=}.'
+      )
+
+    return latencies[0]
+
+  def get_accumulated_output_latency(self, output_latency: int) -> int:
+    """Latency of DenseMixtureOfExperts is the same for all layers and router."""
+    if not self.layers:
+      return output_latency
+
+    latencies = [
+        layer.get_accumulated_output_latency(output_latency)
+        for layer in (*self.layers, self.router)
+    ]
+
+    if len(set(latencies)) > 1:
+      raise ValueError(
+          f'{self.name}: DenseMixtureOfExperts layers and router must have the'
+          f' same accumulated output latency. Got: {latencies} for'
+          f' {output_latency=}.'
+      )
+    return latencies[0]
+
+  @property
+  def block_size(self) -> int:
+    if not self.layers:
+      return 1
+    return math.lcm(
+        self.router.block_size,
+        *(child_layer.block_size for child_layer in self.layers),
+    )
+
+  @property
+  def output_ratio(self) -> fractions.Fraction:
+    return self._output_ratio
+
+  def get_initial_state(
+      self,
+      batch_size: int,
+      input_spec: types.ChannelSpec,
+      *,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> types.State:
+    """Returns initial state for the layer."""
+    if not self.layers:
+      return ((), ())
+
+    router_state = self.router.get_initial_state(
+        batch_size,
+        input_spec,
+        training=training,
+        constants=_copy_constants(constants),
+    )
+
+    layer_states = []
+    for child_layer in self.layers:
+      layer_states.append(
+          child_layer.get_initial_state(
+              batch_size,
+              input_spec,
+              training=training,
+              constants=_copy_constants(constants),
+          )
+      )
+    return (router_state, tuple(layer_states))
+
+  @nn.nowrap
+  def get_output_shape(
+      self,
+      input_shape: types.ShapeLike,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.Shape:
+    if not self.layers:
+      return tuple(input_shape)
+
+    router_shape = self.router.get_output_shape(
+        input_shape, constants=_copy_constants(constants)
+    )
+    if router_shape != (len(self.layers),):
+      raise ValueError(
+          f'{self.name}: Router output channel shape {router_shape} does not'
+          f' match expected shape ({len(self.layers)},).'
+      )
+
+    output_shapes = [
+        child_layer.get_output_shape(
+            input_shape, constants=_copy_constants(constants)
+        )
+        for child_layer in self.layers
+    ]
+
+    if len(set(output_shapes)) != 1:
+      raise ValueError(
+          f'{self.name}: DenseMixtureOfExperts output shapes must be the same.'
+          f' {output_shapes=}'
+      )
+
+    return output_shapes[0]
+
+  @nn.nowrap
+  def get_output_dtype(
+      self,
+      input_dtype: types.DType,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.DType:
+    if not self.layers:
+      return input_dtype
+
+    router_dtype = self.router.get_output_dtype(
+        input_dtype, constants=_copy_constants(constants)
+    )
+    if not utils.is_floating(jnp.dtype(router_dtype)):
+      raise ValueError(
+          f'{self.name}: Router output dtype must be floating-point, got'
+          f' {router_dtype}.'
+      )
+
+    dtype = self.layers[0].get_output_dtype(
+        input_dtype, constants=_copy_constants(constants)
+    )
+    for child_layer in self.layers[1:]:
+      # Output dtype is determined by the experts only, matching Parallel.
+      dtype = jnp.result_type(
+          dtype,
+          child_layer.get_output_dtype(
+              input_dtype, constants=_copy_constants(constants)
+          ),
+      )
+    if not (
+        utils.is_floating(jnp.dtype(dtype))
+        or jnp.issubdtype(jnp.dtype(dtype), jnp.complexfloating)
+    ):
+      raise ValueError(
+          f'{self.name}: Expert output dtype must be floating-point or'
+          f' complex, got {dtype}.'
+      )
+    return dtype
+
+  def _combine_expert_outputs(
+      self,
+      router_logits: types.Sequence,
+      expert_outputs: TypingSequence[types.Sequence],
+  ) -> types.Sequence:
+    if router_logits.channel_shape != (len(self.layers),):
+      raise ValueError(
+          f'{self.name}: Router output channel shape'
+          f' {router_logits.channel_shape} does not match expected shape'
+          f' ({len(self.layers)},).'
+      )
+    if not utils.is_floating(jnp.dtype(router_logits.dtype)):
+      raise ValueError(
+          f'{self.name}: Router output dtype must be floating-point, got'
+          f' {router_logits.dtype}.'
+      )
+
+    output_shapes = [y.channel_shape for y in expert_outputs]
+    if len(set(output_shapes)) != 1:
+      raise ValueError(
+          f'{self.name}: DenseMixtureOfExperts output shapes must be the same.'
+          f' {output_shapes=}'
+      )
+
+    output_dtype = jnp.result_type(*(y.dtype for y in expert_outputs))
+    if not (
+        utils.is_floating(output_dtype)
+        or jnp.issubdtype(output_dtype, jnp.complexfloating)
+    ):
+      raise ValueError(
+          f'{self.name}: Expert output dtype must be floating-point or'
+          f' complex, got {output_dtype}.'
+      )
+
+    router_weights = utils.run_in_at_least_fp32(
+        jax.nn.softmax, restore_dtypes=False
+    )(router_logits.values)
+    acc_dtype = jnp.result_type(router_weights.dtype, output_dtype)
+    unstacked_weights = jnp.unstack(router_weights.astype(acc_dtype), axis=-1)
+
+    values = None
+    mask = router_logits.mask
+    for y, router_weight in zip(expert_outputs, unstacked_weights, strict=True):
+      if y.shape[:2] != router_weight.shape:
+        raise ValueError(
+            f'{self.name}: Expert output {y.shape=} batch/time dimensions do'
+            f' not match router output {router_logits.shape=}.'
+        )
+      expanded_weight = jnp.reshape(
+          router_weight, router_weight.shape + (1,) * (y.ndim - 2)
+      )
+      weighted_y = y.values.astype(acc_dtype) * expanded_weight
+      values = weighted_y if values is None else values + weighted_y
+      mask = utils.combine_mask(mask, y.mask)
+
+    assert values is not None
+    return types.Sequence(values.astype(output_dtype), mask)
+
+  @types.check_step_with_emits
+  def step_with_emits(
+      self,
+      x: types.Sequence,
+      state: types.State,
+      *,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> tuple[types.Sequence, types.State, types.Emits]:
+    new_layer_states = []
+    layer_emits = {}
+
+    if not isinstance(state, tuple) or len(state) != 2:
+      raise ValueError(
+          f'{type(self)=} {self.path=} received unexpected state structure:'
+          f' expected (router_state, layer_states), got {state=}.'
+      )
+    router_state, layer_states = state
+
+    if len(self.layers) != len(layer_states):
+      raise ValueError(
+          f'{type(self)=} {self.path=} received unexpected state structure:'
+          f' {len(self.layers)=} != {len(layer_states)=}:'
+          f' {state=} {[type(l) for l in self.layers]=}'
+      )
+    if not self.layers:
+      return x, state, {'router': (), 'layers': layer_emits}
+
+    router_logits, router_state, router_emits = self.router.step_with_emits(
+        x,
+        router_state,
+        training=training,
+        constants=_copy_constants(constants),
+    )
+
+    expert_outputs = []
+    for child_layer, layer_state in zip(self.layers, layer_states, strict=True):
+      y, layer_state, layer_emits_i = child_layer.step_with_emits(
+          x,
+          layer_state,
+          training=training,
+          constants=_copy_constants(constants),
+      )
+      expert_outputs.append(y)
+      new_layer_states.append(layer_state)
+      assert child_layer.name is not None
+      utils.insert_with_unique_key(layer_emits, child_layer.name, layer_emits_i)
+
+    y = self._combine_expert_outputs(router_logits, expert_outputs)
+    state = (router_state, tuple(new_layer_states))
+    emits = {'router': router_emits, 'layers': layer_emits}
+
+    return y, state, emits
+
+  @types.check_layer_with_emits
+  def layer_with_emits(
+      self,
+      x: types.Sequence,
+      *,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> tuple[types.Sequence, types.Emits]:
+    layer_emits = {}
+
+    if not self.layers:
+      return x, {'router': (), 'layers': layer_emits}
+
+    router_logits, router_emits = self.router.layer_with_emits(
+        x, training=training, constants=_copy_constants(constants)
+    )
+
+    expert_outputs = []
+    for child_layer in self.layers:
+      y, layer_emits_i = child_layer.layer_with_emits(
+          x, training=training, constants=_copy_constants(constants)
+      )
+      expert_outputs.append(y)
+      assert child_layer.name is not None
+      utils.insert_with_unique_key(layer_emits, child_layer.name, layer_emits_i)
+
+    y = self._combine_expert_outputs(router_logits, expert_outputs)
+    emits = {'router': router_emits, 'layers': layer_emits}
+
+    return y, emits
