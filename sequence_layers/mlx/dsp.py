@@ -38,8 +38,7 @@ def hann_window(window_length, periodic=True, dtype=np.float32):
   """Compute a periodic Hann window."""
   if window_length == 1:
     return np.ones([1], dtype=dtype)
-  even = 1 - window_length % 2
-  n = np.asarray(window_length + int(periodic) * even - 1, dtype=dtype)
+  n = np.asarray(window_length + int(periodic) - 1, dtype=dtype)
   count = np.arange(window_length, dtype=dtype)
   return np.asarray(0.5 - 0.5 * np.cos(2 * np.pi * count / n), dtype)
 

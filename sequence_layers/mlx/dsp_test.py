@@ -446,6 +446,9 @@ class SignalUtilitiesTest(parameterized.TestCase):
     self.assertEqual(len(w), 4)
     # Periodic Hann: endpoints should not both be zero.
     self.assertGreater(w[-1], 0.0)
+    w_odd = dsp.hann_window(5, periodic=True)
+    w_sym = dsp.hann_window(6, periodic=False)
+    np.testing.assert_allclose(w_odd, w_sym[:-1], atol=1e-6)
 
   def test_frame(self):
     values = mx.arange(10).reshape(1, 10, 1).astype(mx.float32)

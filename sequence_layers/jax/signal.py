@@ -51,8 +51,7 @@ def _raised_cosine_window(
   if window_length == 1:
     return np.ones([1], dtype=dtype)
 
-  even = 1 - window_length % 2
-  n = np.asarray(window_length + int(periodic) * even - 1, dtype=dtype)
+  n = np.asarray(window_length + int(periodic) - 1, dtype=dtype)
   count = np.arange(window_length, dtype=dtype)
   cos_arg = 2 * np.pi * count / n
   return a - b * np.cos(cos_arg)
@@ -117,9 +116,8 @@ def get_window(
   Returns:
     An array containing the window of desired type and length.
   """
-  even = window_length % 2 == 0
   return np.asarray(
-      sp_signal.get_window(name, Nx=window_length, fftbins=even and periodic),
+      sp_signal.get_window(name, Nx=window_length, fftbins=periodic),
       dtype=dtype,
   )
 

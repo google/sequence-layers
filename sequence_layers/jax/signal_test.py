@@ -271,6 +271,10 @@ class OverlapAndAddTest(test_utils.SequenceLayerTest):
 class WindowTest(parameterized.TestCase):
 
   @parameterized.parameters(
+      (1, True, jnp.float32),
+      (1, False, jnp.float32),
+      (3, True, jnp.float32),
+      (3, False, jnp.float32),
       (64, True, jnp.float32),
       (64, False, jnp.float32),
       (65, True, jnp.float32),
@@ -291,7 +295,17 @@ class WindowTest(parameterized.TestCase):
     err = abs(win_dsp - win_npy).max()
     self.assertLess(err, 1e-5)
 
+    win_tf = tf.signal.hann_window(
+        length, periodic=periodic, dtype=tf.dtypes.as_dtype(np.dtype(dtype))
+    ).numpy()
+    err_tf = abs(win_dsp - win_tf).max()
+    self.assertLess(err_tf, 1e-5)
+
   @parameterized.parameters(
+      (1, True, jnp.float32),
+      (1, False, jnp.float32),
+      (3, True, jnp.float32),
+      (3, False, jnp.float32),
       (64, True, jnp.float32),
       (64, False, jnp.float32),
       (65, True, jnp.float32),
@@ -312,6 +326,12 @@ class WindowTest(parameterized.TestCase):
 
     err = abs(win_dsp - win_npy).max()
     self.assertLess(err, 1e-5)
+
+    win_tf = tf.signal.hamming_window(
+        length, periodic=periodic, dtype=tf.dtypes.as_dtype(np.dtype(dtype))
+    ).numpy()
+    err_tf = abs(win_dsp - win_tf).max()
+    self.assertLess(err_tf, 1e-5)
 
   @parameterized.parameters(
       (
@@ -335,7 +355,7 @@ class WindowTest(parameterized.TestCase):
           jnp.float32,
           False,
       ),
-      ('blackman', 65, True, jnp.float32, False),
+      ('blackman', 65, True, jnp.float32, True),
   )
   def test_get_window(self, name, length, periodic, dtype, fftbins):
     """Tests possible types for the name argument of get_window."""
@@ -358,6 +378,10 @@ class InverseStftWindowFnTest(test_utils.SequenceLayerTest):
       (128, 32),
       (64, 64),
       (64, 128),
+      (65, 32),
+      (65, 65),
+      (3, 1),
+      (3, 2),
   )
   def test_inverse_stft_window_fn(self, frame_length, frame_step):
     """Test that inverse_stft_window_fn has unit gain at each window phase."""

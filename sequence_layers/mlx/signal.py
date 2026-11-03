@@ -21,8 +21,7 @@ def _raised_cosine_window(window_length, periodic, dtype, a, b):
   """Computes a raised cosine window."""
   if window_length == 1:
     return np.ones([1], dtype=dtype)
-  even = 1 - window_length % 2
-  n = np.asarray(window_length + int(periodic) * even - 1, dtype=dtype)
+  n = np.asarray(window_length + int(periodic) - 1, dtype=dtype)
   count = np.arange(window_length, dtype=dtype)
   cos_arg = 2 * np.pi * count / n
   return a - b * np.cos(cos_arg)
