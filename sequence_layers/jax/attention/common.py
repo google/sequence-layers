@@ -30,6 +30,7 @@ from sequence_layers.jax import meta
 from sequence_layers.jax import simple
 from sequence_layers.jax import typing as jt
 from sequence_layers.jax import utils
+from sequence_layers.jax._src import dataclass_repr
 from sequence_layers.jax._src import types
 
 # A negative enough value such that it underflows to a hard zero in softmax.
@@ -160,7 +161,7 @@ def get_source(
 
 
 @dataclasses.dataclass(frozen=True)
-class QueryKeyValueProjectionConfig:
+class QueryKeyValueProjectionConfig(dataclass_repr.DataclassReprMixin):
   """Configuration for QueryKeyValueProjection."""
 
   # Optional callable that returns a jnp.einsum-compatible function to use
@@ -774,7 +775,7 @@ class RelativePositionEmbedding(nn.Module):
   """Abstract base class for computing relative position biases."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(abc.ABC):
+  class Config(dataclass_repr.DataclassReprMixin, abc.ABC):
 
     @abc.abstractmethod
     def make(self) -> 'RelativePositionEmbedding':
@@ -1635,7 +1636,7 @@ class AttentionMaskFn(Protocol):
 
 
 @dataclasses.dataclass(frozen=True)
-class SegmentMask:
+class SegmentMask(dataclass_repr.DataclassReprMixin):
   """Only allow attention within the same segment ID."""
 
   def __call__(
@@ -1653,7 +1654,7 @@ class SegmentMask:
 
 
 @dataclasses.dataclass(frozen=True)
-class LocalCausalMask:
+class LocalCausalMask(dataclass_repr.DataclassReprMixin):
   """Only allow attention within a local causal window."""
 
   # The maximum number of previous timesteps each query can attend to.
@@ -1702,7 +1703,7 @@ class LocalCausalMask:
 
 
 @dataclasses.dataclass(frozen=True)
-class BlockwiseLocalCausalMask:
+class BlockwiseLocalCausalMask(dataclass_repr.DataclassReprMixin):
   """Allow bidirectional attention within blocks of a specified size."""
 
   # The size of each block.

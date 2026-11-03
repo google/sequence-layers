@@ -28,6 +28,7 @@ from sequence_layers.jax import meta
 from sequence_layers.jax import normalization
 from sequence_layers.jax import typing as jt
 from sequence_layers.jax import utils
+from sequence_layers.jax._src import dataclass_repr
 from sequence_layers.jax._src import types
 
 __all__ = (
@@ -58,7 +59,7 @@ class MakeableArrayConstraintModule(Protocol):
 
 
 @dataclasses.dataclass(frozen=True)
-class ConvArrayConstraintFactory:
+class ConvArrayConstraintFactory(dataclass_repr.DataclassReprMixin):
   """Factory for array constraints for convolution.
 
   For example, these constraints can support quantization of inputs,

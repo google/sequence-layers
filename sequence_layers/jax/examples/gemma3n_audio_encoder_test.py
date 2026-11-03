@@ -165,6 +165,19 @@ class Gemma3nEncoderTest(test_utils.SequenceLayerTest):
       self.assertEqual(l.get_output_shape(x.channel_shape), (model_dim,))
       self.verify_contract(l, x, training=False, rtol=1e-2, atol=1e-3)
 
+  def test_config_repr(self):
+    cfg = gemma3n_audio_encoder.Gemma3nAudioEncoderConfig(
+        num_layers=2,
+        einsum_factories=gemma3n_audio_encoder.EinsumFactoryConfig(
+            mlp=gemma3n_audio_encoder.FFWEinsumFactoryConfig(
+                linear=lambda **_: jnp.einsum
+            )
+        ),
+    )
+    self.assertIn('num_layers=2', repr(cfg))
+    self.assertIn('EinsumFactoryConfig(mlp=FFWEinsumFactoryConfig(', repr(cfg))
+    self.assertNotIn('AttentionEinsumFactoryConfig', repr(cfg))
+
 
 if __name__ == '__main__':
   test_utils.main()

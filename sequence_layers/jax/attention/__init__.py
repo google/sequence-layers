@@ -44,6 +44,7 @@ __all__ = (
     'MultiSourceDotProductAttention',
     'QueryAndKeyValueProjection',
     'QueryAndSharedKeyValueProjection',
+    'QueryKeyValueProjectionConfig',
     'RelativePositionEmbedding',
     'SelfAttentionEmits',
     'SeparateQueryKeyValueProjection',

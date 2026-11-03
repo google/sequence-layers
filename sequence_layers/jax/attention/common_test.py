@@ -1347,6 +1347,25 @@ class LocalDotProductAttentionHelperTest(test_utils.SequenceLayerTest):
 
     self.assertAllEqual(context_vectors, expected_context_vectors)
 
+  def test_mask_dataclass_reprs(self):
+    self.assertEqual(repr(common.SegmentMask()), 'SegmentMask()')
+    self.assertEqual(
+        repr(common.LocalCausalMask(max_past_horizon=4, max_future_horizon=0)),
+        'LocalCausalMask(max_past_horizon=4, max_future_horizon=0)',
+    )
+    self.assertEqual(
+        repr(
+            common.BlockwiseLocalCausalMask(
+                block_size=8,
+                max_past_horizon_blocks=2,
+                max_future_horizon_blocks=None,
+            )
+        ),
+        'BlockwiseLocalCausalMask('
+        'block_size=8, max_past_horizon_blocks=2,'
+        ' max_future_horizon_blocks=None)',
+    )
+
 
 if __name__ == '__main__':
   test_utils.main()

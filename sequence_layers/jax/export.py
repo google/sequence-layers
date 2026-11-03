@@ -21,6 +21,7 @@ import jax
 import jax.numpy as jnp
 import orbax.export
 from sequence_layers.jax import typing
+from sequence_layers.jax._src import dataclass_repr
 from sequence_layers.jax._src import types
 import tensorflow as tf
 
@@ -207,7 +208,7 @@ def _tree_to_input_signature(
 
 
 @dataclasses.dataclass(frozen=True)
-class Signature:
+class Signature(dataclass_repr.DataclassReprMixin):
   """A signature to export to a TensorFlow saved model."""
 
   # The function to be exported. Must take a tree of parameters as its first

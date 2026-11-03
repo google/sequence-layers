@@ -22,23 +22,23 @@ import sequence_layers.jax as sl
 
 
 @dataclasses.dataclass(frozen=True)
-class AttentionEinsumFactoryConfig:
+class AttentionEinsumFactoryConfig(sl.DataclassReprMixin):
   qkv_einsum: sl.EinsumFactoryT | None = None
   position_embedding: sl.EinsumFactoryT | None = None
 
 
 @dataclasses.dataclass(frozen=True)
-class ConvEinsumFactoryConfig:
+class ConvEinsumFactoryConfig(sl.DataclassReprMixin):
   linear: sl.EinsumFactoryT | None = None
 
 
 @dataclasses.dataclass(frozen=True)
-class FFWEinsumFactoryConfig:
+class FFWEinsumFactoryConfig(sl.DataclassReprMixin):
   linear: sl.EinsumFactoryT | None = None
 
 
 @dataclasses.dataclass(frozen=True)
-class EinsumFactoryConfig:
+class EinsumFactoryConfig(sl.DataclassReprMixin):
   """Configuration for einsum factory replacement."""
 
   # Attention einsum factory config.

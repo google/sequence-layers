@@ -24,6 +24,7 @@ import numpy as np
 from sequence_layers.jax import meta
 from sequence_layers.jax import typing as jt
 from sequence_layers.jax import utils
+from sequence_layers.jax._src import dataclass_repr
 from sequence_layers.jax._src import types
 
 __all__ = (
@@ -956,7 +957,7 @@ class WeightNormalization(nn.Module):
   """Base class for weight normalization."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(abc.ABC):
+  class Config(dataclass_repr.DataclassReprMixin, abc.ABC):
     """Base config for WeightNormalization."""
 
     @abc.abstractmethod

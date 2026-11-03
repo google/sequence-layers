@@ -20,6 +20,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from sequence_layers.jax import utils
+from sequence_layers.jax._src import dataclass_repr
 from sequence_layers.jax._src import types
 from sequence_layers.jax.attention import common
 
@@ -187,7 +188,7 @@ class DotProductSelfAttentionV2(types.Emitting):
     # Joint self and cross attention. If set, the sources listed in this
     # sequence will be used for joint cross attention alongside self attention.
     @dataclasses.dataclass(frozen=True)
-    class CrossAttentionConfig:
+    class CrossAttentionConfig(dataclass_repr.DataclassReprMixin):
       """Configuration for a cross-attention source in joint attention."""
 
       # Key to look up the rank-3 source Sequence in constants.

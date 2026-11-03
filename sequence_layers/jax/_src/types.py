@@ -14,17 +14,10 @@
 """Basic sequence types."""
 
 import abc
-import contextvars
 import dataclasses
-import enum
 import fractions
 import functools
-import importlib
-import io
 import math
-import pprint
-import reprlib
-import sys
 import types
 import typing
 from typing import Any, Callable, Concatenate, Generic, Iterable, MutableMapping, ParamSpec, Protocol, Self, Sequence as TypingSequence, TypeAlias, TypeVar, override
@@ -38,6 +31,7 @@ import jaxtyping
 import numpy as np
 from sequence_layers.jax import sharding as sharding_lib
 from sequence_layers.jax import typing as jt
+from sequence_layers.jax._src import dataclass_repr
 from sequence_layers.specs._src import types as spec
 import typeguard
 
@@ -82,7 +76,6 @@ __all__ = (
     'check_layer_with_emits',
     'check_step',
     'check_step_with_emits',
-    'register_config_repr_alias',
     'validate_padding',
     # go/keep-sorted end
 )
@@ -213,7 +206,7 @@ def _to_tuple(x: complex | list[Any]) -> complex | tuple[Any, ...]:
 
 
 @dataclasses.dataclass(frozen=True)
-class HashableArray(spec.HashableArray):
+class HashableArray(dataclass_repr.DataclassReprMixin, spec.HashableArray):
   """Hashable multidimensional array of tuples."""
 
   data: complex | tuple[Any, ...]
@@ -1663,163 +1656,9 @@ class StatelessPointwiseFunctor(
     return y
 
 
-# Maps a module name (a key of `sys.modules`) to the alias it is conventionally
-# imported as. Used to prefix `SequenceLayerConfig` constructors and non-literal
-# leaf values (functions, dtypes, initializers, enums) in config reprs so that
-# they are copy-pastable Python, e.g.
-# `sl.Dense.Config(features=8, activation=jax.nn.gelu)`.
-_CONFIG_REPR_ALIASES: dict[str, str] = {
-    'sequence_layers.jax': 'sl',
-    'sequence_layers.jax.initializers': 'sl.initializers',
-    'jax.numpy': 'jnp',
-    'jax.nn': 'jax.nn',
-    'jax.lax': 'jax.lax',
-    'flax.linen.initializers': 'nn.initializers',
-    'numpy': 'np',
-}
-
-_OMIT_DEFAULT_REPR_FIELDS: contextvars.ContextVar[bool] = (
-    contextvars.ContextVar('_OMIT_DEFAULT_REPR_FIELDS', default=True)
-)
-
-
-class _Verbatim(str):
-  """A string whose `repr` is itself, so `!r` and `pprint` emit it unquoted."""
-
-  def __repr__(self) -> str:
-    return super().__str__()
-
-
-def register_config_repr_alias(module_name: str, alias: str) -> None:
-  """Registers an import alias used to prefix `SequenceLayerConfig` reprs.
-
-  Any `SequenceLayerConfig` class or non-literal leaf value (such as a function,
-  dtype, initializer, or `Enum` member) whose qualified name is reachable from
-  `module_name` (i.e. `getattr`-ing its qualified name from the module yields
-  the exact object) is rendered as `{alias}.{qualname}`. For example, if
-  `my_project.layers` (conventionally imported as `ml`) exposes `MyLayer` with a
-  nested `Config`:
-
-    sl.register_config_repr_alias('my_project.layers', 'ml')
-    repr(ml.MyLayer.Config(x=1))  # -> 'ml.MyLayer.Config(x=1)'
-
-  Pre-registered aliases: `sequence_layers.jax` (`sl`),
-  `sequence_layers.jax.initializers` (`sl.initializers`), `jax.numpy` (`jnp`),
-  `jax.nn` (`jax.nn`), `jax.lax` (`jax.lax`), `flax.linen.initializers`
-  (`nn.initializers`), and `numpy` (`np`).
-
-  Args:
-    module_name: The fully qualified module name (a key of `sys.modules`).
-    alias: The name the module is conventionally imported as.
-  """
-  _CONFIG_REPR_ALIASES[module_name] = alias
-
-
-def _resolve_qualname(module_name: str, qualname: str) -> Any:
-  """Returns `module_name.qualname` if it is importable, otherwise None."""
-  obj = sys.modules.get(module_name)
-  for attr in qualname.split('.'):
-    if obj is None:
-      return None
-    obj = getattr(obj, attr, None)
-  return obj
-
-
-def _config_repr_name(obj: Any) -> Any:
-  """Returns a copy-pastable `_Verbatim` name for `obj`, or `obj` unchanged."""
-  if isinstance(obj, np.dtype):
-    return _Verbatim(f'jnp.dtype({obj.name!r})')
-  if (
-      repr_name := getattr(obj, '__dict__', {}).get('_sl_config_repr_name')
-  ) is not None:
-    return _Verbatim(repr_name)
-
-  if isinstance(obj, enum.Enum):
-    qualname: str | None = f'{type(obj).__qualname__}.{obj.name}'
-  else:
-    qualname = getattr(obj, '__qualname__', None)
-
-  if isinstance(qualname, str):
-    # `test_fn.<locals>.Layer.Config` -> `Layer.Config`.
-    qualname = qualname.rpartition('<locals>.')[2]
-    # Only prefix with an alias if the name actually resolves to `obj`.
-    for module_name, alias in _CONFIG_REPR_ALIASES.items():
-      if _resolve_qualname(module_name, qualname) is obj:
-        return _Verbatim(f'{alias}.{qualname}')
-    if isinstance(obj, type) and issubclass(obj, SequenceLayerConfig):
-      return _Verbatim(qualname)
-  return obj
-
-
-def _format_config_value(value: Any) -> Any:
-  """Wraps leaf values (including inside plain containers) for config reprs."""
-  if isinstance(value, SequenceLayerConfig):
-    return value
-  # Exact type checks preserve NamedTuples (e.g. PartitionSpec, ChannelSpec).
-  # pylint: disable=unidiomatic-typecheck
-  if type(value) is tuple:
-    return tuple(_format_config_value(v) for v in value)
-  if type(value) is list:
-    return [_format_config_value(v) for v in value]
-  if type(value) is dict:
-    return {
-        _format_config_value(k): _format_config_value(v)
-        for k, v in value.items()
-    }
-  # pylint: enable=unidiomatic-typecheck
-  return _config_repr_name(value)
-
-
-def _is_default_field_value(field: dataclasses.Field[Any], value: Any) -> bool:
-  """Returns whether `value` is equal to `field`'s default value."""
-  if field.default is not dataclasses.MISSING:
-    default = field.default
-  elif field.default_factory is not dataclasses.MISSING:
-    default = field.default_factory()
-  else:
-    return False
-  if value is default:
-    return True
-  if isinstance(value, (np.ndarray, jax.Array)):
-    try:
-      return bool(np.array_equal(value, default))
-    except Exception:  # pylint: disable=broad-exception-caught
-      return False
-  try:
-    return bool(value == default)
-  except Exception:  # pylint: disable=broad-exception-caught
-    return False
-
-
-def _config_repr_fields(
-    config: 'SequenceLayerConfig',
-) -> list[dataclasses.Field[Any]]:
-  """Returns the fields that should be rendered in `config`'s repr.
-
-  By default, only constructor arguments with non-default values are rendered,
-  so that the repr is concise and evaluating it re-creates an equal config. When
-  called inside `SequenceLayerConfig.verbose_repr()`, all `init=True, repr=True`
-  fields are returned, including those at their default values.
-
-  Args:
-    config: The config to render.
-  """
-  if not dataclasses.is_dataclass(config):
-    return []
-  omit_defaults = _OMIT_DEFAULT_REPR_FIELDS.get()
-  return [
-      field
-      for field in dataclasses.fields(config)
-      if field.init
-      and field.repr
-      and not (
-          omit_defaults
-          and _is_default_field_value(field, getattr(config, field.name))
-      )
-  ]
-
-
-class SequenceLayerConfig(spec.SequenceLayerConfig, abc.ABC):
+class SequenceLayerConfig(
+    dataclass_repr.DataclassReprMixin, spec.SequenceLayerConfig, abc.ABC
+):
   """Base class for SequenceLayer configuration objects.
 
   Requires a no-argument make() method which returns a SequenceLayer.
@@ -1843,71 +1682,6 @@ class SequenceLayerConfig(spec.SequenceLayerConfig, abc.ABC):
     class MyLayerConfig(sl.SequenceLayerConfig, repr_name='ml.MyLayerConfig'):
       ...
   """
-
-  def __init_subclass__(cls, *, repr_name: str | None = None, **kwargs: Any):
-    super().__init_subclass__(**kwargs)
-    if repr_name is not None:
-      # Read via cls.__dict__ so that subclasses do not inherit the override.
-      cls._sl_config_repr_name = repr_name
-    # `@dataclasses.dataclass` (which runs after `__init_subclass__`) only
-    # generates a `__repr__` if the class does not define one itself. Setting
-    # these here makes every subclass use the base class implementations,
-    # unless the subclass explicitly defines its own.
-    if '__repr__' not in cls.__dict__:
-      cls.__repr__ = SequenceLayerConfig.__repr__
-    # Guard against mixins defining `__str__` earlier in the MRO.
-    if '__str__' not in cls.__dict__:
-      cls.__str__ = SequenceLayerConfig.__str__
-
-  @reprlib.recursive_repr()
-  def __repr__(self) -> str:
-    args = ', '.join(
-        f'{field.name}={_format_config_value(getattr(self, field.name))!r}'
-        for field in _config_repr_fields(self)
-    )
-    return f'{_config_repr_name(type(self))}({args})'
-
-  def __str__(self) -> str:
-    # Delegate (rather than alias) so that custom `__repr__`s are respected.
-    return repr(self)
-
-  def verbose_repr(self, *, multiline: bool = False, width: int = 80) -> str:
-    """Returns a repr including fields at their default values.
-
-    Unlike `repr(config)`, which omits default-valued fields for concision,
-    `verbose_repr()` renders every `init=True, repr=True` field on this config
-    and any nested `SequenceLayerConfig`s. This is useful when logging configs
-    so that the recorded values do not depend on future default changes.
-
-    Args:
-      multiline: If True, formats with `pprint.pformat` across multiple lines
-        when exceeding `width`.
-      width: Maximum line width when `multiline=True`.
-    """
-    token = _OMIT_DEFAULT_REPR_FIELDS.set(False)
-    try:
-      if multiline:
-        return pprint.pformat(self, width=width)
-      return repr(self)
-    finally:
-      _OMIT_DEFAULT_REPR_FIELDS.reset(token)
-
-  def __treescope_repr__(self, path: str | None, subtree_renderer: Any) -> Any:
-    """Renders this config in Treescope with the same name as `__repr__`."""
-    # Only called by Treescope, so it has already been imported.
-    rendering_parts = importlib.import_module('treescope.rendering_parts')
-    children = rendering_parts.build_field_children(
-        self,
-        path,
-        subtree_renderer,
-        fields_or_attribute_names=_config_repr_fields(self),
-    )
-    return rendering_parts.build_foldable_tree_node_from_children(
-        prefix=f'{_config_repr_name(type(self))}(',
-        children=children,
-        suffix=')',
-        path=path,
-    )
 
   @abc.abstractmethod
   @override
@@ -1954,72 +1728,3 @@ class SequenceLayerConfig(spec.SequenceLayerConfig, abc.ABC):
           f"({list(kwargs.keys())}) you're passing to copy() are all fields "
           f'in the SequenceLayerConfig being copied: {self}, {kwargs=}'
       ) from type_error
-
-
-def _pprint_config(
-    printer: Any,
-    config: SequenceLayerConfig,
-    stream: Any,
-    indent: int,
-    allowance: int,
-    context: dict[int, int],
-    level: int,
-) -> None:
-  """Formats a config across multiple lines for `pprint`.
-
-  Mirrors `pprint`'s built-in dataclass support, which only applies to
-  dataclasses using the dataclass-generated `__repr__`. Relies on private
-  `pprint` internals, so falls back to the single-line repr if they change.
-
-  Args:
-    printer: The pretty printer.
-    config: The config to format.
-    stream: The stream to write to.
-    indent: The current indentation level.
-    allowance: The number of characters to reserve after the config.
-    context: Ids of the objects currently being formatted (for recursion
-      detection).
-    level: The current nesting depth.
-  """
-  name = _config_repr_name(type(config))
-  items = [
-      (field.name, _format_config_value(getattr(config, field.name)))
-      for field in _config_repr_fields(config)
-  ]
-  # Format into a buffer so that a failure doesn't leave partial output.
-  buffer = io.StringIO()
-  try:
-    buffer.write(f'{name}(')
-    printer._format_namespace_items(  # pylint: disable=protected-access  # No public pprint extension API.
-        items,
-        buffer,
-        indent + len(name) + 1,
-        allowance,
-        dict(context),  # Copied so that a failure can't corrupt it.
-        level,
-    )
-    buffer.write(')')
-  except Exception:  # pylint: disable=broad-exception-caught
-    stream.write(repr(config))
-  else:
-    stream.write(buffer.getvalue())
-
-
-def _register_pprint_config() -> None:
-  """Registers `_pprint_config`, if `pprint`'s internals are as expected."""
-  # `pprint` looks up formatters by `type(obj).__repr__`. Every config shares
-  # `SequenceLayerConfig.__repr__` (see `SequenceLayerConfig.__init_subclass__`)
-  # unless it defines its own, so a single entry covers all of them.
-  pretty_printer: Any = pprint.PrettyPrinter
-  # pylint: disable=protected-access  # No public pprint extension API.
-  try:
-    dispatch = pretty_printer._dispatch
-    format_items = pretty_printer._format_namespace_items
-  except AttributeError:
-    return
-  # pylint: enable=protected-access
-  if isinstance(dispatch, dict) and callable(format_items):
-    dispatch[SequenceLayerConfig.__repr__] = _pprint_config
-
-
-_register_pprint_config()

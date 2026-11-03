@@ -472,6 +472,13 @@ class ExportTest(test_utils.SequenceLayerTest):
         l, x, constants=constants, rtol=rtol, atol=atol, check_state=check_state
     )
 
+  def test_signature_repr(self):
+    sig = export.Signature(fn=jax.nn.relu, input_kwargs={'x': 1})
+    self.assertEqual(
+        repr(sig), "Signature(fn=jax.nn.relu, input_kwargs={'x': 1})"
+    )
+    self.assertIn('unknown_batch=False', sig.verbose_repr())
+
 
 if __name__ == '__main__':
   test_utils.main()

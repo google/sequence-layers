@@ -19,6 +19,7 @@ from sequence_layers.jax import backend as backend
 from sequence_layers.jax import initializers as initializers
 
 # pylint: disable=wildcard-import
+from sequence_layers.jax._src.dataclass_repr import *
 from sequence_layers.jax._src.types import *
 from sequence_layers.jax.attention import *
 from sequence_layers.jax.combinators import *

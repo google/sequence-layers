@@ -32,6 +32,7 @@ import numpy as np
 from sequence_layers.jax import meta
 from sequence_layers.jax import sharding as sharding_lib
 from sequence_layers.jax import utils
+from sequence_layers.jax._src import dataclass_repr
 from sequence_layers.jax._src import types
 from typing_extensions import override
 
@@ -110,40 +111,16 @@ __all__ = (
 )
 
 
-def _to_tuple(x: complex | list[Any]) -> complex | tuple[Any, ...]:
-  """Replaces lists in a pytree of complex with tuples."""
-  if isinstance(x, list):
-    return tuple(_to_tuple(i) for i in x)
-  else:
-    return x
-
-
-@dataclasses.dataclass(frozen=True)
-class HashableArray:
-  """Hashable multidimensional array of tuples."""
-
-  data: complex | tuple[Any, ...]
-  dtype: np.dtype
-
-  @classmethod
-  def from_array(cls, x: np.ndarray) -> 'HashableArray':
-    x = np.asarray(x)
-    return HashableArray(_to_tuple(x.tolist()), x.dtype)
-
-  def to_array(self) -> np.ndarray:
-    return np.asarray(self.data, dtype=self.dtype)
-
-
 def _to_hashable_array(
-    x: complex | np.ndarray | HashableArray,
-) -> HashableArray:
-  if isinstance(x, HashableArray):
+    x: complex | np.ndarray | types.HashableArray,
+) -> types.HashableArray:
+  if isinstance(x, types.HashableArray):
     return x
-  return HashableArray.from_array(np.asarray(x))
+  return types.HashableArray.from_array(np.asarray(x))
 
 
-def _to_array(x: complex | np.ndarray | HashableArray) -> np.ndarray:
-  if isinstance(x, HashableArray):
+def _to_array(x: complex | np.ndarray | types.HashableArray) -> np.ndarray:
+  if isinstance(x, types.HashableArray):
     return x.to_array()
   return np.asarray(x)
 
@@ -192,7 +169,7 @@ class Scale(StatelessPointwiseBroadcasting):
     # broadcastable to the channels dimension of the input. This value is cast
     # to the dtype of the input, so the type of the input is preserved.
     # PEP 484 says to use complex when you mean any numeric type.
-    scale: complex | np.ndarray | HashableArray
+    scale: complex | np.ndarray | types.HashableArray
     name: str | None = None
 
     def __post_init__(self):
@@ -218,7 +195,7 @@ class Scale(StatelessPointwiseBroadcasting):
     del training
     parameter = self._broadcast_parameter
     self._validate(parameter, x.channel_shape)
-    assert isinstance(self.config.scale, HashableArray)
+    assert isinstance(self.config.scale, types.HashableArray)
     return x.apply_values_masked(lambda v: v * parameter.astype(v.dtype))
 
 
@@ -319,7 +296,7 @@ class Add(StatelessPointwiseBroadcasting):
     # broadcastable to the channels dimension of the input. This value is cast
     # to the dtype of the input, so the type of the input is preserved.
     # PEP 484 says to use complex when you mean any numeric type.
-    shift: complex | np.ndarray | HashableArray
+    shift: complex | np.ndarray | types.HashableArray
     name: str | None = None
 
     def __post_init__(self):
@@ -345,7 +322,7 @@ class Add(StatelessPointwiseBroadcasting):
     del training
     parameter = self._broadcast_parameter
     self._validate(parameter, x.channel_shape)
-    assert isinstance(self.config.shift, HashableArray)
+    assert isinstance(self.config.shift, types.HashableArray)
     return x.apply_values(lambda v: v + parameter.astype(v.dtype))
 
 
@@ -360,7 +337,7 @@ class Maximum(StatelessPointwiseBroadcasting):
     # broadcastable to the channels dimension of the input. This value is cast
     # to the dtype of the input, so the type of the input is preserved.
     # PEP 484 says to use complex when you mean any numeric type.
-    maximum: complex | np.ndarray | HashableArray
+    maximum: complex | np.ndarray | types.HashableArray
     name: str | None = None
 
     def __post_init__(self):
@@ -386,7 +363,7 @@ class Maximum(StatelessPointwiseBroadcasting):
     del training
     parameter = self._broadcast_parameter
     self._validate(parameter, x.channel_shape)
-    assert isinstance(self.config.maximum, HashableArray)
+    assert isinstance(self.config.maximum, types.HashableArray)
     return x.apply_values(lambda v: jnp.maximum(v, parameter.astype(v.dtype)))
 
 
@@ -401,7 +378,7 @@ class Mod(StatelessPointwiseBroadcasting):
     # be broadcastable to the channels dimension of the input. This value is
     # cast to the dtype of the input, so the type of the input is preserved.
     # PEP 484 says to use complex when you mean any numeric type.
-    divisor: complex | np.ndarray | HashableArray
+    divisor: complex | np.ndarray | types.HashableArray
     name: str | None = None
 
     def __post_init__(self):
@@ -427,7 +404,7 @@ class Mod(StatelessPointwiseBroadcasting):
     del training
     parameter = self._broadcast_parameter
     self._validate(parameter, x.channel_shape)
-    assert isinstance(self.config.divisor, HashableArray)
+    assert isinstance(self.config.divisor, types.HashableArray)
     return x.apply_values_masked(
         lambda v: jnp.mod(v, parameter.astype(v.dtype))
     )
@@ -444,7 +421,7 @@ class Minimum(StatelessPointwiseBroadcasting):
     # broadcastable to the channels dimension of the input. This value is cast
     # to the dtype of the input, so the type of the input is preserved.
     # PEP 484 says to use complex when you mean any numeric type.
-    minimum: complex | np.ndarray | HashableArray
+    minimum: complex | np.ndarray | types.HashableArray
     name: str | None = None
 
     def __post_init__(self):
@@ -470,7 +447,7 @@ class Minimum(StatelessPointwiseBroadcasting):
     del training
     parameter = self._broadcast_parameter
     self._validate(parameter, x.channel_shape)
-    assert isinstance(self.config.minimum, HashableArray)
+    assert isinstance(self.config.minimum, types.HashableArray)
     return x.apply_values(lambda v: jnp.minimum(v, parameter.astype(v.dtype)))
 
 
@@ -2561,7 +2538,7 @@ class AddNoise(types.PreservesType, types.StatelessPointwise):
   use.
   """
 
-  class NoiseSampler(metaclass=abc.ABCMeta):
+  class NoiseSampler(dataclass_repr.DataclassReprMixin, metaclass=abc.ABCMeta):
 
     @abc.abstractmethod
     def sample(self, spec: types.ShapeDType, rng: jax.Array) -> jax.Array:
