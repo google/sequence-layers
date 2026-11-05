@@ -374,6 +374,36 @@ def frame(
         outer_dimensions + (num_frames, frame_length) + inner_dimensions
     )
 
+  # Performance optimization: If frame_length is a small multiple of frame_step,
+  # framing can be implemented with reshape, static slice, and concatenation.
+  # This avoids any gather or arithmetic operations, ensuring bit-exactness
+  # across all dtypes and immunity to NaN/inf poisoning.
+  if frame_length % frame_step == 0 and 1 < frame_length // frame_step <= 8:
+    k = frame_length // frame_step
+    pad_left, pad_right = utils.convolution_explicit_padding(
+        pad_mode, frame_length, frame_step, dilation_rate=1
+    )
+    num_step_blocks = num_frames + k - 1
+    needed_length = num_step_blocks * frame_step
+    pad_right = min(max(0, needed_length - x.shape[axis] - pad_left), pad_right)
+
+    if pad_left + pad_right:
+      paddings = [(0, 0)] * x.ndim
+      paddings[axis] = (pad_left, pad_right)
+      x = jnp.pad(
+          x, paddings, constant_values=jnp.array(pad_value, dtype=x.dtype)
+      )
+    if x.shape[axis] > needed_length:
+      x = jax.lax.slice_in_dim(
+          x, start_index=0, limit_index=needed_length, axis=axis
+      )
+    x = x.reshape(
+        outer_dimensions + (num_step_blocks, frame_step) + inner_dimensions
+    )
+    prefix = (slice(None),) * axis
+    window_blocks = [x[prefix + (slice(i, i + num_frames),)] for i in range(k)]
+    return jnp.concatenate(window_blocks, axis=axis + 1)
+
   # Performance optimization: If frame_length and frame_step have common
   # factors, we can reduce the number of gather indices by dividing frames into
   # "subframes". This can speed up framing by up by 10-20x if frame_length is

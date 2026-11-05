@@ -143,17 +143,23 @@ class FrameTest(test_utils.SequenceLayerTest):
     )
 
     self.assertAllEqual(
-        signal.frame(x, frame_length=2, frame_step=1, pad_mode='valid'),
+        signal.frame(
+            x, frame_length=2, frame_step=1, axis=-1, pad_mode='valid'
+        ),
         jnp.asarray([[1, 2], [2, 3], [3, 4], [4, 5]]),
     )
 
     self.assertAllEqual(
-        signal.frame(x, frame_length=2, frame_step=2, pad_mode='valid'),
+        signal.frame(
+            x, frame_length=2, frame_step=2, axis=-1, pad_mode='valid'
+        ),
         jnp.asarray([[1, 2], [3, 4]]),
     )
 
     self.assertAllEqual(
-        signal.frame(x, frame_length=2, frame_step=3, pad_mode='valid'),
+        signal.frame(
+            x, frame_length=2, frame_step=3, axis=-1, pad_mode='valid'
+        ),
         jnp.asarray([[1, 2], [4, 5]]),
     )
 
@@ -224,6 +230,58 @@ class FrameTest(test_utils.SequenceLayerTest):
         )
         self.assertEqual(y.dtype, dtype)
         self.assertAllEqual(y, y_expected)
+
+  def test_frame_fast_path_bit_exact_and_nan_safe(self):
+    # Tests the pure reshape + static slice + concat fast path when
+    # frame_length % frame_step == 0 and 1 < frame_length // frame_step <= 8.
+    for k in (2, 3, 4, 8):
+      frame_step = 4
+      frame_length = k * frame_step
+      # Create input with a NaN at index 5 and an Inf at index 10.
+      x = jnp.arange(40, dtype=jnp.float32)
+      x = x.at[5].set(jnp.nan)
+      x = x.at[10].set(jnp.inf)
+
+      framed = signal.frame(
+          x,
+          frame_length=frame_length,
+          frame_step=frame_step,
+          axis=-1,
+          pad_mode='valid',
+      )
+      expected = _tf_signal_frame(
+          x, frame_length, frame_step, axis=-1, pad_mode='valid'
+      )
+
+      # Check bit-exact match including NaNs and Infs (not poisoning neighbors).
+      np.testing.assert_array_equal(np.isnan(framed), np.isnan(expected))
+      np.testing.assert_array_equal(np.isinf(framed), np.isinf(expected))
+      finite_mask = ~(np.isnan(expected) | np.isinf(expected))
+      np.testing.assert_array_equal(framed[finite_mask], expected[finite_mask])
+
+    # Test non-float dtypes (int32, bool, complex64).
+    x_int = jnp.arange(40, dtype=jnp.int32)
+    framed_int = signal.frame(
+        x_int, frame_length=8, frame_step=2, axis=-1, pad_mode='valid'
+    )
+    expected_int = _tf_signal_frame(x_int, 8, 2, axis=-1, pad_mode='valid')
+    self.assertAllEqual(framed_int, expected_int)
+
+    x_bool = jnp.arange(40) % 2 == 0
+    framed_bool = signal.frame(
+        x_bool, frame_length=8, frame_step=2, axis=-1, pad_mode='valid'
+    )
+    expected_bool = _tf_signal_frame(x_bool, 8, 2, axis=-1, pad_mode='valid')
+    self.assertAllEqual(framed_bool, expected_bool)
+
+    x_cplx = jnp.arange(40, dtype=jnp.float32) + 1j * jnp.arange(
+        40, dtype=jnp.float32
+    )
+    framed_cplx = signal.frame(
+        x_cplx, frame_length=8, frame_step=2, axis=-1, pad_mode='valid'
+    )
+    expected_cplx = _tf_signal_frame(x_cplx, 8, 2, axis=-1, pad_mode='valid')
+    self.assertAllEqual(framed_cplx, expected_cplx)
 
 
 class OverlapAndAddTest(test_utils.SequenceLayerTest):
