@@ -17,7 +17,7 @@ import abc
 from collections.abc import Sequence as TypingSequence
 import dataclasses
 import functools
-from typing import Any, Callable, Mapping, Protocol, cast
+from typing import Any, Callable, Mapping, Protocol, cast, overload
 
 from flax import linen as nn
 from flax import struct
@@ -1767,6 +1767,166 @@ class BlockwiseLocalCausalMask(dataclass_repr.DataclassReprMixin):
     return functools.reduce(jnp.logical_and, masks)
 
 
+_LOCAL_SLIDING_WINDOW_TILE_SIZE = 128
+
+
+def _local_sliding_window_online_softmax_state(
+    *,
+    queries: QBundle,
+    kv_bundle: KVBundle,
+    logits_fn: Callable[[QBundle, KVBundle], tuple[jax.Array, jax.Array]],
+    local_block_size: int,
+    max_past_horizon: int,
+    max_future_horizon: int,
+    max_block_pairs: int,
+    precision: nn.linear.PrecisionLike,
+    qk_dtype: types.DType,
+    qkv_dtype: types.DType,
+) -> _OnlineSoftmaxWeightedSumState:
+  """Computes exact O(T * W) blocked sliding-window online softmax state."""
+  b, q_time, _, h = queries.queries.shape
+  k_time = kv_bundle.keys.shape[1]
+  assert k_time == q_time
+  nk = kv_bundle.keys.shape[2]
+  nqpk = queries.queries.shape[2] // nk
+  context_size = local_block_size + max_past_horizon + max_future_horizon
+  num_blocks = (q_time + local_block_size - 1) // local_block_size
+
+  def broadcast_batch_and_time(arr: jax.Array, time: int) -> jax.Array:
+    target_shape = (b, time) + arr.shape[2:]
+    if arr.shape != target_shape:
+      return jnp.broadcast_to(arr, target_shape)
+    return arr
+
+  @overload
+  def block_query(arr: jax.Array, padding_val: float | bool = 0) -> jax.Array:
+    ...
+
+  @overload
+  def block_query(arr: None, padding_val: float | bool = 0) -> None:
+    ...
+
+  def block_query(
+      arr: jax.Array | None, padding_val: float | bool = 0
+  ) -> jax.Array | None:
+    if arr is None:
+      return None
+    return _convert_to_block(
+        broadcast_batch_and_time(arr, q_time),
+        block_size=local_block_size,
+        padding_val=padding_val,
+        axis=1,
+    )
+
+  @overload
+  def extract_kv(arr: jax.Array, padding_val: float | bool = 0) -> jax.Array:
+    ...
+
+  @overload
+  def extract_kv(arr: None, padding_val: float | bool = 0) -> None:
+    ...
+
+  def extract_kv(
+      arr: jax.Array | None, padding_val: float | bool = 0
+  ) -> jax.Array | None:
+    if arr is None:
+      return None
+    return _extract_block_context(
+        broadcast_batch_and_time(arr, k_time),
+        block_size=local_block_size,
+        left_context=max_past_horizon,
+        right_context=max_future_horizon,
+        padding_val=padding_val,
+        axis=1,
+    )
+
+  raw_k_mask = (
+      kv_bundle.mask
+      if kv_bundle.mask is not None
+      else jnp.ones((b, k_time), dtype=jnp.bool_)
+  )
+  q_blocks = QBundle(
+      queries=block_query(queries.queries),
+      segment_ids=block_query(queries.segment_ids, padding_val=0),
+      position=block_query(queries.position, padding_val=0),
+      mask=block_query(queries.mask, padding_val=False),
+  )
+  kv_blocks = KVBundle(
+      keys=extract_kv(kv_bundle.keys.astype(qk_dtype)),
+      values=extract_kv(kv_bundle.values.astype(qkv_dtype)),
+      segment_ids=extract_kv(kv_bundle.segment_ids, padding_val=0),
+      position=extract_kv(kv_bundle.position, padding_val=0),
+      mask=extract_kv(raw_k_mask, padding_val=False),
+  )
+
+  def eval_single_block(
+      q_blk: QBundle, kv_blk: KVBundle
+  ) -> _OnlineSoftmaxWeightedSumState:
+    init_state = _online_softmax_weighted_sum_initial_state(
+        (b, local_block_size, nqpk, nk), h, jnp.float32
+    )
+    return _online_softmax_weighted_sum_step(
+        logits_fn, init_state, q_blk, kv_blk, precision=precision
+    )
+
+  def eval_block_group(
+      inputs: tuple[QBundle, KVBundle],
+  ) -> _OnlineSoftmaxWeightedSumState:
+    q_group, kv_group = inputs
+    return jax.vmap(eval_single_block, in_axes=1, out_axes=1)(q_group, kv_group)
+
+  pairs_per_block = local_block_size * context_size
+  u_chunk = max(1, max_block_pairs // pairs_per_block)
+  all_inputs = (q_blocks, kv_blocks)
+
+  if u_chunk >= num_blocks:
+    block_state = jax.checkpoint(eval_block_group, prevent_cse=False)(
+        all_inputs
+    )
+  else:
+    num_u_chunks = (num_blocks + u_chunk - 1) // u_chunk
+    u_pad = num_u_chunks * u_chunk - num_blocks
+
+    def pad_and_chunk_u(arr):
+      if u_pad:
+        paddings = [(0, 0)] * arr.ndim
+        paddings[1] = (0, u_pad)
+        arr = jnp.pad(arr, paddings, mode='constant')
+      arr = utils.split_dimension(arr, axis=1, shape=(num_u_chunks, u_chunk))
+      return jnp.moveaxis(arr, 1, 0)
+
+    chunked_inputs = jax.tree.map(pad_and_chunk_u, all_inputs)
+
+    @functools.partial(jax.checkpoint, prevent_cse=False)
+    def scan_body(carry, step_inputs):
+      del carry
+      return (), eval_block_group(step_inputs)
+
+    _, scanned_state = jax.lax.scan(
+        scan_body, (), chunked_inputs, length=num_u_chunks
+    )
+
+    def unchunk_u(arr):
+      arr = jnp.moveaxis(arr, 0, 1)
+      arr = arr.reshape((arr.shape[0], num_u_chunks * u_chunk) + arr.shape[3:])
+      return arr[:, :num_blocks]
+
+    block_state = jax.tree.map(unchunk_u, scanned_state)
+
+  padded_time = num_blocks * local_block_size
+  return _OnlineSoftmaxWeightedSumState(
+      numerator=block_state.numerator.reshape((b, padded_time, nqpk, nk, h))[
+          :, :q_time
+      ],
+      denominator=block_state.denominator.reshape(
+          (b, padded_time, nqpk, nk, 1)
+      )[:, :q_time],
+      max_so_far=block_state.max_so_far.reshape((b, padded_time, nqpk, nk, 1))[
+          :, :q_time
+      ],
+  )
+
+
 @jt.typed
 def multi_key_value_dot_product_flash_attention(
     *,
@@ -1785,6 +1945,7 @@ def multi_key_value_dot_product_flash_attention(
     compute_dtype: Any | types.DType | None,
     remat: bool = False,
     experimental_accumulate_logits_in_float32: bool = False,
+    local_self_attention_window: tuple[int, int] | None = None,
 ) -> jt.Float[jt.ArrayT, 'b q nq h']:
   """Computes "multi key-value" dot product flash attention with queries.
 
@@ -1832,6 +1993,15 @@ def multi_key_value_dot_product_flash_attention(
     remat: Whether to rematerialize the logits function.
     experimental_accumulate_logits_in_float32: If True, accumulate attention
       logits in float32 for improved numerical stability.
+    local_self_attention_window: Optional `(max_past_horizon,
+      max_future_horizon)` tuple with non-negative physical index horizons
+      indicating that `kv_bundles[0]` is a frame-synchronous (`k_time ==
+      q_time`) bundle whose `attention_mask_fns` mask out all keys outside
+      physical offsets `[query_idx - max_past_horizon, query_idx +
+      max_future_horizon]`. When the blocked local context window is shorter
+      than `q_time`, `kv_bundles[0]` is evaluated in `O(q_time * window)` time
+      by applying its `attention_mask_fns` to extracted local context blocks
+      instead of `O(q_time^2)` block scanning.
 
   Returns:
     context_vectors: A [batch_size, query_time, num_query_heads, units_per_head]
@@ -1869,36 +2039,30 @@ def multi_key_value_dot_product_flash_attention(
       ).astype(qk_dtype),
   )
 
-  def pad_and_split_blocks(v, pad_amount, num_blocks, block_size):
-    if pad_amount:
-      paddings = [(0, 0)] * v.ndim
-      paddings[1] = (0, pad_amount)
-      v = jnp.pad(v, paddings, mode='constant')
-
-    return utils.split_dimension(v, axis=1, shape=(num_blocks, block_size))
-
-  def transpose_for_scan(v):
-    return jnp.moveaxis(v, 1, 0)
-
-  if query_block_size is None:
-    num_q_blocks = 1
-    q_pad = 0
-  else:
-    num_q_blocks = (q_time + query_block_size - 1) // query_block_size
-    q_pad = num_q_blocks * query_block_size - q_time
-
-  use_query_scan = query_block_size is not None and num_q_blocks > 1
-  if query_block_size is not None and num_q_blocks > 1:
-    queries = jax.tree.map(
-        functools.partial(
-            pad_and_split_blocks,
-            pad_amount=q_pad,
-            num_blocks=num_q_blocks,
-            block_size=query_block_size,
-        ),
-        queries,
+  if isinstance(kv_block_sizes, int) or kv_block_sizes is None:
+    kv_block_sizes = [kv_block_sizes] * len(kv_bundles)
+  elif len(kv_block_sizes) != len(kv_bundles):
+    raise ValueError(
+        f'Expected {len(kv_bundles)=}, key_blocks, got: {kv_block_sizes}'
     )
-    queries = jax.tree.map(transpose_for_scan, queries)
+
+  if not attention_mask_fns:
+    per_kv_attention_mask_fns: TypingSequence[
+        TypingSequence[AttentionMaskFn]
+    ] = ((),) * len(kv_bundles)
+  elif callable(attention_mask_fns[0]):
+    per_kv_attention_mask_fns = (
+        cast(TypingSequence[AttentionMaskFn], attention_mask_fns),
+    ) * len(kv_bundles)
+  else:
+    if len(attention_mask_fns) != len(kv_bundles):
+      raise ValueError(
+          f'Expected {len(kv_bundles)=} attention_mask_fns, got:'
+          f' {len(attention_mask_fns)}'
+      )
+    per_kv_attention_mask_fns = cast(
+        TypingSequence[TypingSequence[AttentionMaskFn]], attention_mask_fns
+    )
 
   def logits_fn(
       query: QBundle,
@@ -1950,45 +2114,165 @@ def multi_key_value_dot_product_flash_attention(
 
     return logits, any_valid
 
-  if isinstance(kv_block_sizes, int) or kv_block_sizes is None:
-    kv_block_sizes = [kv_block_sizes] * len(kv_bundles)
-  elif len(kv_block_sizes) != len(kv_bundles):
-    raise ValueError(
-        f'Expected {len(kv_bundles)=}, key_blocks, got: {kv_block_sizes}'
-    )
-
-  if not attention_mask_fns:
-    per_kv_attention_mask_fns: TypingSequence[
-        TypingSequence[AttentionMaskFn]
-    ] = ((),) * len(kv_bundles)
-  elif callable(attention_mask_fns[0]):
-    per_kv_attention_mask_fns = (
-        cast(TypingSequence[AttentionMaskFn], attention_mask_fns),
-    ) * len(kv_bundles)
-  else:
-    if len(attention_mask_fns) != len(kv_bundles):
+  local_initial_state: _OnlineSoftmaxWeightedSumState | None = None
+  if local_self_attention_window is not None:
+    max_past_horizon, max_future_horizon = local_self_attention_window
+    if max_past_horizon < 0 or max_future_horizon < 0:
       raise ValueError(
-          f'Expected {len(kv_bundles)=} attention_mask_fns, got:'
-          f' {len(attention_mask_fns)}'
+          'local_self_attention_window horizons must be non-negative, got:'
+          f' {local_self_attention_window}'
       )
-    per_kv_attention_mask_fns = cast(
-        TypingSequence[TypingSequence[AttentionMaskFn]], attention_mask_fns
+    first_kv = kv_bundles[0]
+    k_time = first_kv.keys.shape[1]
+    if k_time != q_time:
+      raise ValueError(
+          'local_self_attention_window requires kv_bundles[0] length'
+          f' ({k_time}) to match query length ({q_time}).'
+      )
+    first_mask_fns = per_kv_attention_mask_fns[0]
+    if not first_mask_fns:
+      raise ValueError(
+          'local_self_attention_window requires at least one attention_mask_fn'
+          ' for kv_bundles[0].'
+      )
+    tile = _LOCAL_SLIDING_WINDOW_TILE_SIZE
+    window_span = max_past_horizon + max_future_horizon
+    # Round window_span up to a positive multiple of tile (max(1, ...) handles
+    # window_span == 0 when both past and future horizons are 0).
+    # TODO(b/582964876): Sub-tile or fall back to the flash-attention scan when
+    # local_block_size * context_size exceeds eff_q_block * eff_k_block so
+    # large local windows respect the configured logit-tile memory budget.
+    local_block_size = max(1, (window_span + tile - 1) // tile) * tile
+    # Each local_block_size query tile attends to its own local_block_size keys
+    # plus max_past_horizon preceding keys and max_future_horizon following
+    # keys, giving local_block_size + window_span keys per tile. Only use the
+    # blocked local path when this context slice is strictly smaller than the
+    # full sequence length q_time.
+    context_size = local_block_size + window_span
+    if q_time > 0 and context_size < q_time:
+      eff_q_block = (
+          q_time if query_block_size is None else min(q_time, query_block_size)
+      )
+      first_key_block = kv_block_sizes[0]
+      eff_k_block = (
+          k_time if first_key_block is None else min(k_time, first_key_block)
+      )
+      local_initial_state = _local_sliding_window_online_softmax_state(
+          queries=queries,
+          kv_bundle=first_kv,
+          logits_fn=functools.partial(logits_fn, kv_mask_fns=first_mask_fns),
+          local_block_size=local_block_size,
+          max_past_horizon=max_past_horizon,
+          max_future_horizon=max_future_horizon,
+          # Cap the number of simultaneously materialized (query, key) logit
+          # pairs across parallel vmap'd local tiles to match the per-step
+          # (eff_q_block, eff_k_block) logit tile memory budget configured for
+          # the standard flash-attention scan.
+          max_block_pairs=eff_q_block * eff_k_block,
+          precision=precision,
+          qk_dtype=qk_dtype,
+          qkv_dtype=qkv_dtype,
+      )
+      if len(kv_bundles) == 1:
+        return (
+            local_initial_state.to_context()
+            .astype(qkv_dtype)
+            .reshape((b, q_time, nq, h))
+        )
+      kv_bundles = kv_bundles[1:]
+      kv_block_sizes = kv_block_sizes[1:]
+      per_kv_attention_mask_fns = per_kv_attention_mask_fns[1:]
+
+  def pad_and_split_blocks(
+      v, pad_amount, num_blocks, block_size, constant_value=None
+  ):
+    expected_time = num_blocks * block_size - pad_amount
+    if v.shape[1] != expected_time:
+      v = jnp.broadcast_to(v, (v.shape[0], expected_time) + v.shape[2:])
+    if pad_amount:
+      paddings = [(0, 0)] * v.ndim
+      paddings[1] = (0, pad_amount)
+      constant_values_arr: int | jax.Array = 0
+      if constant_value is not None:
+        constant_values_arr = jnp.array(constant_value, v.dtype)
+      v = jnp.pad(
+          v,
+          paddings,
+          mode='constant',
+          constant_values=constant_values_arr,
+      )
+
+    return utils.split_dimension(v, axis=1, shape=(num_blocks, block_size))
+
+  def transpose_for_scan(v):
+    return jnp.moveaxis(v, 1, 0)
+
+  if query_block_size is None:
+    num_q_blocks = 1
+    q_pad = 0
+  else:
+    num_q_blocks = (q_time + query_block_size - 1) // query_block_size
+    q_pad = num_q_blocks * query_block_size - q_time
+
+  use_query_scan = query_block_size is not None and num_q_blocks > 1
+  if query_block_size is not None and num_q_blocks > 1:
+    queries = jax.tree.map(
+        functools.partial(
+            pad_and_split_blocks,
+            pad_amount=q_pad,
+            num_blocks=num_q_blocks,
+            block_size=query_block_size,
+        ),
+        queries,
     )
+    queries = jax.tree.map(transpose_for_scan, queries)
 
   # Always use float32 for online softmax state.
-  if query_block_size is not None and num_q_blocks > 1:
-    state_batch_shape: tuple[int, ...] = (
-        num_q_blocks,
-        b,
-        query_block_size,
-        nqpk,
-        nk,
-    )
+  if local_initial_state is not None:
+    if query_block_size is not None and num_q_blocks > 1:
+      state = _OnlineSoftmaxWeightedSumState(
+          numerator=transpose_for_scan(
+              pad_and_split_blocks(
+                  local_initial_state.numerator,
+                  pad_amount=q_pad,
+                  num_blocks=num_q_blocks,
+                  block_size=query_block_size,
+              )
+          ),
+          denominator=transpose_for_scan(
+              pad_and_split_blocks(
+                  local_initial_state.denominator,
+                  pad_amount=q_pad,
+                  num_blocks=num_q_blocks,
+                  block_size=query_block_size,
+              )
+          ),
+          max_so_far=transpose_for_scan(
+              pad_and_split_blocks(
+                  local_initial_state.max_so_far,
+                  pad_amount=q_pad,
+                  num_blocks=num_q_blocks,
+                  block_size=query_block_size,
+                  constant_value=_INVALID_LOGIT_VALUE,
+              )
+          ),
+      )
+    else:
+      state = local_initial_state
   else:
-    state_batch_shape = (b, q_time, nqpk, nk)
-  state = _online_softmax_weighted_sum_initial_state(
-      state_batch_shape, h, jnp.float32
-  )
+    if query_block_size is not None and num_q_blocks > 1:
+      state_batch_shape: tuple[int, ...] = (
+          num_q_blocks,
+          b,
+          query_block_size,
+          nqpk,
+          nk,
+      )
+    else:
+      state_batch_shape = (b, q_time, nqpk, nk)
+    state = _online_softmax_weighted_sum_initial_state(
+        state_batch_shape, h, jnp.float32
+    )
 
   for kv_buffer, key_block_size, kv_mask_fns in zip(
       kv_bundles, kv_block_sizes, per_kv_attention_mask_fns, strict=True

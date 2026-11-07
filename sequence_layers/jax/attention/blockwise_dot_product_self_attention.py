@@ -112,6 +112,13 @@ class BlockwiseDotProductSelfAttention(types.Emitting):
     # accumulate the logits in float32 instead of simply upcasting the output of
     # the logits einsum to float32.
     experimental_accumulate_logits_in_float32: bool = False
+    # Experimental: If True and max_past_horizon_blocks and
+    # max_future_horizon_blocks are both non-negative, evaluates blockwise
+    # local self-attention in O(T * W) time via blocked context windows.
+    # Requires positions to advance by at least 1 per physical timestep within
+    # each segment (and segment_ids_name to be set if positions reset across
+    # packed segments).
+    experimental_enable_local_self_attention: bool = False
     # Whether to use an experimental ring buffer implementation for the KV cache
     # updates. This implementation is more compute and memory efficient than the
     # default implementation on TPU.
@@ -729,6 +736,27 @@ class BlockwiseDotProductSelfAttention(types.Emitting):
     if self.config.segment_ids_name:
       attention_mask_fns.append(common.SegmentMask())
 
+    local_self_attention_window = None
+    if (
+        self.config.experimental_enable_local_self_attention
+        and self.config.max_past_horizon_blocks >= 0
+        and self.config.max_future_horizon_blocks >= 0
+    ):
+      # Within each block_size-timestep block, attention is bidirectional: per
+      # receptive_field_per_step, sample i in [0, block_size) can attend up to
+      # mph * block_size + i steps back and mfh * block_size +
+      # (block_size - 1 - i) steps ahead. Because 128-token local query tiles
+      # need not align with block boundaries (e.g. when 128 % block_size != 0
+      # or position_name resets across packed segments), include the full
+      # intra-block span (block_size - 1) on both sides.
+      intra_block_horizon = self.config.block_size - 1
+      local_self_attention_window = (
+          self.config.max_past_horizon_blocks * self.config.block_size
+          + intra_block_horizon,
+          self.config.max_future_horizon_blocks * self.config.block_size
+          + intra_block_horizon,
+      )
+
     context_vectors = common.multi_key_value_dot_product_flash_attention(
         queries=common.QBundle(
             queries=queries.values,
@@ -754,6 +782,7 @@ class BlockwiseDotProductSelfAttention(types.Emitting):
         precision=self.config.precision,
         compute_dtype=compute_dtype,
         experimental_accumulate_logits_in_float32=self.config.experimental_accumulate_logits_in_float32,
+        local_self_attention_window=local_self_attention_window,
     )
 
     emits = ()

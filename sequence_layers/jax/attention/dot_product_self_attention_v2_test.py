@@ -1187,6 +1187,292 @@ class DotProductSelfAttentionV2Test(test_utils.SequenceLayerTest):
         **test_utils.get_grad_tols(l, x, param_dtype, compute_dtype),  # pyrefly: ignore[bad-argument-type]
     )
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='single_shot_mha_causal_packed',
+          num_kv_heads=None,
+          horizons=(4, 0),
+          block_sizes=(256, 256),
+          with_cross_attention=False,
+          expect_no_while=True,
+      ),
+      dict(
+          testcase_name='single_shot_gqa_past_and_future_packed',
+          num_kv_heads=2,
+          horizons=(7, 3),
+          block_sizes=(256, 256),
+          with_cross_attention=False,
+          expect_no_while=True,
+      ),
+      dict(
+          testcase_name='chunked_scan_gqa_small_blocks',
+          num_kv_heads=2,
+          horizons=(5, 2),
+          block_sizes=(32, 32),
+          with_cross_attention=False,
+          expect_no_while=False,
+      ),
+      dict(
+          testcase_name='joint_self_and_cross_attention_scanned_queries',
+          num_kv_heads=2,
+          horizons=(4, 1),
+          block_sizes=(64, 64),
+          with_cross_attention=True,
+          expect_no_while=False,
+      ),
+      dict(
+          testcase_name='disabled_by_default_uses_scan',
+          num_kv_heads=None,
+          horizons=(4, 0),
+          block_sizes=(256, 256),
+          with_cross_attention=False,
+          expect_no_while=False,
+          enable_local_self_attention=False,
+      ),
+  )
+  def test_local_sliding_window_fast_path_parity_and_hlo(
+      self,
+      num_kv_heads: int | None,
+      horizons: tuple[int, int],
+      block_sizes: tuple[int, int],
+      with_cross_attention: bool,
+      expect_no_while: bool,
+      enable_local_self_attention: bool = True,
+  ):
+    key = jax.random.PRNGKey(2026)
+    batch_size = 2
+    # Exceed _LOCAL_SLIDING_WINDOW_TILE_SIZE (128) + P + F so the blocked local
+    # fast path executes across multiple non-divisible tiles.
+    seq_len = 300
+    channels = 4
+    num_heads = 4
+    units_per_head = 6
+    max_past_horizon, max_future_horizon = horizons
+    q_block_size, k_block_size = block_sizes
+
+    cross_sources = ()
+    if with_cross_attention:
+      cross_sources = (
+          dot_product_self_attention_v2.DotProductSelfAttentionV2.Config.CrossAttentionConfig(
+              source_name='source_global',
+              input_projection=common.SeparateQueryKeyValueProjection(),
+              flash_attention_kv_block_size=16,
+          ),
+          dot_product_self_attention_v2.DotProductSelfAttentionV2.Config.CrossAttentionConfig(
+              source_name='source_local',
+              input_projection=common.SeparateQueryKeyValueProjection(),
+              max_past_horizon=3,
+              max_future_horizon=1,
+              position_name='source_pos',
+              segment_ids_name='source_seg',
+              flash_attention_kv_block_size=16,
+          ),
+      )
+
+    layer = dot_product_self_attention_v2.DotProductSelfAttentionV2.Config(
+        num_heads=num_heads,
+        num_kv_heads=num_kv_heads,
+        units_per_head=units_per_head,
+        input_projection=common.SeparateQueryKeyValueProjection(),
+        max_past_horizon=max_past_horizon,
+        max_future_horizon=max_future_horizon,
+        position_name='x_pos',
+        segment_ids_name='x_seg',
+        attention_logits_soft_cap=30.0,
+        per_dim_scale=True,
+        flash_attention_query_block_size=q_block_size,
+        flash_attention_key_block_size=k_block_size,
+        precision=jax.lax.Precision.HIGHEST,
+        cross_attention_sources=cross_sources,
+        experimental_enable_local_self_attention=enable_local_self_attention,
+        name='local_fast_attn',
+    ).make()
+
+    x = test_utils.random_sequence(
+        batch_size, seq_len, channels, random_mask=True
+    )
+    # Include an isolated masked region so fully-masked local windows are hit.
+    x_mask = x.mask.at[0, 120:145].set(False)
+    x = types.Sequence(x.values, x_mask).mask_invalid()
+
+    # Packed multi-segment document boundaries crossing 128-token tile edges.
+    seg_lengths = (53, 89, 71, 87)
+    seg_row = jnp.concatenate([
+        jnp.full((length,), idx, dtype=jnp.int32)
+        for idx, length in enumerate(seg_lengths)
+    ])
+    pos_row = jnp.concatenate(
+        [jnp.arange(length, dtype=jnp.int32) for length in seg_lengths]
+    )
+    x_seg = jnp.tile(seg_row[jnp.newaxis, :], (batch_size, 1))
+    x_pos = jnp.tile(pos_row[jnp.newaxis, :], (batch_size, 1))
+
+    constants: dict[str, jax.Array | types.Sequence] = {
+        'x_pos': x_pos,
+        'x_seg': x_seg,
+    }
+    if with_cross_attention:
+      source_len = 24
+      constants['source_global'] = test_utils.random_sequence(
+          batch_size, source_len, channels, random_mask=True
+      )
+      constants['source_local'] = test_utils.random_sequence(
+          batch_size, source_len, channels, random_mask=True
+      )
+      # Non-unit position stride exercises independent cross-attention clocks.
+      constants['source_pos'] = jnp.tile(
+          (jnp.arange(source_len, dtype=jnp.int32) * 3)[jnp.newaxis, :],
+          (batch_size, 1),
+      )
+      constants['source_seg'] = jnp.tile(
+          (jnp.arange(source_len, dtype=jnp.int32) // 6)[jnp.newaxis, :],
+          (batch_size, 1),
+      )
+
+    bound = self.init_and_bind_layer(
+        key, layer, x, randomize_weights=True, constants=constants
+    )
+    variables = bound.variables
+
+    def loss_fn(vars_tree, x_vals):
+      seq = types.Sequence(x_vals, x.mask)
+      out = (
+          layer.bind(vars_tree)
+          .layer(
+              seq,
+              training=False,
+              constants=constants,
+          )
+          .mask_invalid()
+      )
+      return jnp.mean(out.values * jnp.arange(1, units_per_head + 1)), out
+
+    (_, y_fast), grads_fast = jax.value_and_grad(
+        loss_fn, argnums=(0, 1), has_aux=True
+    )(variables, x.values)
+
+    def dense_ref_loss_fn(vars_tree, x_vals):
+      params = jax.tree.map(
+          lambda v: v.value if hasattr(v, 'value') else v,
+          vars_tree['params'],
+          is_leaf=lambda v: hasattr(v, 'value'),
+      )
+      q = jnp.einsum(
+          'btd,dnh->btnh', x_vals, params['query_projection']['kernel']
+      )
+      k_self = jnp.einsum(
+          'btd,dnh->btnh', x_vals, params['key_projection']['kernel']
+      )
+      x_masked = jnp.where(x.mask[:, :, jnp.newaxis], x_vals, 0)
+      v_self = jnp.einsum(
+          'btd,dnh->btnh', x_masked, params['value_projection']['kernel']
+      )
+      eff_nk = num_kv_heads or num_heads
+      nqpk = num_heads // eff_nk
+
+      def expand_kv(arr):
+        # Match multi_key_value_dot_product_flash_attention GQA head grouping
+        # (nqpk, nk) flattened to nq.
+        return jnp.tile(arr, (1, 1, nqpk, 1))
+
+      self_dist = x_pos[:, :, jnp.newaxis] - x_pos[:, jnp.newaxis, :]
+      self_mask = (
+          x.mask[:, jnp.newaxis, :]
+          & (x_seg[:, :, jnp.newaxis] == x_seg[:, jnp.newaxis, :])
+          & (self_dist <= max_past_horizon)
+          & (self_dist >= -max_future_horizon)
+      )[:, jnp.newaxis, :, :]
+      kv_buffers = [(expand_kv(k_self), expand_kv(v_self), self_mask)]
+
+      if with_cross_attention:
+        source_global = constants['source_global']
+        assert isinstance(source_global, types.Sequence)
+        sg_vals = source_global.mask_invalid().values
+        k_sg = jnp.einsum(
+            'bsd,dnh->bsnh',
+            sg_vals,
+            params['source_global_projection']['key_projection']['kernel'],
+        )
+        v_sg = jnp.einsum(
+            'bsd,dnh->bsnh',
+            sg_vals,
+            params['source_global_projection']['value_projection']['kernel'],
+        )
+        kv_buffers.append((
+            expand_kv(k_sg),
+            expand_kv(v_sg),
+            source_global.mask[:, None, None, :],
+        ))
+
+        source_local = constants['source_local']
+        assert isinstance(source_local, types.Sequence)
+        sl_vals = source_local.mask_invalid().values
+        k_sl = jnp.einsum(
+            'bsd,dnh->bsnh',
+            sl_vals,
+            params['source_local_projection']['key_projection']['kernel'],
+        )
+        v_sl = jnp.einsum(
+            'bsd,dnh->bsnh',
+            sl_vals,
+            params['source_local_projection']['value_projection']['kernel'],
+        )
+        source_pos = constants['source_pos']
+        source_seg = constants['source_seg']
+        assert isinstance(source_pos, jax.Array)
+        assert isinstance(source_seg, jax.Array)
+        sl_dist = x_pos[:, :, jnp.newaxis] - source_pos[:, jnp.newaxis, :]
+        sl_mask = (
+            source_local.mask[:, jnp.newaxis, :]
+            & (x_seg[:, :, jnp.newaxis] == source_seg[:, jnp.newaxis, :])
+            & (sl_dist <= 3)
+            & (sl_dist >= -1)
+        )[:, jnp.newaxis, :, :]
+        kv_buffers.append((expand_kv(k_sl), expand_kv(v_sl), sl_mask))
+
+      ref_vals, _ = common.multi_key_value_dot_product_attention(
+          queries=q,
+          kv_buffers=tuple(kv_buffers),
+          logit_bias=None,
+          training=False,
+          attention_logits_soft_cap=30.0,
+          attention_probabilities_dropout=None,
+          per_dim_scale=params['per_dim_scale'],
+          per_dim_key_scale=None,
+          query_scale=None,
+          precision=jax.lax.Precision.HIGHEST,
+          get_logits_fn=None,
+          zero_fully_masked=True,
+          compute_dtype=None,
+      )
+      out = types.Sequence(ref_vals, x.mask).mask_invalid()
+      return jnp.mean(out.values * jnp.arange(1, units_per_head + 1)), out
+
+    (_, y_ref), grads_ref = jax.value_and_grad(
+        dense_ref_loss_fn, argnums=(0, 1), has_aux=True
+    )(variables, x.values)
+
+    self.assertSequencesClose(y_fast, y_ref, atol=1e-5, rtol=1e-5)
+    chex.assert_trees_all_close(grads_fast, grads_ref, atol=1e-5, rtol=1e-5)
+
+    ir_text = (
+        jax.jit(
+            lambda v, xv: layer.bind(v)
+            .layer(
+                types.Sequence(xv, x.mask),
+                training=False,
+                constants=constants,
+            )
+            .values
+        )
+        .lower(variables, x.values)
+        .as_text()
+    )
+    if expect_no_while:
+      self.assertNotIn('while(', ir_text)
+    else:
+      self.assertIn('while(', ir_text)
+
 
 if __name__ == '__main__':
   test_utils.main()

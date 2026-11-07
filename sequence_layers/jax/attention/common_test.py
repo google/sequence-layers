@@ -1195,6 +1195,645 @@ class OnlineMultiKeyValueDotProductTest(test_utils.SequenceLayerTest):
           compute_dtype=None,
       )
 
+  @parameterized.parameters(((6, 2),), ((0, 0),))
+  def test_local_self_attention_window_custom_mask_fn_and_broadcasting(
+      self, horizons: tuple[int, int]
+  ):
+    batch, seq_len = 3, 300
+    num_query_heads, num_kv_heads, units_per_head = 4, 2, 6
+    max_past, max_future = horizons
+    k1, k2, k3, k4, k5 = jax.random.split(jax.random.PRNGKey(19), 5)
+
+    queries = jax.random.normal(
+        k1, (batch, seq_len, num_query_heads, units_per_head)
+    )
+    keys = jax.random.normal(k2, (batch, seq_len, num_kv_heads, units_per_head))
+    values = jax.random.normal(
+        k3, (batch, seq_len, num_kv_heads, units_per_head)
+    )
+    # Broadcasted mask of shape (1, seq_len) with an isolated invalid span.
+    mask_1_t = (
+        (jax.random.uniform(k4, (1, seq_len)) > 0.25).at[0, 124:134].set(False)
+    )
+    cotangent = jax.random.normal(
+        k5, (batch, seq_len, num_query_heads, units_per_head)
+    )
+
+    # Broadcasted position (1, seq_len) and broadcasted segment_ids (batch, 1)
+    # and (1, seq_len) to exercise both batch and time broadcasting.
+    pos_1_t = jnp.arange(seq_len, dtype=jnp.int32)[jnp.newaxis, :]
+    q_seg_b_1 = jnp.zeros((batch, 1), dtype=jnp.int32)
+    k_seg_1_t = jnp.where(pos_1_t < 150, 0, 1).astype(jnp.int32)
+
+    def dilated_even_local_mask(
+        query: common.QBundle, key: common.KVBundle
+    ) -> jax.Array:
+      assert query.position is not None and key.position is not None
+      dist = query.position[:, :, jnp.newaxis] - key.position[:, jnp.newaxis, :]
+      return (dist >= -max_future) & (dist <= max_past) & ((dist % 2) == 0)
+
+    mask_fns = (dilated_even_local_mask, common.SegmentMask())
+
+    def run_loss(
+        q, k_arr, v_arr, local_window: tuple[int, int] | None
+    ) -> tuple[jax.Array, jax.Array]:
+      block_size = 32
+      out = common.multi_key_value_dot_product_flash_attention(
+          queries=common.QBundle(
+              queries=q,
+              segment_ids=q_seg_b_1,
+              position=pos_1_t,
+              mask=None,
+          ),
+          query_block_size=block_size,
+          kv_bundles=(
+              common.KVBundle(
+                  keys=k_arr,
+                  values=v_arr,
+                  segment_ids=k_seg_1_t,
+                  position=pos_1_t,
+                  mask=mask_1_t,
+              ),
+          ),
+          kv_block_sizes=block_size,
+          attention_mask_fns=mask_fns,
+          attention_logits_soft_cap=20.0,
+          per_dim_scale=None,
+          query_scale=None,
+          precision=jax.lax.Precision.HIGHEST,
+          compute_dtype=None,
+          local_self_attention_window=local_window,
+      )
+      return jnp.mean(out * cotangent), out
+
+    (_, actual), actual_grads = jax.value_and_grad(
+        lambda q, k_arr, v_arr: run_loss(q, k_arr, v_arr, horizons),
+        argnums=(0, 1, 2),
+        has_aux=True,
+    )(queries, keys, values)
+    (_, expected), expected_grads = jax.value_and_grad(
+        lambda q, k_arr, v_arr: run_loss(q, k_arr, v_arr, None),
+        argnums=(0, 1, 2),
+        has_aux=True,
+    )(queries, keys, values)
+
+    self.assertAllClose(actual, expected, atol=1e-5, rtol=1e-5)
+    for grad_name, actual_grad, expected_grad in zip(
+        ('dq', 'dk', 'dv'), actual_grads, expected_grads, strict=True
+    ):
+      with self.subTest(grad_name):
+        self.assertAllClose(actual_grad, expected_grad, atol=1e-5, rtol=1e-5)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='no_block_sizes',
+          seq_len=300,
+          horizons=(7, 3),
+          query_block_size=None,
+          kv_block_sizes=None,
+      ),
+      dict(
+          testcase_name='query_block_size_only',
+          seq_len=300,
+          horizons=(7, 3),
+          query_block_size=64,
+          kv_block_sizes=None,
+      ),
+      dict(
+          testcase_name='key_block_size_only',
+          seq_len=300,
+          horizons=(7, 3),
+          query_block_size=None,
+          kv_block_sizes=32,
+      ),
+      dict(
+          testcase_name='both_query_and_key_block_sizes',
+          seq_len=300,
+          horizons=(7, 3),
+          query_block_size=64,
+          kv_block_sizes=32,
+      ),
+      dict(
+          testcase_name='block_sizes_exceeding_seq_len',
+          seq_len=300,
+          horizons=(4, 0),
+          query_block_size=512,
+          kv_block_sizes=512,
+      ),
+      dict(
+          testcase_name='multi_tile_window_with_block_sizes',
+          seq_len=500,
+          horizons=(100, 50),
+          query_block_size=48,
+          kv_block_sizes=48,
+      ),
+  )
+  def test_local_self_attention_window_block_sizes(
+      self,
+      seq_len: int,
+      horizons: tuple[int, int],
+      query_block_size: int | None,
+      kv_block_sizes: int | None,
+  ):
+    batch = 2
+    num_query_heads, num_kv_heads, units_per_head = 4, 2, 6
+    max_past, max_future = horizons
+    k1, k2, k3, k4, k5, k6 = jax.random.split(jax.random.PRNGKey(29), 6)
+
+    queries = jax.random.normal(
+        k1, (batch, seq_len, num_query_heads, units_per_head)
+    )
+    keys = jax.random.normal(k2, (batch, seq_len, num_kv_heads, units_per_head))
+    values = jax.random.normal(
+        k3, (batch, seq_len, num_kv_heads, units_per_head)
+    )
+    per_dim_scale = jax.random.normal(k4, (units_per_head,))
+    mask = (
+        (jax.random.uniform(k5, (batch, seq_len)) > 0.2)
+        .at[0, 120:145]
+        .set(False)
+    )
+    cotangent = jax.random.normal(
+        k6, (batch, seq_len, num_query_heads, units_per_head)
+    )
+
+    pos = jnp.broadcast_to(
+        jnp.arange(seq_len, dtype=jnp.int32)[jnp.newaxis, :], (batch, seq_len)
+    )
+    seg = (pos // 97).astype(jnp.int32)
+    mask_fns = (
+        common.LocalCausalMask(
+            max_past_horizon=max_past, max_future_horizon=max_future
+        ),
+        common.SegmentMask(),
+    )
+
+    def run_loss(
+        q, k_arr, v_arr, scale_arr, local_window: tuple[int, int] | None
+    ) -> tuple[jax.Array, jax.Array]:
+      out = common.multi_key_value_dot_product_flash_attention(
+          queries=common.QBundle(
+              queries=q,
+              segment_ids=seg,
+              position=pos,
+              mask=None,
+          ),
+          query_block_size=query_block_size,
+          kv_bundles=(
+              common.KVBundle(
+                  keys=k_arr,
+                  values=v_arr,
+                  segment_ids=seg,
+                  position=pos,
+                  mask=mask,
+              ),
+          ),
+          kv_block_sizes=kv_block_sizes,
+          attention_mask_fns=mask_fns,
+          attention_logits_soft_cap=30.0,
+          per_dim_scale=scale_arr,
+          query_scale=0.5,
+          precision=jax.lax.Precision.HIGHEST,
+          compute_dtype=None,
+          local_self_attention_window=local_window,
+      )
+      return jnp.mean(out * cotangent), out
+
+    (_, actual), actual_grads = jax.value_and_grad(
+        lambda q, k_arr, v_arr, s: run_loss(q, k_arr, v_arr, s, horizons),
+        argnums=(0, 1, 2, 3),
+        has_aux=True,
+    )(queries, keys, values, per_dim_scale)
+    (_, expected), expected_grads = jax.value_and_grad(
+        lambda q, k_arr, v_arr, s: run_loss(q, k_arr, v_arr, s, None),
+        argnums=(0, 1, 2, 3),
+        has_aux=True,
+    )(queries, keys, values, per_dim_scale)
+
+    self.assertAllClose(actual, expected, atol=1e-5, rtol=1e-5)
+    for grad_name, actual_grad, expected_grad in zip(
+        ('dq', 'dk', 'dv', 'd_per_dim_scale'),
+        actual_grads,
+        expected_grads,
+        strict=True,
+    ):
+      with self.subTest(grad_name):
+        self.assertAllClose(actual_grad, expected_grad, atol=1e-5, rtol=1e-5)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='no_block_sizes',
+          query_block_size=None,
+          kv_block_sizes=None,
+      ),
+      dict(
+          testcase_name='query_block_size_only',
+          query_block_size=64,
+          kv_block_sizes=None,
+      ),
+      dict(
+          testcase_name='key_block_sizes_only',
+          query_block_size=None,
+          kv_block_sizes=(32, 24, 16),
+      ),
+      dict(
+          testcase_name='both_query_and_key_block_sizes',
+          query_block_size=64,
+          kv_block_sizes=(32, 24, 16),
+      ),
+      dict(
+          testcase_name='block_sizes_exceeding_seq_len',
+          query_block_size=512,
+          kv_block_sizes=512,
+      ),
+  )
+  def test_local_self_attention_window_multiple_kv_bundles(
+      self,
+      query_block_size: int | None,
+      kv_block_sizes: int | tuple[int | None, ...] | None,
+  ):
+    batch, seq_len, kv2_len, kv3_len = 3, 300, 70, 45
+    num_query_heads, num_kv_heads, units_per_head = 4, 2, 6
+    horizons = (5, 3)
+    rngs = jax.random.split(jax.random.PRNGKey(43), 12)
+
+    queries = jax.random.normal(
+        rngs[0], (batch, seq_len, num_query_heads, units_per_head)
+    )
+    keys1 = jax.random.normal(
+        rngs[1], (batch, seq_len, num_kv_heads, units_per_head)
+    )
+    values1 = jax.random.normal(
+        rngs[2], (batch, seq_len, num_kv_heads, units_per_head)
+    )
+    keys2 = jax.random.normal(
+        rngs[3], (batch, kv2_len, num_kv_heads, units_per_head)
+    )
+    values2 = jax.random.normal(
+        rngs[4], (batch, kv2_len, num_kv_heads, units_per_head)
+    )
+    keys3 = jax.random.normal(
+        rngs[5], (batch, kv3_len, num_kv_heads, units_per_head)
+    )
+    values3 = jax.random.normal(
+        rngs[6], (batch, kv3_len, num_kv_heads, units_per_head)
+    )
+    per_dim_scale = jax.random.normal(rngs[7], (units_per_head,))
+    cotangent = jax.random.normal(
+        rngs[8], (batch, seq_len, num_query_heads, units_per_head)
+    )
+
+    # Mask out [120:145] across all batches in bundle 1 so local_initial_state
+    # contains both populated queries and completely empty local windows, and
+    # mask out all keys for batch 0 in bundles 2 and 3 so all four
+    # (local valid/empty) x (subsequent valid/empty) transitions are exercised.
+    mask1 = (
+        (jax.random.uniform(rngs[9], (batch, seq_len)) > 0.2)
+        .at[:, 120:145]
+        .set(False)
+    )
+    mask2 = (
+        (jax.random.uniform(rngs[10], (batch, kv2_len)) > 0.25)
+        .at[0, :]
+        .set(False)
+    )
+    mask3 = (
+        (jax.random.uniform(rngs[11], (batch, kv3_len)) > 0.25)
+        .at[0, :]
+        .set(False)
+    )
+
+    q_pos = jnp.broadcast_to(
+        jnp.arange(seq_len, dtype=jnp.int32)[jnp.newaxis, :], (batch, seq_len)
+    )
+    q_seg = (q_pos // 110).astype(jnp.int32)
+    kv2_pos = jnp.broadcast_to(
+        (jnp.arange(kv2_len, dtype=jnp.int32) * 4)[jnp.newaxis, :],
+        (batch, kv2_len),
+    )
+    kv2_seg = (jnp.arange(kv2_len, dtype=jnp.int32) // 25)[jnp.newaxis, :]
+    kv2_seg = jnp.broadcast_to(kv2_seg, (batch, kv2_len))
+
+    mask_fns = (
+        (
+            common.LocalCausalMask(
+                max_past_horizon=horizons[0], max_future_horizon=horizons[1]
+            ),
+            common.SegmentMask(),
+        ),
+        (
+            common.LocalCausalMask(max_past_horizon=40, max_future_horizon=12),
+            common.SegmentMask(),
+        ),
+        (),
+    )
+
+    def run_loss(
+        q,
+        k1_arr,
+        v1_arr,
+        k2_arr,
+        v2_arr,
+        k3_arr,
+        v3_arr,
+        scale_arr,
+        local_window: tuple[int, int] | None,
+    ) -> tuple[jax.Array, jax.Array]:
+      out = common.multi_key_value_dot_product_flash_attention(
+          queries=common.QBundle(
+              queries=q,
+              segment_ids=q_seg,
+              position=q_pos,
+              mask=None,
+          ),
+          query_block_size=query_block_size,
+          kv_bundles=(
+              common.KVBundle(
+                  keys=k1_arr,
+                  values=v1_arr,
+                  segment_ids=q_seg,
+                  position=q_pos,
+                  mask=mask1,
+              ),
+              common.KVBundle(
+                  keys=k2_arr,
+                  values=v2_arr,
+                  segment_ids=kv2_seg,
+                  position=kv2_pos,
+                  mask=mask2,
+              ),
+              common.KVBundle(
+                  keys=k3_arr,
+                  values=v3_arr,
+                  segment_ids=None,
+                  position=None,
+                  mask=mask3,
+              ),
+          ),
+          kv_block_sizes=kv_block_sizes,
+          attention_mask_fns=mask_fns,
+          attention_logits_soft_cap=25.0,
+          per_dim_scale=scale_arr,
+          query_scale=0.75,
+          precision=jax.lax.Precision.HIGHEST,
+          compute_dtype=None,
+          local_self_attention_window=local_window,
+      )
+      return jnp.mean(out * cotangent), out
+
+    grad_argnums = (0, 1, 2, 3, 4, 5, 6, 7)
+    (_, actual), actual_grads = jax.value_and_grad(
+        lambda q, k1, v1, k2, v2, k3, v3, s: run_loss(
+            q, k1, v1, k2, v2, k3, v3, s, horizons
+        ),
+        argnums=grad_argnums,
+        has_aux=True,
+    )(
+        queries,
+        keys1,
+        values1,
+        keys2,
+        values2,
+        keys3,
+        values3,
+        per_dim_scale,
+    )
+    (_, expected), expected_grads = jax.value_and_grad(
+        lambda q, k1, v1, k2, v2, k3, v3, s: run_loss(
+            q, k1, v1, k2, v2, k3, v3, s, None
+        ),
+        argnums=grad_argnums,
+        has_aux=True,
+    )(
+        queries,
+        keys1,
+        values1,
+        keys2,
+        values2,
+        keys3,
+        values3,
+        per_dim_scale,
+    )
+
+    self.assertAllClose(actual, expected, atol=1e-5, rtol=1e-5)
+    for grad_name, actual_grad, expected_grad in zip(
+        ('dq', 'dk1', 'dv1', 'dk2', 'dv2', 'dk3', 'dv3', 'd_per_dim_scale'),
+        actual_grads,
+        expected_grads,
+        strict=True,
+    ):
+      with self.subTest(grad_name):
+        self.assertAllClose(actual_grad, expected_grad, atol=1e-5, rtol=1e-5)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='short_sequence_fallback',
+          seq_len=64,
+          with_cross_kv=False,
+      ),
+      dict(
+          testcase_name='multi_kv_bundle_after_local_fast_path',
+          seq_len=200,
+          with_cross_kv=True,
+      ),
+  )
+  def test_time_broadcasted_metadata_with_block_sizes(
+      self,
+      seq_len: int,
+      with_cross_kv: bool,
+  ):
+    batch, cross_len = 3, 50
+    num_query_heads, num_kv_heads, units_per_head = 4, 2, 6
+    horizons = (4, 2)
+    rngs = jax.random.split(jax.random.PRNGKey(71), 6)
+
+    queries = jax.random.normal(
+        rngs[0], (batch, seq_len, num_query_heads, units_per_head)
+    )
+    keys1 = jax.random.normal(
+        rngs[1], (batch, seq_len, num_kv_heads, units_per_head)
+    )
+    values1 = jax.random.normal(
+        rngs[2], (batch, seq_len, num_kv_heads, units_per_head)
+    )
+    keys2 = jax.random.normal(
+        rngs[3], (batch, cross_len, num_kv_heads, units_per_head)
+    )
+    values2 = jax.random.normal(
+        rngs[4], (batch, cross_len, num_kv_heads, units_per_head)
+    )
+    cotangent = jax.random.normal(
+        rngs[5], (batch, seq_len, num_query_heads, units_per_head)
+    )
+
+    pos_1_t = jnp.arange(seq_len, dtype=jnp.int32)[jnp.newaxis, :]
+    q_seg_b_1 = jnp.array([[0], [1], [0]], dtype=jnp.int32)
+    k1_seg_1_1 = jnp.zeros((1, 1), dtype=jnp.int32)
+    k1_mask_1_1 = jnp.ones((1, 1), dtype=jnp.bool_)
+    k2_seg_1_1 = jnp.zeros((1, 1), dtype=jnp.int32)
+    k2_mask_b_1 = jnp.array([[True], [False], [True]], dtype=jnp.bool_)
+
+    self_mask_fns = (
+        common.LocalCausalMask(
+            max_past_horizon=horizons[0], max_future_horizon=horizons[1]
+        ),
+        common.SegmentMask(),
+    )
+
+    def run_loss(
+        q,
+        k1_arr,
+        v1_arr,
+        k2_arr,
+        v2_arr,
+        *,
+        use_blocks_and_local_window: bool,
+    ) -> tuple[jax.Array, jax.Array]:
+      kv_bundles = (
+          common.KVBundle(
+              keys=k1_arr,
+              values=v1_arr,
+              segment_ids=k1_seg_1_1,
+              position=pos_1_t,
+              mask=k1_mask_1_1,
+          ),
+      )
+      mask_fns: tuple[tuple[common.AttentionMaskFn, ...], ...] = (
+          self_mask_fns,
+      )
+      kv_block_sizes: int | tuple[int, ...] | None = (
+          16 if use_blocks_and_local_window else None
+      )
+      if with_cross_kv:
+        kv_bundles = kv_bundles + (
+            common.KVBundle(
+                keys=k2_arr,
+                values=v2_arr,
+                segment_ids=k2_seg_1_1,
+                position=None,
+                mask=k2_mask_b_1,
+            ),
+        )
+        mask_fns = mask_fns + ((common.SegmentMask(),),)
+        kv_block_sizes = (16, 12) if use_blocks_and_local_window else None
+
+      out = common.multi_key_value_dot_product_flash_attention(
+          queries=common.QBundle(
+              queries=q,
+              segment_ids=q_seg_b_1,
+              position=pos_1_t,
+              mask=None,
+          ),
+          query_block_size=24 if use_blocks_and_local_window else None,
+          kv_bundles=kv_bundles,
+          kv_block_sizes=kv_block_sizes,
+          attention_mask_fns=mask_fns,
+          attention_logits_soft_cap=20.0,
+          per_dim_scale=None,
+          query_scale=None,
+          precision=jax.lax.Precision.HIGHEST,
+          compute_dtype=None,
+          local_self_attention_window=(
+              horizons if use_blocks_and_local_window else None
+          ),
+      )
+      return jnp.mean(out * cotangent), out
+
+    grad_argnums = (0, 1, 2, 3, 4) if with_cross_kv else (0, 1, 2)
+    (_, actual), actual_grads = jax.value_and_grad(
+        lambda q, k1, v1, k2, v2: run_loss(
+            q, k1, v1, k2, v2, use_blocks_and_local_window=True
+        ),
+        argnums=grad_argnums,
+        has_aux=True,
+    )(queries, keys1, values1, keys2, values2)
+    (_, expected), expected_grads = jax.value_and_grad(
+        lambda q, k1, v1, k2, v2: run_loss(
+            q, k1, v1, k2, v2, use_blocks_and_local_window=False
+        ),
+        argnums=grad_argnums,
+        has_aux=True,
+    )(queries, keys1, values1, keys2, values2)
+
+    self.assertAllClose(actual, expected, atol=1e-5, rtol=1e-5)
+    for actual_grad, expected_grad in zip(
+        actual_grads, expected_grads, strict=True
+    ):
+      self.assertAllClose(actual_grad, expected_grad, atol=1e-5, rtol=1e-5)
+
+  def test_local_self_attention_window_rejects_negative_horizon(self):
+    q = jnp.ones((2, 16, 2, 4))
+    q_bundle = common.QBundle(
+        queries=q, segment_ids=None, position=None, mask=None
+    )
+    kv_bundle = common.KVBundle(
+        keys=q, values=q, segment_ids=None, position=None, mask=None
+    )
+    with self.assertRaisesRegex(ValueError, 'non-negative'):
+      common.multi_key_value_dot_product_flash_attention(
+          queries=q_bundle,
+          query_block_size=None,
+          kv_bundles=(kv_bundle,),
+          kv_block_sizes=None,
+          attention_mask_fns=(common.SegmentMask(),),
+          attention_logits_soft_cap=None,
+          per_dim_scale=None,
+          query_scale=None,
+          precision=None,
+          compute_dtype=None,
+          local_self_attention_window=(-1, 0),
+      )
+
+  def test_local_self_attention_window_rejects_mismatched_kv_length(self):
+    q = jnp.ones((2, 16, 2, 4))
+    q_bundle = common.QBundle(
+        queries=q, segment_ids=None, position=None, mask=None
+    )
+    kv_short = common.KVBundle(
+        keys=q[:, :10],
+        values=q[:, :10],
+        segment_ids=None,
+        position=None,
+        mask=None,
+    )
+    with self.assertRaisesRegex(ValueError, 'match query length'):
+      common.multi_key_value_dot_product_flash_attention(
+          queries=q_bundle,
+          query_block_size=None,
+          kv_bundles=(kv_short,),
+          kv_block_sizes=None,
+          attention_mask_fns=(common.SegmentMask(),),
+          attention_logits_soft_cap=None,
+          per_dim_scale=None,
+          query_scale=None,
+          precision=None,
+          compute_dtype=None,
+          local_self_attention_window=(4, 0),
+      )
+
+  def test_local_self_attention_window_rejects_empty_mask_fns(self):
+    q = jnp.ones((2, 16, 2, 4))
+    q_bundle = common.QBundle(
+        queries=q, segment_ids=None, position=None, mask=None
+    )
+    kv_bundle = common.KVBundle(
+        keys=q, values=q, segment_ids=None, position=None, mask=None
+    )
+    with self.assertRaisesRegex(ValueError, 'at least one attention_mask_fn'):
+      common.multi_key_value_dot_product_flash_attention(
+          queries=q_bundle,
+          query_block_size=None,
+          kv_bundles=(kv_bundle,),
+          kv_block_sizes=None,
+          attention_mask_fns=(),
+          attention_logits_soft_cap=None,
+          per_dim_scale=None,
+          query_scale=None,
+          precision=None,
+          compute_dtype=None,
+          local_self_attention_window=(4, 0),
+      )
+
 
 class LocalDotProductAttentionHelperTest(test_utils.SequenceLayerTest):
 

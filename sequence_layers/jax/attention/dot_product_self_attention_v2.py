@@ -90,7 +90,11 @@ class DotProductSelfAttentionV2(types.Emitting):
   """A multi-headed dot-product self attention layer.
 
   This layer is a rewrite of the original DotProductSelfAttention layer with
-  flash attention support.
+  flash attention support. When experimental_enable_local_self_attention is
+  True, max_past_horizon and max_future_horizon are both >= 0, and the sliding
+  window length is less than the sequence length, an efficient local window
+  attention routine is used as in LocalDotProductSelfAttention (also flash
+  attention compatible).
   """
 
   @dataclasses.dataclass(frozen=True)
@@ -227,6 +231,12 @@ class DotProductSelfAttentionV2(types.Emitting):
     # accumulate the logits in float32 instead of simply upcasting the output of
     # the logits einsum to float32.
     experimental_accumulate_logits_in_float32: bool = False
+    # Experimental: If True and max_past_horizon and max_future_horizon are
+    # both non-negative, evaluates local self-attention in O(T * W) time via
+    # blocked context windows. Requires positions to advance by at least 1 per
+    # physical timestep within each segment (and segment_ids_name to be set if
+    # positions reset across packed segments).
+    experimental_enable_local_self_attention: bool = False
     # An optional name for the layer.
     name: str | None = None
 
@@ -940,6 +950,17 @@ class DotProductSelfAttentionV2(types.Emitting):
         ],
     )
 
+    local_self_attention_window = None
+    if (
+        self.config.experimental_enable_local_self_attention
+        and self.config.max_past_horizon >= 0
+        and self.config.max_future_horizon >= 0
+    ):
+      local_self_attention_window = (
+          self.config.max_past_horizon,
+          self.config.max_future_horizon,
+      )
+
     def fn(query_bundle, kv_bundles):
       return common.multi_key_value_dot_product_flash_attention(
           queries=query_bundle,
@@ -954,6 +975,7 @@ class DotProductSelfAttentionV2(types.Emitting):
           compute_dtype=compute_dtype,
           remat=self.config.experimental_remat_inner,
           experimental_accumulate_logits_in_float32=self.config.experimental_accumulate_logits_in_float32,
+          local_self_attention_window=local_self_attention_window,
       )
 
     if self.config.experimental_remat_outer:
