@@ -1484,7 +1484,13 @@ class BaseConv2D(types.SequenceLayer):
         or explicit_padding[1][1] != 0
     ):
       x = tf.pad(x, [(0, 0), explicit_padding[0], explicit_padding[1], (0, 0)])
-    return self._layer(x)
+    y = self._layer(x)
+    # Keras DepthwiseConv2D and SeparableConv2D do not set static output shapes
+    # via compute_output_shape in call(), and SpaceToBatchND/BatchToSpaceND
+    # drops static spatial dimensions when dilation_rate > 1 and time is None.
+    if not tf.executing_eagerly() and x.shape.rank:
+      y.set_shape(self._layer.compute_output_shape(x.shape))
+    return y
 
   @tf.Module.with_name_scope
   def step(
