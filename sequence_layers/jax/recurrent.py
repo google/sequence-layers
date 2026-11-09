@@ -31,6 +31,7 @@ __all__ = (
     # go/keep-sorted start
     'CumulativeAverageAcrossTime',
     'CumulativeSumAcrossTime',
+    'GRU',
     'LSTM',
     'RGLRU',
     # go/keep-sorted end
@@ -260,6 +261,257 @@ class LSTM(types.SequenceLayer):
     c = jnp.zeros((batch_size, 1, self.config.units), dtype=compute_dtype)
     h = jnp.zeros((batch_size, 1, self.config.units), dtype=compute_dtype)
     return (c, h)
+
+
+class GRU(types.SequenceLayer):
+  """A Gated Recurrent Unit (GRU) layer."""
+
+  @dataclasses.dataclass(frozen=True)
+  class Config(types.SequenceLayerConfig):
+    """Config for GRU."""
+
+    # Positive integer dimensionality of the output space.
+    units: int
+    # The dtype to use for layer compute. If None, promoted from inputs and
+    # parameters.
+    compute_dtype: types.DType | None = None
+    # The dtype to use for layer parameters.
+    param_dtype: types.DType = jnp.float32
+    # Numerical precision of the matrix multiplications.
+    precision: nn.linear.PrecisionLike = None
+    # Activation function to use for the candidate state.
+    activation: Callable[[jax.Array], jax.Array] = jax.nn.tanh
+    # Activation function to use for the update and reset gates.
+    recurrent_activation: Callable[[jax.Array], jax.Array] = jax.nn.sigmoid
+    # Whether the layer uses bias vectors.
+    use_bias: bool = True
+    # GRU convention: whether to apply the reset gate after (True, cuDNN
+    # compatible) or before (False) the recurrent matrix multiplication.
+    reset_after: bool = True
+    # Initializer for the input kernel weights matrix.
+    kernel_init: nn.initializers.Initializer = nn.linear.default_kernel_init
+    # Optional sharding for the input kernel weights matrix.
+    kernel_sharding: types.Sharding | None = None
+    # Initializer for the recurrent kernel weights matrix.
+    recurrent_kernel_init: nn.initializers.Initializer = orthogonal_init()
+    # Optional sharding for the recurrent kernel weights matrix.
+    recurrent_kernel_sharding: types.Sharding | None = None
+    # Initializer for the bias vector.
+    bias_init: nn.initializers.Initializer = nn.initializers.zeros_init()
+    # Optional sharding for the bias vector.
+    bias_sharding: types.Sharding | None = None
+    # An optional name for the layer.
+    name: str | None = None
+
+    def __post_init__(self):
+      if self.units <= 0:
+        raise ValueError(
+            f'Expected positive integer `units`, got {self.units=}.'
+        )
+
+    def make(self) -> 'GRU':
+      return GRU(self, name=self.name)
+
+  config: Config
+
+  @nn.nowrap
+  def get_output_shape(
+      self,
+      input_shape: types.ShapeLike,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.Shape:
+    if len(input_shape) != 1:
+      raise ValueError(
+          f'GRU requires rank 3 input, got: {(None, None) + tuple(input_shape)}'
+      )
+    return (self.config.units,)
+
+  @nn.nowrap
+  def get_output_dtype(
+      self,
+      input_dtype: types.DType,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.DType:
+    return utils.get_promoted_dtype(
+        input_dtype, self.config.param_dtype, dtype=self.config.compute_dtype
+    )
+
+  @property
+  def receptive_field_per_step(self) -> dict[int, types.ReceptiveField]:
+    return {0: (-np.inf, 0)}
+
+  @nn.compact
+  def _cell(
+      self,
+      x: jax.Array,
+      state: jax.Array,
+      constants: types.Constants | None = None,
+  ) -> tuple[jax.Array, jax.Array]:
+    if x.ndim != 3 or x.shape[1] != 1:
+      raise ValueError(f'Expected [b, 1, d] inputs, got: {x.shape}.')
+    h_tm1 = state
+
+    compute_dtype = self.get_output_dtype(x.dtype, constants=constants)
+
+    # Project [b, 1, d] to [b, 1, 3 * units].
+    matrix_x = utils.FlaxEinsumDense(
+        '...d,dh->...h',
+        output_shape=(3 * self.config.units,),
+        compute_dtype=self.config.compute_dtype,
+        param_dtype=self.config.param_dtype,
+        precision=self.config.precision,
+        kernel_init=self.config.kernel_init,
+        kernel_sharding=self.config.kernel_sharding,
+        name='kernel',
+    )(x)
+
+    if self.config.reset_after:
+      # Project [b, 1, units] to [b, 1, 3 * units].
+      matrix_inner = utils.FlaxEinsumDense(
+          '...u,uh->...h',
+          output_shape=(3 * self.config.units,),
+          compute_dtype=self.config.compute_dtype,
+          param_dtype=self.config.param_dtype,
+          precision=self.config.precision,
+          kernel_init=self.config.recurrent_kernel_init,
+          kernel_sharding=self.config.recurrent_kernel_sharding,
+          name='recurrent_kernel',
+      )(h_tm1)
+
+      if self.config.use_bias:
+        bias_init = utils.shard_initializer(
+            self.config.bias_init, self.config.bias_sharding
+        )
+        bias = self.param(
+            'bias',
+            bias_init,
+            (2, 3 * self.config.units),
+            self.config.param_dtype,
+        )
+        matrix_x, matrix_inner, bias = nn.dtypes.promote_dtype(
+            matrix_x, matrix_inner, bias, dtype=compute_dtype
+        )
+        matrix_x = utils.bias_add(matrix_x, bias[0])
+        matrix_inner = utils.bias_add(matrix_inner, bias[1])
+
+      x_z, x_r, x_h = jnp.split(matrix_x, 3, axis=-1)
+      recurrent_z, recurrent_r, recurrent_h = jnp.split(
+          matrix_inner, 3, axis=-1
+      )
+      z = self.config.recurrent_activation(x_z + recurrent_z)
+      r = self.config.recurrent_activation(x_r + recurrent_r)
+      hh = self.config.activation(x_h + r * recurrent_h)
+    else:
+      if self.config.use_bias:
+        bias_init = utils.shard_initializer(
+            self.config.bias_init, self.config.bias_sharding
+        )
+        bias = self.param(
+            'bias',
+            bias_init,
+            (3 * self.config.units,),
+            self.config.param_dtype,
+        )
+        matrix_x, bias = nn.dtypes.promote_dtype(
+            matrix_x, bias, dtype=compute_dtype
+        )
+        matrix_x = utils.bias_add(matrix_x, bias)
+
+      x_z, x_r, x_h = jnp.split(matrix_x, 3, axis=-1)
+      recurrent_zr = utils.FlaxEinsumDense(
+          '...u,uh->...h',
+          output_shape=(2 * self.config.units,),
+          compute_dtype=self.config.compute_dtype,
+          param_dtype=self.config.param_dtype,
+          precision=self.config.precision,
+          kernel_init=self.config.recurrent_kernel_init,
+          kernel_sharding=self.config.recurrent_kernel_sharding,
+          name='recurrent_kernel_zr',
+      )(h_tm1)
+      recurrent_z, recurrent_r = jnp.split(recurrent_zr, 2, axis=-1)
+      z = self.config.recurrent_activation(x_z + recurrent_z)
+      r = self.config.recurrent_activation(x_r + recurrent_r)
+      h_tm1_promoted, r_promoted = nn.dtypes.promote_dtype(
+          h_tm1, r, dtype=compute_dtype
+      )
+      recurrent_h = utils.FlaxEinsumDense(
+          '...u,uh->...h',
+          output_shape=(self.config.units,),
+          compute_dtype=self.config.compute_dtype,
+          param_dtype=self.config.param_dtype,
+          precision=self.config.precision,
+          kernel_init=self.config.recurrent_kernel_init,
+          kernel_sharding=self.config.recurrent_kernel_sharding,
+          name='recurrent_kernel_h',
+      )(r_promoted * h_tm1_promoted)
+      hh = self.config.activation(x_h + recurrent_h)
+
+    h_tm1, z, hh = nn.dtypes.promote_dtype(h_tm1, z, hh, dtype=compute_dtype)
+    h = z * h_tm1 + (1 - z) * hh
+    return h, h
+
+  @types.check_step
+  def step(
+      self,
+      x: types.Sequence,
+      state: types.State,
+      *,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> tuple[types.Sequence, types.State]:
+    if x.shape[1] == 1:
+      y, new_state = self._cell(x.values, state, constants=constants)
+
+      def copy_state_through(new_a: jax.Array, a: jax.Array) -> jax.Array:
+        assert new_a.ndim >= 2, (new_a.shape, new_a.dtype)
+        mask = x.mask.reshape(x.mask.shape + (1,) * (new_a.ndim - 2))
+        return jnp.where(mask, new_a, a)
+
+      # Don't update state on invalid timesteps.
+      state = jax.tree.map(copy_state_through, new_state, state)
+
+      return types.Sequence(y, x.mask), state
+
+    # If we received multiple timesteps, unroll them statically (assuming step
+    # inputs are usually small).
+    output, state, _ = utils.step_by_step_static(
+        self,
+        x,
+        training=training,
+        initial_state=state,
+        constants=constants,
+        with_emits=False,
+    )
+    return output, state
+
+  @types.check_layer
+  def layer(
+      self,
+      x: types.Sequence,
+      *,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> types.Sequence:
+    # Use dynamic unroll for layer-wise application.
+    output, _, _ = utils.step_by_step_dynamic(
+        self, x, training=training, constants=constants, with_emits=False
+    )
+    return output
+
+  def get_initial_state(
+      self,
+      batch_size: int,
+      input_spec: types.ShapeDType,
+      *,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> types.State:
+    # A time axis of 1 is included in the state array for ease of broadcasting
+    # with the input.
+    compute_dtype = self.get_output_dtype(input_spec.dtype, constants=constants)
+    return jnp.zeros((batch_size, 1, self.config.units), dtype=compute_dtype)
 
 
 def _rnn_real_param_init(

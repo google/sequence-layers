@@ -252,6 +252,7 @@ class ExportTest(test_utils.SequenceLayerTest):
       # GlobalReshape not steppable.
       [sl.GradientClipping.Config(1.0)],
       [sl.GroupNormalization.Config(num_groups=2, cumulative=True)],
+      [sl.GRU.Config(8)],
       # IFFT and IRFFT are not supported.
       # [sl.IFFT.Config(8), sl.ShapeDType((1, 5, 8), jnp.complex64)],
       # [sl.IRFFT.Config(8), sl.ShapeDType((1, 5, 8), jnp.complex64)],

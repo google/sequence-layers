@@ -13,6 +13,8 @@
 # limitations under the License.
 """Tests for recurrent layers."""
 
+from typing import Any
+
 from absl.testing import parameterized
 import chex
 import flax
@@ -140,6 +142,169 @@ class LSTMTest(test_utils.SequenceLayerTest):
     y = l.layer(x, training=False).mask_invalid()
     y_keras = types.Sequence(y_keras, y.mask).mask_invalid()
     self.assertSequencesClose(y, y_keras)
+
+
+class GRUTest(test_utils.SequenceLayerTest):
+
+  @parameterized.product(
+      random_mask=(False, True),
+      reset_after=(True, False),
+      use_bias=(True, False),
+  )
+  def test_gru(self, random_mask, reset_after, use_bias):
+    key = jax.random.PRNGKey(1234)
+    l = recurrent.GRU.Config(
+        units=8,
+        reset_after=reset_after,
+        use_bias=use_bias,
+        name='gru',
+    ).make()
+
+    batch_size, channels = 2, 3
+    x = test_utils.random_sequence(batch_size, 1, channels)
+    l = self.init_and_bind_layer(key, l, x)
+
+    self.assertTrue(l.supports_step)
+    self.assertEqual(l.block_size, 1)
+    self.assertEqual(l.output_ratio, 1)
+    self.assertEqual(l.input_latency, 0)
+    self.assertEqual(l.output_latency, 0)
+    self.assertEqual(l.name, 'gru')
+
+    variables = flax.core.meta.unbox(l.variables)
+    expected_params: dict[str, Any] = {
+        'kernel': {'kernel': jnp.zeros((channels, 24), jnp.float32)},
+    }
+    if reset_after:
+      expected_params['recurrent_kernel'] = {
+          'kernel': jnp.zeros((8, 24), jnp.float32)
+      }
+      if use_bias:
+        expected_params['bias'] = jnp.zeros((2, 24), jnp.float32)
+    else:
+      expected_params['recurrent_kernel_zr'] = {
+          'kernel': jnp.zeros((8, 16), jnp.float32)
+      }
+      expected_params['recurrent_kernel_h'] = {
+          'kernel': jnp.zeros((8, 8), jnp.float32)
+      }
+      if use_bias:
+        expected_params['bias'] = jnp.zeros((24,), jnp.float32)
+
+    chex.assert_trees_all_equal_shapes_and_dtypes(
+        variables,
+        {'params': expected_params},
+    )
+
+    for time in range(8, 11):
+      x = test_utils.random_sequence(
+          batch_size, time, channels, random_mask=random_mask
+      )
+      self.verify_contract(l, x, training=False)
+
+  @parameterized.parameters(*test_utils.standard_dtype_configs())
+  def test_dtypes(self, input_dtype, param_dtype, compute_dtype):
+    """Check that input and compute dtypes interact correctly."""
+    key = jax.random.PRNGKey(1234)
+    l = recurrent.GRU.Config(
+        units=8,
+        param_dtype=param_dtype,
+        compute_dtype=compute_dtype,
+        name='gru',
+    ).make()
+
+    batch_size, channels, time = 2, 3, 8
+    x = test_utils.random_sequence(batch_size, 1, channels, dtype=input_dtype)
+    l = self.init_and_bind_layer(key, l, x)
+
+    self.assertTrue(l.supports_step)
+    self.assertEqual(l.block_size, 1)
+    self.assertEqual(l.output_ratio, 1)
+    self.assertEqual(l.input_latency, 0)
+    self.assertEqual(l.output_latency, 0)
+    self.assertEqual(l.name, 'gru')
+
+    variables = flax.core.meta.unbox(l.variables)
+    chex.assert_trees_all_equal_shapes_and_dtypes(
+        variables,
+        {
+            'params': {
+                'kernel': {'kernel': jnp.zeros((channels, 24), param_dtype)},
+                'recurrent_kernel': {'kernel': jnp.zeros((8, 24), param_dtype)},
+                'bias': jnp.zeros((2, 24), param_dtype),
+            }
+        },
+    )
+
+    x = test_utils.random_sequence(
+        batch_size, time, channels, dtype=input_dtype
+    )
+    self.verify_contract(
+        l,
+        x,
+        training=False,
+        **test_utils.get_grad_tols(l, x, param_dtype, compute_dtype),
+        jit=False,
+    )
+
+  @parameterized.product(
+      random_mask=(True, False),
+      reset_after=(True, False),
+      use_bias=(True, False),
+  )
+  def test_keras_equivalence(self, random_mask, reset_after, use_bias):
+    x = test_utils.random_sequence(8, 31, 13, random_mask=random_mask)
+    l_keras = tf.keras.layers.GRU(
+        units=8,
+        reset_after=reset_after,
+        use_bias=use_bias,
+        bias_initializer='random_normal',
+        return_sequences=True,
+    )
+    y_keras = jnp.asarray(
+        l_keras(
+            tf.convert_to_tensor(x.values),
+            mask=tf.convert_to_tensor(x.mask),
+        ).numpy()
+    )
+    kernel, recurrent_kernel, *maybe_bias = l_keras.variables
+    assert 'kernel' in kernel.name
+    assert 'recurrent_kernel' in recurrent_kernel.name
+    kernel = jnp.asarray(kernel.numpy())
+    recurrent_kernel = jnp.asarray(recurrent_kernel.numpy())
+
+    params: dict[str, Any] = {'kernel': {'kernel': kernel}}
+    if reset_after:
+      params['recurrent_kernel'] = {'kernel': recurrent_kernel}
+    else:
+      params['recurrent_kernel_zr'] = {'kernel': recurrent_kernel[:, :16]}
+      params['recurrent_kernel_h'] = {'kernel': recurrent_kernel[:, 16:]}
+    if use_bias:
+      (bias,) = maybe_bias
+      assert 'bias' in bias.name
+      params['bias'] = jnp.asarray(bias.numpy())
+
+    l = (
+        recurrent.GRU.Config(
+            units=8, reset_after=reset_after, use_bias=use_bias
+        )
+        .make()
+        .bind({'params': params})
+    )
+
+    y = l.layer(x, training=False).mask_invalid()
+    y_keras = types.Sequence(y_keras, y.mask).mask_invalid()
+    self.assertSequencesClose(y, y_keras)
+
+  def test_invalid_config_and_input_shape(self):
+    with self.assertRaises(ValueError):
+      recurrent.GRU.Config(units=0)
+    with self.assertRaises(ValueError):
+      recurrent.GRU.Config(units=-4)
+
+    l = recurrent.GRU.Config(units=8).make()
+    with self.assertRaises(ValueError):
+      l.get_output_shape((3, 4))
 
 
 class RGLRUTest(test_utils.SequenceLayerTest):
