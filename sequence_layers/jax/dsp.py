@@ -29,6 +29,7 @@ from sequence_layers.jax._src import types
 
 __all__ = (
     # go/keep-sorted start
+    'DFT',
     'Delay',
     'FFT',
     'Frame',
@@ -38,6 +39,7 @@ __all__ = (
     'LinearToMelSpectrogram',
     'Lookahead',
     'OverlapAdd',
+    'RDFT',
     'RFFT',
     'STFT',
     'Window',
@@ -854,6 +856,243 @@ class RFFT(FFTBase):
         raise ValueError(f'Unsupported input dtype: {input_dtype}')
 
 
+def _dft_matrices(
+    dft_length: int,
+    num_bins: int,
+    dtype: types.DType,
+) -> tuple[jax.Array, jax.Array]:
+  """Computes real and imaginary DFT basis matrices matching numpy.fft."""
+  # Compute basis in float64 for accuracy before casting to the target dtype.
+  n = np.arange(dft_length, dtype=np.float64)
+  k = np.arange(num_bins, dtype=np.float64)
+  angles = -2.0 * np.pi * np.outer(n, k) / float(dft_length)
+  real_dft_matrix = jnp.asarray(np.cos(angles), dtype=dtype)
+  imag_dft_matrix = jnp.asarray(np.sin(angles), dtype=dtype)
+  return real_dft_matrix, imag_dft_matrix
+
+
+def _contract_dft_axis(
+    values: jax.Array,
+    matrix: jax.Array,
+    axis: int,
+    precision: nn.linear.PrecisionLike,
+) -> jax.Array:
+  """Contracts `values` along `axis` with `matrix` of shape [N, K]."""
+  result = jax.lax.dot(
+      values,
+      matrix,
+      dimension_numbers=(((axis,), (0,)), ((), ())),
+      precision=precision,
+  )
+  if axis != values.ndim - 1:
+    result = jnp.moveaxis(result, -1, axis)
+  return result
+
+
+class DFT(FFTBase):
+  """Computes the Discrete Fourier Transform using matrix multiplication.
+
+  Matches `jnp.fft.fft` normalization and sign conventions while using real
+  matrix multiplications, optionally outputting magnitudes directly without
+  constructing complex intermediate tensors.
+  """
+
+  @dataclasses.dataclass(frozen=True)
+  class Config(types.SequenceLayerConfig):
+    """Config for DFT layer."""
+
+    # The length of the DFT to perform. If None, uses the input axis length.
+    dft_length: int | None = None
+    # The channel axis along which to compute the DFT.
+    axis: int = -1
+    # One of 'right' or 'center'. Whether to pad or truncate inputs to
+    # `dft_length` on the right or equally on both sides.
+    padding: FFTPaddingString = _DEFAULT_FFT_PADDING
+    # If true, outputs the magnitude spectrum instead of complex values.
+    output_magnitude: bool = False
+    # Numerical precision for the DFT matrix multiplication.
+    precision: nn.linear.PrecisionLike = None
+    # An optional name for the layer.
+    name: str | None = None
+
+    def __post_init__(self):
+      _validate(self.dft_length, self.padding)
+
+    def make(self) -> 'DFT':
+      return DFT(self, name=self.name)
+
+  config: Config
+
+  @property
+  def _axis(self) -> int:
+    return self.config.axis
+
+  @property
+  def _fft_length(self) -> int | None:
+    return self.config.dft_length
+
+  @property
+  def _padding(self) -> str:
+    return self.config.padding
+
+  def _get_output_length(self, input_size: int) -> int:
+    return self._get_fft_length(input_size)
+
+  @nn.nowrap
+  def get_output_dtype(
+      self,
+      input_dtype: types.DType,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.DType:
+    match jnp.dtype(input_dtype):
+      case jnp.bfloat16 | jnp.float16 | jnp.float32 | jnp.complex64:
+        return jnp.float32 if self.config.output_magnitude else jnp.complex64
+      case jnp.float64 | jnp.complex128:
+        return jnp.float64 if self.config.output_magnitude else jnp.complex128
+      case _:
+        raise ValueError(f'Unsupported input dtype: {input_dtype}')
+
+  def _get_fft_fn(self) -> Callable[..., types.Sequence]:
+
+    def dft_fn(a: types.Sequence, axis: int = -1) -> types.Sequence:
+      dft_length = self._get_fft_length(a.shape[axis])
+      a = _pad_or_truncate_for_fft(a, axis, dft_length, self._padding)
+      input_dtype = jnp.dtype(a.dtype)
+      real_dtype = (
+          jnp.float64
+          if input_dtype in (jnp.float64, jnp.complex128)
+          else jnp.float32
+      )
+      real_dft_matrix, imag_dft_matrix = _dft_matrices(
+          dft_length, dft_length, real_dtype
+      )
+
+      def dft_inner(v: jax.Array) -> jax.Array:
+        if jnp.issubdtype(v.dtype, jnp.complexfloating):
+          v_real = jnp.real(v).astype(real_dtype)
+          v_imag = jnp.imag(v).astype(real_dtype)
+          result_real = _contract_dft_axis(
+              v_real, real_dft_matrix, axis, self.config.precision
+          ) - _contract_dft_axis(
+              v_imag, imag_dft_matrix, axis, self.config.precision
+          )
+          result_imag = _contract_dft_axis(
+              v_real, imag_dft_matrix, axis, self.config.precision
+          ) + _contract_dft_axis(
+              v_imag, real_dft_matrix, axis, self.config.precision
+          )
+        else:
+          v_real = v.astype(real_dtype)
+          result_real = _contract_dft_axis(
+              v_real, real_dft_matrix, axis, self.config.precision
+          )
+          result_imag = _contract_dft_axis(
+              v_real, imag_dft_matrix, axis, self.config.precision
+          )
+        if self.config.output_magnitude:
+          return jnp.hypot(result_real, result_imag)
+        return jax.lax.complex(result_real, result_imag)
+
+      return a.apply_values_masked(dft_inner)
+
+    return dft_fn
+
+
+class RDFT(FFTBase):
+  """Computes the Real Discrete Fourier Transform using matrix multiplication.
+
+  Matches `jnp.fft.rfft` normalization and conjugation conventions while using
+  real matrix multiplications, optionally outputting magnitudes directly without
+  constructing complex intermediate tensors.
+  """
+
+  @dataclasses.dataclass(frozen=True)
+  class Config(types.SequenceLayerConfig):
+    """Config for RDFT layer."""
+
+    # The length of the DFT to perform. If None, uses the input axis length.
+    dft_length: int | None = None
+    # The channel axis along which to compute the RDFT.
+    axis: int = -1
+    # One of 'right' or 'center'. Whether to pad or truncate inputs to
+    # `dft_length` on the right or equally on both sides.
+    padding: FFTPaddingString = _DEFAULT_FFT_PADDING
+    # If true, outputs the magnitude of the RDFT instead of complex values.
+    output_magnitude: bool = False
+    # Numerical precision for the DFT matrix multiplication.
+    precision: nn.linear.PrecisionLike = None
+    # An optional name for the layer.
+    name: str | None = None
+
+    def __post_init__(self):
+      _validate(self.dft_length, self.padding)
+
+    def make(self) -> 'RDFT':
+      return RDFT(self, name=self.name)
+
+  config: Config
+
+  @property
+  def _axis(self) -> int:
+    return self.config.axis
+
+  @property
+  def _fft_length(self) -> int | None:
+    return self.config.dft_length
+
+  @property
+  def _padding(self) -> str:
+    return self.config.padding
+
+  def _get_output_length(self, input_size: int) -> int:
+    return self._get_fft_length(input_size) // 2 + 1
+
+  @nn.nowrap
+  def get_output_dtype(
+      self,
+      input_dtype: types.DType,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.DType:
+    match jnp.dtype(input_dtype):
+      case jnp.bfloat16 | jnp.float16 | jnp.float32:
+        return jnp.float32 if self.config.output_magnitude else jnp.complex64
+      case jnp.float64:
+        return jnp.float64 if self.config.output_magnitude else jnp.complex128
+      case _:
+        raise ValueError(f'Unsupported input dtype: {input_dtype}')
+
+  def _get_fft_fn(self) -> Callable[..., types.Sequence]:
+
+    def rdft_fn(a: types.Sequence, axis: int = -1) -> types.Sequence:
+      dft_length = self._get_fft_length(a.shape[axis])
+      num_bins = dft_length // 2 + 1
+      a = _pad_or_truncate_for_fft(a, axis, dft_length, self._padding)
+      real_dtype = (
+          jnp.float64 if jnp.dtype(a.dtype) == jnp.float64 else jnp.float32
+      )
+      real_dft_matrix, imag_dft_matrix = _dft_matrices(
+          dft_length, num_bins, real_dtype
+      )
+
+      def rdft_inner(v: jax.Array) -> jax.Array:
+        v_real = v.astype(real_dtype)
+        result_real = _contract_dft_axis(
+            v_real, real_dft_matrix, axis, self.config.precision
+        )
+        result_imag = _contract_dft_axis(
+            v_real, imag_dft_matrix, axis, self.config.precision
+        )
+        if self.config.output_magnitude:
+          return jnp.hypot(result_real, result_imag)
+        return jax.lax.complex(result_real, result_imag)
+
+      return a.apply_values_masked(rdft_inner)
+
+    return rdft_fn
+
+
 class IRFFT(FFTBase):
   """A layer that applies an IRFFT to the channels dimension."""
 
@@ -957,6 +1196,10 @@ class STFT(types.SequenceLayer):
     fft_padding: FFTPaddingString = _DEFAULT_FFT_PADDING
     # If true, outputs a magnitude STFT (i.e. a spectrogram).
     output_magnitude: bool = False
+    # If true, uses an RDFT matrix multiply to compute the spectrum instead of
+    # an RFFT. Useful for export targets without complex FFT support (such as
+    # TFLite when output_magnitude=True).
+    use_dft_matrix: bool = False
     # An optional name for the layer.
     name: str | None = None
 
@@ -976,9 +1219,17 @@ class STFT(types.SequenceLayer):
         frame_step=self.config.frame_step,
         padding=self.config.time_padding,
     ).make()
-    self.fft = RFFT.Config(
-        self.config.fft_length, axis=2, padding=self.config.fft_padding
-    ).make()
+    if self.config.use_dft_matrix:
+      self.fft = RDFT.Config(
+          self.config.fft_length,
+          axis=2,
+          padding=self.config.fft_padding,
+          output_magnitude=self.config.output_magnitude,
+      ).make()
+    else:
+      self.fft = RFFT.Config(
+          self.config.fft_length, axis=2, padding=self.config.fft_padding
+      ).make()
 
   @property
   def supports_step(self) -> bool:
@@ -1072,7 +1323,7 @@ class STFT(types.SequenceLayer):
         input_dtype, constants=constants
     )
 
-    if self.config.output_magnitude:
+    if self.config.output_magnitude and not self.config.use_dft_matrix:
       match fft_output_type:
         case jnp.complex64:
           return jnp.float32
@@ -1110,7 +1361,7 @@ class STFT(types.SequenceLayer):
     )
     framed = self._apply_window(framed)
     dft, _ = self.fft.step(framed, (), training=training, constants=constants)
-    if self.config.output_magnitude:
+    if self.config.output_magnitude and not self.config.use_dft_matrix:
       dft = dft.apply_values_masked(jnp.abs)
     return dft, state
 
@@ -1125,7 +1376,7 @@ class STFT(types.SequenceLayer):
     framed = self.framer.layer(x, training=training, constants=constants)
     framed = self._apply_window(framed)
     dft = self.fft.layer(framed, training=training, constants=constants)
-    if self.config.output_magnitude:
+    if self.config.output_magnitude and not self.config.use_dft_matrix:
       dft = dft.apply_values_masked(jnp.abs)
     return dft
 

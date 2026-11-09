@@ -340,17 +340,21 @@ class ExportTest(test_utils.SequenceLayerTest):
       [sl.Reshape.Config((2, 1, 4))],
       [sl.RMSNormalization.Config()],
       [sl.RGLRU.Config(units=8, num_heads=2)],
+      [sl.DFT.Config(8, output_magnitude=True)],
+      [sl.RDFT.Config(8, output_magnitude=True)],
       [sl.RFFT.Config(8)],
-      # sl.STFT depends on an unsupported complex64 operation.
-      # [
-      #     sl.STFT.Config(
-      #         frame_length=8,
-      #         frame_step=2,
-      #         fft_length=8,
-      #         time_padding='causal',
-      #         output_magnitude=True,
-      #     )
-      # ],
+      {
+          'config': sl.STFT.Config(
+              frame_length=8,
+              frame_step=2,
+              fft_length=8,
+              time_padding='causal',
+              output_magnitude=True,
+              use_dft_matrix=True,
+          ),
+          'rtol': 1e-5,
+          'atol': 1e-5,
+      },
       [sl.Scale.Config(5.0)],
       [sl.SequenceDense.Config(8, 16)],
       [
