@@ -431,7 +431,11 @@ class LocalDotProductSelfAttention(types.Emitting):
     else:
       query_delay_buffer = ()
 
-    time_step = jnp.zeros([batch_size], dtype=jnp.int32)
+    if self.config.use_kv_cache_ringbuffer:
+      # We only need timestep tracking for KV cache insertions.
+      time_step = jnp.zeros([batch_size], dtype=jnp.int32)
+    else:
+      time_step = ()
 
     query_key_input_spec = types.ShapeDType(
         (self.config.num_heads, self.config.units_per_head), compute_dtype
@@ -708,6 +712,8 @@ class LocalDotProductSelfAttention(types.Emitting):
       assert combined_mask.shape[1] == x_keys.shape[1]
       assert x_values.shape[1] == x_keys.shape[1]
 
+      time_step += x_values_time
+
       update_fn = jax.vmap(lambda x, u, i: x.at[i].set(u.squeeze(0)))
       kv_buffer_keys = update_fn(kv_buffer_keys, x_keys.values, i)
       kv_buffer_values = update_fn(kv_buffer_values, x_values.values, i)
@@ -722,7 +728,7 @@ class LocalDotProductSelfAttention(types.Emitting):
         kv_buffer_keys,
         kv_buffer_values,
         kv_buffer_mask,
-        time_step + x_values_time,
+        time_step,
         query_network_state,
         key_network_state,
         value_network_state,
