@@ -1417,9 +1417,10 @@ def left_shift(
   if isinstance(shifts, int):
     if shifts <= 0:
       return x
+    shifts = min(shifts, max_len)
     return x[:, shifts:].pad_time(0, shifts, valid=False)
 
-  shifts = jnp.maximum(0, jnp.asarray(shifts))
+  shifts = jnp.clip(jnp.asarray(shifts), 0, max_len)
   nbits = np.ceil(np.log2(max_len)).astype(np.int32)
 
   def apply_fn(
@@ -1480,9 +1481,10 @@ def right_shift(
   if isinstance(shifts, int):
     if shifts <= 0:
       return x
+    shifts = min(shifts, max_len)
     return x[:, :-shifts].pad_time(shifts, 0, valid=False)
 
-  shifts = jnp.maximum(0, jnp.asarray(shifts))
+  shifts = jnp.clip(jnp.asarray(shifts), 0, max_len)
   nbits = np.ceil(np.log2(max_len)).astype(np.int32)
 
   def apply_fn(

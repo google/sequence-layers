@@ -931,6 +931,64 @@ class ShiftTest(test_utils.SequenceLayerTest):
       y_i_expected = x[i : i + 1, :-shift].pad_time(shift, 0, valid=False)
       self.assertSequencesEqual(y[i : i + 1, :], y_i_expected)
 
+  @parameterized.product(
+      shift_fn=(utils.left_shift, utils.right_shift),
+      seq_len=(0, 1, 3, 4, 5),
+      channel_shape=((), (2,)),
+  )
+  def test_shift_clamps_negative_and_excess_shifts(
+      self, shift_fn, seq_len, channel_shape
+  ):
+    empty_expected = types.Sequence(
+        jnp.zeros((1, seq_len, *channel_shape), dtype=jnp.float32),
+        jnp.zeros((1, seq_len), dtype=bool),
+    )
+    x_single = types.Sequence(
+        jnp.arange(seq_len * int(np.prod(channel_shape)), dtype=jnp.float32)
+        .reshape((1, seq_len, *channel_shape))
+        + 1.0,
+        jnp.ones((1, seq_len), dtype=bool),
+    )
+
+    for neg_shift in (-5, 0):
+      y_neg = shift_fn(x_single, neg_shift)
+      self.assertEqual(y_neg.shape, x_single.shape)
+      self.assertSequencesEqual(y_neg, x_single)
+
+    for large_shift in (seq_len, seq_len + 1, 2 * seq_len + 3):
+      y_large = shift_fn(x_single, large_shift)
+      self.assertEqual(y_large.shape, x_single.shape)
+      self.assertAllEqual(y_large.values, empty_expected.values)
+      self.assertAllEqual(y_large.mask, empty_expected.mask)
+
+    nbits = int(np.ceil(np.log2(max(seq_len, 1))))
+    wrap_boundary = 2 ** (nbits + 1)
+    shift_list = [
+        -3,
+        0,
+        1,
+        seq_len,
+        seq_len + 2,
+        wrap_boundary,
+        wrap_boundary + 1,
+        1024,
+    ]
+    batch_size = len(shift_list)
+    x_batch = types.Sequence(
+        jnp.broadcast_to(
+            x_single.values, (batch_size, seq_len, *channel_shape)
+        ),
+        jnp.ones((batch_size, seq_len), dtype=bool),
+    )
+
+    for shifts_arg in (shift_list, jnp.array(shift_list, dtype=jnp.int32)):
+      y_dyn = jax.jit(shift_fn)(x_batch, shifts_arg)
+      self.assertEqual(y_dyn.shape, x_batch.shape)
+      for i, s in enumerate(shift_list):
+        y_static = shift_fn(x_single, s)
+        self.assertAllEqual(y_dyn.values[i : i + 1], y_static.values)
+        self.assertAllEqual(y_dyn.mask[i : i + 1], y_static.mask)
+
 
 class RaggedSequenceConcatTest(test_utils.SequenceLayerTest):
 
