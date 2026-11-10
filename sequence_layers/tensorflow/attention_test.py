@@ -1190,7 +1190,7 @@ class DynamicConvolutionAttentionTest(
     test_util.SequenceLayerTest, parameterized.TestCase
 ):
 
-  @parameterized.parameters(10, 11)
+  @parameterized.parameters(0, 10, 11)
   def test_dynamic_convolution_attention(self, source_time):
     x = None
     num_heads = 1
@@ -1237,8 +1237,160 @@ class DynamicConvolutionAttentionTest(
           ],
       )
 
-    # Use flex for Einsum.
-    self.verify_tflite_step(l, x, constants=constants, use_flex=True)  # pyrefly: ignore[bad-argument-type]
+    if source_time > 0:
+      # Use flex for Einsum; TFLite requires non-empty source tensors.
+      self.verify_tflite_step(l, x, constants=constants, use_flex=True)  # pyrefly: ignore[bad-argument-type]
+
+  def _make_layer(
+      self, source_name: str = 'source'
+  ) -> sl.DynamicConvolutionAttention:
+    return sl.DynamicConvolutionAttention(
+        source_name,
+        max_forward_step=3,
+        prior_alpha=1.0,
+        prior_beta=1.0,
+        num_static_filters=4,
+        num_dynamic_filters=8,
+        dynamic_filter_hidden_dim=2,
+    )
+
+  def _compute_gradients(
+      self,
+      layer: sl.DynamicConvolutionAttention,
+      x: sl.Sequence,
+      source: sl.Sequence,
+      *,
+      stepwise: bool,
+      use_tf_function: bool,
+  ):
+    # Build variables before tracing tf.function.
+    layer.layer(x, training=True, constants={'source': source})
+
+    def grad_fn(x_values, source_values):
+      x_seq = sl.Sequence(x_values, x.mask)
+      constants = {'source': sl.Sequence(source_values, source.mask)}
+      with tf.GradientTape() as tape:
+        tape.watch([x_values, source_values])
+        if stepwise:
+          y, _, _ = utils.step_by_step_dynamic(
+              layer, x_seq, training=True, constants=constants
+          )
+        else:
+          y = layer.layer(x_seq, training=True, constants=constants)
+        loss = tf.reduce_sum(y.values)
+      return tape.gradient(
+          loss, (x_values, source_values, layer.trainable_variables)
+      )
+
+    if use_tf_function:
+      grad_fn = tf.function(grad_fn)
+    return grad_fn(x.values, source.values)
+
+  def test_dynamic_convolution_attention_zero_length_source(self):
+    layer = self._make_layer()
+    # Batch item 0 has length 0; batch item 1 has length 3. Fill masked source
+    # positions with NaN to verify they never leak into outputs or emits.
+    source_mask = tf.sequence_mask([0, 3], maxlen=5, dtype=sl.MASK_DTYPE)
+    source_values = tf.where(
+        source_mask[:, :, tf.newaxis] > 0, tf.ones([2, 5, 2]), float('nan')
+    )
+    constants = {'source': sl.Sequence(source_values, source_mask)}
+    x = sl.Sequence(tf.ones([2, 4, 3]), tf.ones([2, 4], dtype=sl.MASK_DTYPE))
+
+    initial_state = layer.get_initial_state(x, constants=constants)
+    self.assertAllEqual(
+        initial_state.values,
+        [
+            [[0.0], [0.0], [0.0], [0.0], [0.0]],
+            [[1.0], [0.0], [0.0], [0.0], [0.0]],
+        ],
+    )
+
+    y_layer, emits_layer = layer.layer_with_emits(
+        x, training=False, constants=constants
+    )
+    y_step, final_state, emits_step = utils.step_by_step_dynamic(
+        layer, x, training=False, constants=constants
+    )
+    emit_specs = layer.get_emit_specs_for_sequence(x, constants=constants)
+    self.assertEmitsCompatible(emit_specs, emits_layer)
+    self.assertEmitsCompatible(emit_specs, emits_step)
+    self.assertSequencesClose(y_layer, y_step)
+    self.assertSequencesClose(
+        emits_layer.probabilities, emits_step.probabilities
+    )
+    self.assertAllEqual(final_state.values[0], tf.zeros([5, 1]))
+
+    # Batch item 0 (length 0) produces zero context vectors and probabilities.
+    self.assertAllEqual(y_layer.values[0], tf.zeros([4, 1, 2]))
+    self.assertAllEqual(
+        emits_layer.probabilities.values[0], tf.zeros([4, 1, 5])
+    )
+
+    # Batch item 1 (length 3) attends only to valid source steps (all 1.0s).
+    self.assertAllClose(y_layer.values[1], tf.ones([4, 1, 2]))
+    self.assertAllEqual(
+        emits_layer.probabilities.values[1, :, :, 3:], tf.zeros([4, 1, 2])
+    )
+
+    self.verify_contract(layer, x, training=True, constants=constants)
+    self.verify_tflite_step(layer, x, constants=constants, use_flex=True)
+
+  @parameterized.product(
+      (
+          {'source_time': 0, 'fill_value': 0.0},
+          {'source_time': 5, 'fill_value': 1.0},
+          {'source_time': 5, 'fill_value': float('nan')},
+      ),
+      stepwise=(False, True),
+      use_tf_function=(False, True),
+  )
+  def test_dynamic_convolution_attention_zero_length_source_gradients(
+      self,
+      source_time: int,
+      fill_value: float,
+      stepwise: bool,
+      use_tf_function: bool,
+  ):
+    layer = self._make_layer()
+    x = self.random_sequence(2, 4, 3, low_length=1)
+    source = sl.Sequence(
+        tf.fill([2, source_time, 2], fill_value),
+        tf.zeros([2, source_time], dtype=sl.MASK_DTYPE),
+    )
+
+    x_grad, source_grad, var_grads = self._compute_gradients(
+        layer, x, source, stepwise=stepwise, use_tf_function=use_tf_function
+    )
+
+    for grad in [x_grad, source_grad, *var_grads]:
+      self.assertIsNotNone(grad)
+      self.assertAllEqual(grad, tf.zeros_like(grad))
+
+  @parameterized.product(
+      stepwise=(False, True),
+      use_tf_function=(False, True),
+  )
+  def test_dynamic_convolution_attention_mixed_source_length_gradients(
+      self, stepwise: bool, use_tf_function: bool
+  ):
+    layer = self._make_layer()
+    x = sl.Sequence(tf.ones([2, 4, 3]), tf.ones([2, 4], dtype=sl.MASK_DTYPE))
+    source_mask = tf.sequence_mask([0, 3], maxlen=5, dtype=sl.MASK_DTYPE)
+    source_values = tf.where(
+        source_mask[:, :, tf.newaxis] > 0, tf.ones([2, 5, 2]), float('nan')
+    )
+    source = sl.Sequence(source_values, source_mask)
+
+    x_grad, source_grad, var_grads = self._compute_gradients(
+        layer, x, source, stepwise=stepwise, use_tf_function=use_tf_function
+    )
+
+    for grad in [x_grad, source_grad, *var_grads]:
+      self.assertIsNotNone(grad)
+      self.assertAllFinite(grad)
+    self.assertAllEqual(source_grad[0], tf.zeros([5, 2]))
+    self.assertAllEqual(source_grad[1, 3:], tf.zeros([2, 2]))
 
   @parameterized.parameters(*test_util.SUPPORTED_PRECISION_POLICIES)
   def test_dynamic_convolution_attention_precision_policy(

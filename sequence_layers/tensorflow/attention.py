@@ -3243,21 +3243,21 @@ class DynamicConvolutionAttention(types.Emitting):
       self, x: types.Sequence, constants: Optional[types.Constants] = None
   ) -> types.State:
     source = _get_source(self, self._source_name, constants)
-    batch_size, source_length = utils.smart_dimension_size(
-        source.values, [0, 1]
-    )
+    source_length = utils.smart_dimension_size(source.values, 1)
 
     # The state tensor is shaped [batch_size, source_length, 1] where the 1st
     # inner dimension is the current attention energy for the source timestep.
     # We initialize the location state with ones in the first timestep and zeros
-    # everywhere else.
+    # everywhere else, or all zeros when the source sequence has zero length.
+    has_valid_source = tf.cast(
+        tf.reduce_any(source.mask > 0.0, axis=-1), tf.int32
+    )
     location_initial_state = tf.sequence_mask(
-        tf.fill([batch_size], 1),
+        has_valid_source,
         source_length,
         dtype=utils.compute_dtype(),
     )[:, :, tf.newaxis]
 
-    # TODO(b/196245589): Fix SL gradient tests with zero-length sources.
     return types.Sequence(location_initial_state, source.mask)
 
   def get_output_shape(
@@ -3303,7 +3303,7 @@ class DynamicConvolutionAttention(types.Emitting):
     query = x
     query.values.shape.assert_is_compatible_with([None, 1, None])
     # [b, source_time, key_dim].
-    source = _get_source(self, self._source_name, constants)
+    source = _get_source(self, self._source_name, constants).mask_invalid()
 
     # Output: [b, source_time, num_static_filters].
     static_filter_output = state.apply_values(self._static_location_conv).values
@@ -3348,10 +3348,12 @@ class DynamicConvolutionAttention(types.Emitting):
     hidden = tf.concat([dynamic_filter_output, static_filter_output], axis=-1)
     hidden = tf.nn.tanh(hidden)
 
+    # [b, source_time]
+    source_valid = source.mask > 0.0
     # [b, source_time, 1]
     logits = self._attn_v(hidden, training=training) + prior_logits
     logits = tf.where(
-        source.mask[:, :, tf.newaxis] > 0.0,
+        source_valid[:, :, tf.newaxis],
         logits,
         tf.constant(-self._LOGIT_BIAS_SCALE, dtype=logits.dtype),
     )
@@ -3360,6 +3362,9 @@ class DynamicConvolutionAttention(types.Emitting):
 
     # [b, source_time]
     probabilities = _softmax_in_at_least_float32(logits)
+    probabilities = tf.where(
+        source_valid, probabilities, tf.zeros_like(probabilities)
+    )
     # [b, 1, 1, source_time].
     probabilities = probabilities[:, tf.newaxis, tf.newaxis, :]
 
