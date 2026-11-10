@@ -1729,5 +1729,375 @@ class Conv1DTransposeTest(test_utils.SequenceLayerTest):
     self.assertSequencesClose(y, y_tf)
 
 
+class SincFilter1DTest(test_utils.SequenceLayerTest):
+
+  @parameterized.product(
+      params=[
+          (1, 1),
+          (1, 2),
+          (2, 1),
+          (2, 2),
+          (2, 3),
+          (3, 2),
+          (3, 3),
+          (3, 4),
+      ],
+      padding=[
+          'same',
+          'valid',
+          'causal_valid',
+          'reverse_causal_valid',
+          'causal',
+          'reverse_causal',
+          'semicausal',
+      ],
+  )
+  def test_sinc_filter1d(self, params, padding):
+    key = jax.random.PRNGKey(1234)
+    kernel_size, stride = params
+    l = convolution.SincFilter1D.Config(
+        kernel_size=kernel_size,
+        strides=stride,
+        cutoff=0.35,
+        kaiser_beta=6.0,
+        padding=padding,
+        name='sinc_filter1d',
+    ).make()
+    self.assertEqual(l.block_size, stride)
+    self.assertEqual(1 / l.output_ratio, stride)
+    self.assertEqual(l.name, 'sinc_filter1d')
+    self.assertEqual(
+        l.supports_step,
+        padding in (
+            'causal_valid',
+            'reverse_causal_valid',
+            'causal',
+            'reverse_causal',
+            'semicausal',
+        ),
+    )
+
+    expected_input_latency = (
+        kernel_size - 1
+        if padding in ('reverse_causal_valid', 'reverse_causal')
+        else 0
+    )
+    self.assertEqual(l.input_latency, expected_input_latency)
+    self.assertEqual(l.output_latency, expected_input_latency // stride)
+
+    batch_size, channels = 2, 3
+    x_init = test_utils.random_sequence(batch_size, 1, channels)
+    l = self.init_and_bind_layer(key, l, x_init)
+    self.assertEmpty(l.variables)
+
+    sinc_filter = convolution._kaiser_sinc_filter1d(0.35, 6.0, kernel_size)
+    kernel = jnp.tile(
+        sinc_filter[:, jnp.newaxis, jnp.newaxis], (1, 1, channels)
+    )
+    explicit_padding = utils.convolution_explicit_padding(
+        padding, kernel_size, stride, 1
+    )
+
+    for time in range(10 * l.block_size - 1, 10 * l.block_size + 2):
+      with self.subTest(f'time{time}'):
+        x = test_utils.random_sequence(batch_size, time, channels)
+        self.assertEqual(l.get_output_shape_for_sequence(x), (channels,))
+        y = self.verify_contract(
+            l,
+            x,
+            training=False,
+            grad_rtol=1e-5,
+            grad_atol=1e-5,
+        )
+        self.assertEmpty(l.variables)
+
+        x_masked = x.mask_invalid() if kernel_size > 1 else x
+        values_golden = jax.lax.conv_general_dilated(
+            x_masked.values,
+            kernel,
+            window_strides=(stride,),
+            padding=(explicit_padding,),
+            dimension_numbers=('NHC', 'HIO', 'NHC'),
+            feature_group_count=channels,
+        )
+        mask_golden = convolution.compute_conv_mask(
+            x.mask, kernel_size, stride, 1, padding, is_step=False
+        )
+        values_golden = values_golden * mask_golden[:, :, np.newaxis]
+        chex.assert_trees_all_close(
+            y.values, values_golden, rtol=1e-6, atol=1e-6
+        )
+        chex.assert_trees_all_equal(y.mask, mask_golden)
+
+  @parameterized.product(
+      input_dtype=[jnp.float32, jnp.bfloat16],
+      compute_dtype=[None, jnp.float32, jnp.bfloat16],
+  )
+  def test_sinc_filter1d_dtypes(self, input_dtype, compute_dtype):
+    key = jax.random.PRNGKey(1234)
+    l = convolution.SincFilter1D.Config(
+        kernel_size=5,
+        strides=2,
+        cutoff=0.25,
+        padding='causal',
+        compute_dtype=compute_dtype,
+        name='sinc_filter1d',
+    ).make()
+    x = test_utils.random_sequence(2, 20, 3, dtype=input_dtype)
+    l = self.init_and_bind_layer(key, l, x)
+    self.assertEmpty(l.variables)
+    expected_dtype = compute_dtype if compute_dtype is not None else input_dtype
+    self.assertEqual(l.get_output_dtype(input_dtype), expected_dtype)
+    tol = 3e-2 if expected_dtype == jnp.bfloat16 else 1e-6
+    grad_tol = 3e-2 if expected_dtype == jnp.bfloat16 else 1e-5
+    y = self.verify_contract(
+        l,
+        x,
+        training=False,
+        rtol=tol,
+        atol=tol,
+        grad_rtol=grad_tol,
+        grad_atol=grad_tol,
+    )
+    self.assertEqual(y.dtype, expected_dtype)
+
+  def test_sinc_filter1d_tf_equivalence_and_validation(self):
+    key = jax.random.PRNGKey(1234)
+    kernel_size, stride, cutoff, kaiser_beta = 7, 2, 0.25, 8.0
+    l = convolution.SincFilter1D.Config(
+        kernel_size=kernel_size,
+        strides=stride,
+        cutoff=cutoff,
+        kaiser_beta=kaiser_beta,
+        padding='valid',
+    ).make()
+    x = test_utils.random_sequence(2, 21, 4, random_lengths=False)
+    l = self.init_and_bind_layer(key, l, x)
+    y = l.layer(x, training=False).mask_invalid()
+
+    sinc_filter = np.asarray(
+        convolution._kaiser_sinc_filter1d(cutoff, kaiser_beta, kernel_size)
+    )
+    # Unit DC gain check: filter coefficients sum to 1.0 and are symmetric.
+    np.testing.assert_allclose(np.sum(sinc_filter), 1.0, atol=1e-6)
+    np.testing.assert_allclose(sinc_filter, sinc_filter[::-1], atol=1e-6)
+
+    tf_filter = tf.tile(
+        tf.constant(sinc_filter, dtype=tf.float32)[
+            :, tf.newaxis, tf.newaxis, tf.newaxis
+        ],
+        [1, 1, 4, 1],
+    )
+    y_tf = tf.nn.depthwise_conv2d(
+        tf.convert_to_tensor(x.values)[:, :, tf.newaxis, :],
+        tf_filter,
+        strides=[1, stride, stride, 1],
+        padding='VALID',
+    )
+    y_tf = types.Sequence(tf.squeeze(y_tf, 2).numpy(), y.mask).mask_invalid()
+    self.assertSequencesClose(y, y_tf, rtol=1e-6, atol=1e-6)
+
+    with self.assertRaises(ValueError):
+      convolution.SincFilter1D.Config(kernel_size=0)
+    with self.assertRaises(ValueError):
+      convolution.SincFilter1D.Config(kernel_size=3, strides=0)
+    with self.assertRaises(ValueError):
+      convolution.SincFilter1D.Config(kernel_size=3, cutoff=0.0)
+    with self.assertRaises(ValueError):
+      convolution.SincFilter1D.Config(kernel_size=3, cutoff=0.6)
+    invalid_padding: Any = 'invalid'
+    with self.assertRaises(ValueError):
+      convolution.SincFilter1D.Config(kernel_size=3, padding=invalid_padding)
+    with self.assertRaises(ValueError):
+      l.get_output_shape((3, 4))
+
+  def test_sinc_filter1d_masked_sequence(self):
+    key = jax.random.PRNGKey(1234)
+    x_masked = test_utils.random_sequence(2, 8, 3).mask_invalid()
+    x_unmasked = x_masked.unmask()
+    self.assertIsInstance(x_masked, types.MaskedSequence)
+    self.assertIs(type(x_unmasked), types.Sequence)
+
+    l_pointwise = self.init_and_bind_layer(
+        key, convolution.SincFilter1D.Config(kernel_size=1).make(), x_masked
+    )
+    y_masked = l_pointwise.layer(x_masked, training=False)
+    self.assertIsInstance(y_masked, types.MaskedSequence)
+    self.verify_masked(y_masked)
+
+    y_unmasked = l_pointwise.layer(x_unmasked, training=False)
+    self.assertIs(type(y_unmasked), types.Sequence)
+
+    l_wide = self.init_and_bind_layer(
+        key,
+        convolution.SincFilter1D.Config(kernel_size=2, padding='same').make(),
+        x_masked,
+    )
+    y_wide = l_wide.layer(x_masked, training=False)
+    self.assertIs(type(y_wide), types.Sequence)
+    self.assertNotIsInstance(y_wide, types.MaskedSequence)
+
+
+class SincFilter1DTransposeTest(test_utils.SequenceLayerTest):
+
+  @parameterized.product(
+      params=[
+          (1, 1),
+          (1, 2),
+          (2, 1),
+          (2, 2),
+          (2, 3),
+          (3, 2),
+          (3, 3),
+          (3, 4),
+      ],
+      padding=['causal', 'valid', 'same'],
+  )
+  def test_sinc_filter1d_transpose(self, params, padding):
+    key = jax.random.PRNGKey(1234)
+    kernel_size, stride = params
+    l = convolution.SincFilter1DTranspose.Config(
+        kernel_size=kernel_size,
+        strides=stride,
+        cutoff=0.35,
+        kaiser_beta=6.0,
+        padding=padding,
+        name='sinc_filter1d_transpose',
+    ).make()
+    self.assertEqual(l.block_size, 1)
+    self.assertEqual(l.output_ratio, stride)
+    self.assertEqual(l.name, 'sinc_filter1d_transpose')
+    self.assertEqual(l.supports_step, padding == 'causal')
+
+    batch_size, channels = 2, 3
+    x_init = test_utils.random_sequence(batch_size, 1, channels)
+    l = self.init_and_bind_layer(key, l, x_init)
+    self.assertEmpty(l.variables)
+
+    sinc_filter = convolution._kaiser_sinc_filter1d(0.35, 6.0, kernel_size)
+    # Build an explicit block-diagonal [kernel_size, channels, channels] kernel
+    # to cross-check against standard ungrouped jax.lax.conv_transpose.
+    dense_kernel = (
+        sinc_filter[:, jnp.newaxis, jnp.newaxis]
+        * jnp.eye(channels, dtype=jnp.float32)[jnp.newaxis, :, :]
+    )
+    explicit_padding = convolution.transpose_conv_explicit_padding(
+        kernel_size, stride, 1, padding
+    )
+
+    for time in range(10 * l.block_size - 1, 10 * l.block_size + 2):
+      with self.subTest(f'time{time}'):
+        x = test_utils.random_sequence(batch_size, time, channels)
+        self.assertEqual(l.get_output_shape_for_sequence(x), (channels,))
+        y = self.verify_contract(
+            l,
+            x,
+            training=False,
+            grad_rtol=1e-5,
+            grad_atol=1e-5,
+        )
+        self.assertEmpty(l.variables)
+
+        x_masked = x.mask_invalid() if kernel_size > 1 else x
+        values_golden = jax.lax.conv_transpose(
+            x_masked.values,
+            dense_kernel,
+            strides=(stride,),
+            padding=(explicit_padding,),
+            dimension_numbers=('NHC', 'HIO', 'NHC'),
+        )
+        mask_golden = convolution.compute_conv_transpose_mask(
+            x.mask, kernel_size, stride, 1, padding
+        )
+        values_golden = values_golden * mask_golden[:, :, np.newaxis]
+        chex.assert_trees_all_close(
+            y.values, values_golden, rtol=1e-6, atol=1e-6
+        )
+        chex.assert_trees_all_equal(y.mask, mask_golden)
+
+  @parameterized.product(
+      input_dtype=[jnp.float32, jnp.bfloat16],
+      compute_dtype=[None, jnp.float32, jnp.bfloat16],
+  )
+  def test_sinc_filter1d_transpose_dtypes(self, input_dtype, compute_dtype):
+    key = jax.random.PRNGKey(1234)
+    l = convolution.SincFilter1DTranspose.Config(
+        kernel_size=5,
+        strides=2,
+        cutoff=0.25,
+        padding='causal',
+        compute_dtype=compute_dtype,
+        name='sinc_filter1d_transpose',
+    ).make()
+    x = test_utils.random_sequence(2, 20, 3, dtype=input_dtype)
+    l = self.init_and_bind_layer(key, l, x)
+    self.assertEmpty(l.variables)
+    expected_dtype = compute_dtype if compute_dtype is not None else input_dtype
+    self.assertEqual(l.get_output_dtype(input_dtype), expected_dtype)
+    tol = 3e-2 if expected_dtype == jnp.bfloat16 else 1e-6
+    grad_tol = 3e-2 if expected_dtype == jnp.bfloat16 else 1e-5
+    y = self.verify_contract(
+        l,
+        x,
+        training=False,
+        rtol=tol,
+        atol=tol,
+        grad_rtol=grad_tol,
+        grad_atol=grad_tol,
+    )
+    self.assertEqual(y.dtype, expected_dtype)
+
+  def test_sinc_filter1d_transpose_tf_equivalence_and_validation(self):
+    key = jax.random.PRNGKey(1234)
+    kernel_size, stride, cutoff, kaiser_beta = 7, 2, 0.25, 8.0
+    l = convolution.SincFilter1DTranspose.Config(
+        kernel_size=kernel_size,
+        strides=stride,
+        cutoff=cutoff,
+        kaiser_beta=kaiser_beta,
+        padding='same',
+    ).make()
+    batch_size, time, channels = 2, 15, 4
+    x = test_utils.random_sequence(
+        batch_size, time, channels, random_lengths=False
+    )
+    l = self.init_and_bind_layer(key, l, x)
+    y = l.layer(x, training=False).mask_invalid()
+
+    sinc_filter = np.asarray(
+        convolution._kaiser_sinc_filter1d(cutoff, kaiser_beta, kernel_size)
+    )
+    tf_filter = tf.tile(
+        tf.constant(sinc_filter, dtype=tf.float32)[
+            :, tf.newaxis, tf.newaxis, tf.newaxis
+        ],
+        [1, 1, channels, 1],
+    )
+    y_tf = tf.nn.depthwise_conv2d_backprop_input(
+        input_sizes=[batch_size, time * stride, 1, channels],
+        filter=tf_filter,
+        out_backprop=tf.convert_to_tensor(x.values)[:, :, tf.newaxis, :],
+        strides=[1, stride, stride, 1],
+        padding='SAME',
+    )
+    y_tf = types.Sequence(tf.squeeze(y_tf, 2).numpy(), y.mask).mask_invalid()
+    self.assertSequencesClose(y, y_tf, rtol=1e-6, atol=1e-6)
+
+    with self.assertRaises(ValueError):
+      convolution.SincFilter1DTranspose.Config(kernel_size=0)
+    with self.assertRaises(ValueError):
+      convolution.SincFilter1DTranspose.Config(kernel_size=3, strides=0)
+    with self.assertRaises(ValueError):
+      convolution.SincFilter1DTranspose.Config(kernel_size=3, cutoff=0.0)
+    with self.assertRaises(ValueError):
+      convolution.SincFilter1DTranspose.Config(kernel_size=3, cutoff=0.6)
+    with self.assertRaises(ValueError):
+      convolution.SincFilter1DTranspose.Config(
+          kernel_size=3, padding='reverse_causal'
+      )
+    with self.assertRaises(ValueError):
+      l.get_output_shape((3, 4))
+
+
 if __name__ == '__main__':
   test_utils.main()

@@ -42,6 +42,8 @@ __all__ = (
     'DepthwiseConv1D',
     'MakeableArrayConstraintModule',
     'SeparableConv1D',
+    'SincFilter1D',
+    'SincFilter1DTranspose',
     # go/keep-sorted end
 )
 
@@ -514,6 +516,11 @@ class BaseConv(types.SequenceLayer, metaclass=abc.ABCMeta):
     pass
 
   @property
+  @abc.abstractmethod
+  def _use_bias(self) -> bool:
+    pass
+
+  @property
   def supports_step(self) -> bool:
     return self._paddings[0] in (
         types.PaddingMode.CAUSAL_VALID.value,
@@ -740,7 +747,7 @@ class BaseConv(types.SequenceLayer, metaclass=abc.ABCMeta):
     # preserves the input mask state.
     result_type = (
         types.Sequence
-        if self.config.use_bias or self._kernel_size[0] > 1
+        if self._use_bias or self._kernel_size[0] > 1
         else type(x)
     )
     return result_type(values, mask)
@@ -857,6 +864,10 @@ class Conv1D(BaseConv):
   @property
   def _paddings(self) -> tuple[types.PaddingModeString | tuple[int, int], ...]:
     return (self.config.padding,)
+
+  @property
+  def _use_bias(self) -> bool:
+    return self.config.use_bias
 
   @nn.nowrap
   def get_output_shape(
@@ -1011,6 +1022,10 @@ class DepthwiseConv1D(BaseConv):
   @property
   def _paddings(self) -> tuple[types.PaddingModeString | tuple[int, int], ...]:
     return (self.config.padding,)
+
+  @property
+  def _use_bias(self) -> bool:
+    return self.config.use_bias
 
   @nn.nowrap
   def get_output_shape(
@@ -1193,6 +1208,10 @@ class SeparableConv1D(BaseConv):
   @property
   def _paddings(self) -> tuple[types.PaddingModeString | tuple[int, int], ...]:
     return (self.config.padding,)
+
+  @property
+  def _use_bias(self) -> bool:
+    return self.config.use_bias
 
   @nn.nowrap
   def get_output_shape(
@@ -1468,6 +1487,10 @@ class Conv2D(BaseConv):
   def _paddings(self) -> tuple[types.PaddingModeString | tuple[int, int], ...]:
     return (self.config.time_padding, self.config.spatial_padding)
 
+  @property
+  def _use_bias(self) -> bool:
+    return self.config.use_bias
+
   @nn.nowrap
   def get_output_shape(
       self,
@@ -1716,6 +1739,10 @@ class Conv3D(BaseConv):
   @property
   def _paddings(self) -> tuple[types.PaddingModeString | tuple[int, int], ...]:
     return (self.config.time_padding,) + self.config.spatial_padding
+
+  @property
+  def _use_bias(self) -> bool:
+    return self.config.use_bias
 
   @nn.nowrap
   def get_output_shape(
@@ -2518,4 +2545,364 @@ class Conv2DTranspose(types.SequenceLayer):
       values = self.config.activation(values)
 
     # Transpose convolution leaves padding with nonzero values.
+    return types.Sequence(values, mask), state
+
+
+def _kaiser_sinc_filter1d(
+    cutoff: float,
+    kaiser_beta: float,
+    window_length: int,
+    dtype: types.DType = jnp.float32,
+) -> jax.Array:
+  """Creates a 1D Kaiser-windowed sinc filter."""
+  if cutoff <= 0.0 or cutoff > 0.5:
+    raise ValueError(f'{cutoff=} should be in (0, 0.5].')
+  if window_length <= 0:
+    raise ValueError(f'{window_length=} must be positive.')
+
+  # The general form of the length M + 1 filter is:
+  # h[i] = K * window * sin(2 * pi * cutoff * i) / (i * pi)
+  #
+  # With a shift of i = t - M/2 to center the length M + 1 filter.
+  # Where K is a normalizing constant ensuring the filter sums to 1.
+  #
+  # https://www.analog.com/media/en/technical-documentation/dsp-book/dsp_book_Ch16.pdf
+  #
+  # Since np.sinc is sin(pi * x) / (pi * x):
+  # h[i] = K * 2 * cutoff * window * np.sinc(2 * cutoff * i)
+  window = np.kaiser(window_length, kaiser_beta)
+  time = np.arange(window_length, dtype=np.float64) - window_length / 2.0 + 0.5
+  f = 2.0 * cutoff * window * np.sinc(2.0 * cutoff * time)
+
+  # Normalize the filter to sum to 1. (K)
+  f /= np.sum(f)
+
+  return jnp.asarray(f, dtype=dtype)
+
+
+class SincFilter1D(BaseConv):
+  """Applies a Kaiser-windowed sinc filter as a depthwise 1D convolution."""
+
+  @dataclasses.dataclass(frozen=True)
+  class Config(types.SequenceLayerConfig):
+    """Config for SincFilter1D."""
+
+    # Width of the 1D sinc filter kernel in timesteps.
+    kernel_size: int
+    # Stride along the time dimension.
+    strides: int = 1
+    # Cutoff frequency as a fraction of the sampling rate, in (0, 0.5].
+    cutoff: float = 0.5
+    # Shape parameter beta for the Kaiser window.
+    kaiser_beta: float = 6.0
+    # Temporal padding mode.
+    padding: types.PaddingModeString = types.PaddingMode.VALID.value
+    # The dtype to use for layer compute.
+    compute_dtype: types.DType | None = None
+    # Numerical precision for the convolution.
+    precision: nn.linear.PrecisionLike = None
+    # An optional name for the layer.
+    name: str | None = None
+
+    def __post_init__(self):
+      if self.kernel_size <= 0:
+        raise ValueError(f'{self.kernel_size=} must be positive.')
+      if self.strides <= 0:
+        raise ValueError(f'{self.strides=} must be positive.')
+      if self.cutoff <= 0.0 or self.cutoff > 0.5:
+        raise ValueError(f'{self.cutoff=} should be in (0, 0.5].')
+      object.__setattr__(self, 'padding', types.validate_padding(self.padding))
+
+    def make(self) -> 'SincFilter1D':
+      return SincFilter1D(self, name=self.name)
+
+  config: Config
+
+  @property
+  def _kernel_size(self) -> tuple[int, ...]:
+    return (self.config.kernel_size,)
+
+  @property
+  def _strides(self) -> tuple[int, ...]:
+    return (self.config.strides,)
+
+  @property
+  def _dilation_rate(self) -> tuple[int, ...]:
+    return (1,)
+
+  @property
+  def _paddings(self) -> tuple[types.PaddingModeString | tuple[int, int], ...]:
+    return (self.config.padding,)
+
+  @property
+  def _use_bias(self) -> bool:
+    return False
+
+  @nn.nowrap
+  def get_output_shape(
+      self,
+      input_shape: types.ShapeLike,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.Shape:
+    if len(input_shape) != 1:
+      raise ValueError(
+          'SincFilter1D requires rank 3 input got: %s'
+          % ([None, None] + list(input_shape))
+      )
+    return (input_shape[0],)
+
+  @nn.nowrap
+  def get_output_dtype(
+      self,
+      input_dtype: types.DType,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.DType:
+    return utils.get_promoted_dtype(
+        input_dtype, dtype=self.config.compute_dtype
+    )
+
+  @nn.nowrap
+  def _layer(
+      self,
+      x: jt.Float[jt.ArrayT, 'B T D'],
+      padding: tuple[tuple[int, int], ...],
+      training: bool,
+  ) -> jt.Float[jt.ArrayT, 'B T D']:
+    del training
+    if x.ndim != 3:
+      raise ValueError(f'Expected rank 3 inputs. Got: {x.shape}')
+    assert len(padding) == 1, padding
+    in_features = jnp.shape(x)[-1]
+    compute_dtype = self.get_output_dtype(x.dtype)
+    sinc_filter = _kaiser_sinc_filter1d(
+        self.config.cutoff,
+        self.config.kaiser_beta,
+        self.config.kernel_size,
+        dtype=compute_dtype,
+    )
+    kernel = jnp.tile(
+        sinc_filter[:, jnp.newaxis, jnp.newaxis], (1, 1, in_features)
+    )
+    return jax.lax.conv_general_dilated(
+        x.astype(compute_dtype),
+        kernel,
+        window_strides=(self.config.strides,),
+        padding=padding,
+        lhs_dilation=(1,),
+        rhs_dilation=(1,),
+        dimension_numbers=('NHC', 'HIO', 'NHC'),
+        feature_group_count=in_features,
+        precision=self.config.precision,
+    )
+
+
+class SincFilter1DTranspose(types.SequenceLayer):
+  """Applies a Kaiser-windowed sinc filter as a depthwise 1D transpose conv."""
+
+  @dataclasses.dataclass(frozen=True)
+  class Config(types.SequenceLayerConfig):
+    """Config for SincFilter1DTranspose."""
+
+    # Width of the 1D sinc filter kernel in timesteps.
+    kernel_size: int
+    # Upsampling stride factor along the time dimension.
+    strides: int = 1
+    # Cutoff frequency as a fraction of the sampling rate, in (0, 0.5].
+    cutoff: float = 0.5
+    # Shape parameter beta for the Kaiser window.
+    kaiser_beta: float = 6.0
+    # The padding mode for the time dimension. Only 'valid', 'causal', or 'same'
+    # is supported. Only streamable when using 'causal'.
+    padding: types.PaddingModeString = types.PaddingMode.VALID.value
+    # The dtype to use for layer compute.
+    compute_dtype: types.DType | None = None
+    # Numerical precision for the convolution.
+    precision: nn.linear.PrecisionLike = None
+    # An optional name for the layer.
+    name: str | None = None
+
+    def __post_init__(self):
+      if self.kernel_size <= 0:
+        raise ValueError(f'{self.kernel_size=} must be positive.')
+      if self.strides <= 0:
+        raise ValueError(f'{self.strides=} must be positive.')
+      if self.cutoff <= 0.0 or self.cutoff > 0.5:
+        raise ValueError(f'{self.cutoff=} should be in (0, 0.5].')
+      object.__setattr__(self, 'padding', types.validate_padding(self.padding))
+      if self.padding not in (
+          types.PaddingMode.VALID.value,
+          types.PaddingMode.SAME.value,
+          types.PaddingMode.CAUSAL.value,
+      ):
+        raise ValueError(f'Unsupported padding mode: {self.padding}')
+
+    def make(self) -> 'SincFilter1DTranspose':
+      return SincFilter1DTranspose(self, name=self.name)
+
+  config: Config
+
+  @property
+  def supports_step(self) -> bool:
+    return self.config.padding == types.PaddingMode.CAUSAL.value
+
+  @property
+  def output_ratio(self) -> fractions.Fraction:
+    return fractions.Fraction(self.config.strides, 1)
+
+  @property
+  def receptive_field_per_step(self) -> dict[int, types.ReceptiveField]:
+    return transpose_conv_receptive_field_per_step(
+        self.config.kernel_size,
+        self.config.strides,
+        1,
+        self.config.padding,
+    )
+
+  @nn.nowrap
+  def get_output_shape(
+      self,
+      input_shape: types.ShapeLike,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.Shape:
+    if len(input_shape) != 1:
+      raise ValueError(
+          'SincFilter1DTranspose requires rank 3 input got: %s'
+          % ([None, None] + list(input_shape))
+      )
+    return (input_shape[0],)
+
+  @nn.nowrap
+  def get_output_dtype(
+      self,
+      input_dtype: types.DType,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.DType:
+    return utils.get_promoted_dtype(
+        input_dtype, dtype=self.config.compute_dtype
+    )
+
+  @property
+  def _buffer_width(self) -> int:
+    return max(0, self.config.kernel_size - self.config.strides)
+
+  def get_initial_state(
+      self,
+      batch_size: int,
+      input_spec: types.ChannelSpec,
+      *,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> types.State:
+    if buffer_width := self._buffer_width:
+      output_spec = self.get_output_spec(input_spec, constants=constants)
+      return jnp.zeros(
+          (batch_size, buffer_width) + output_spec.shape,
+          dtype=output_spec.dtype,
+      )
+    return ()
+
+  @nn.nowrap
+  def _layer(
+      self,
+      x: jax.Array,
+      explicit_padding: tuple[int, int],
+  ) -> jax.Array:
+    if x.ndim != 3:
+      raise ValueError(f'Expected 3 dimension input. Got: {x.shape}')
+    compute_dtype = self.get_output_dtype(x.dtype)
+    sinc_filter = _kaiser_sinc_filter1d(
+        self.config.cutoff,
+        self.config.kaiser_beta,
+        self.config.kernel_size,
+        dtype=compute_dtype,
+    )
+    # Apply the 1D sinc filter across time independently per channel by treating
+    # channels as a width axis with a [kernel_size, 1, 1, 1] HWIO kernel and
+    # feature_group_count=1 (compatible with built-in TFLite TRANSPOSE_CONV).
+    kernel = sinc_filter[:, jnp.newaxis, jnp.newaxis, jnp.newaxis]
+    y = jax.lax.conv_general_dilated(
+        x.astype(compute_dtype)[..., jnp.newaxis],
+        kernel,
+        window_strides=(1, 1),
+        padding=(explicit_padding, (0, 0)),
+        lhs_dilation=(self.config.strides, 1),
+        rhs_dilation=(1, 1),
+        dimension_numbers=('NHWC', 'HWIO', 'NHWC'),
+        feature_group_count=1,
+        batch_group_count=1,
+        precision=self.config.precision,
+    )
+    return y[..., 0]
+
+  @nn.nowrap
+  @types.check_layer
+  def layer(
+      self,
+      x: types.Sequence,
+      *,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> types.Sequence:
+    del training, constants
+    if self.config.kernel_size > 1:
+      x = x.mask_invalid()
+
+    explicit_padding = transpose_conv_explicit_padding(
+        self.config.kernel_size,
+        self.config.strides,
+        1,
+        self.config.padding,
+    )
+    values = self._layer(x.values, explicit_padding)
+    mask = compute_conv_transpose_mask(
+        x.mask,
+        self.config.kernel_size,
+        self.config.strides,
+        1,
+        self.config.padding,
+    )
+    return types.Sequence(values, mask)
+
+  @types.check_step
+  @nn.nowrap
+  def step(
+      self,
+      x: types.Sequence,
+      state: types.State,
+      *,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> tuple[types.Sequence, types.State]:
+    del training, constants
+    if self.config.kernel_size > 1:
+      x = x.mask_invalid()
+
+    explicit_padding = transpose_conv_explicit_padding(
+        self.config.kernel_size,
+        self.config.strides,
+        1,
+        types.PaddingMode.VALID.value,
+    )
+    values = self._layer(x.values, explicit_padding)
+    mask = compute_conv_transpose_mask(
+        x.mask,
+        self.config.kernel_size,
+        self.config.strides,
+        1,
+        self.config.padding,
+    )
+
+    if self._buffer_width:
+      time = x.shape[1]
+      state = jnp.pad(
+          state, [[0, 0], [0, values.shape[1] - self._buffer_width], [0, 0]]
+      )
+      values = values + state
+      output_samples = self.config.strides * time
+      values, state = jnp.split(values, [output_samples], axis=1)
+
     return types.Sequence(values, mask), state

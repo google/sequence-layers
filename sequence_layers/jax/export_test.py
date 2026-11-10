@@ -362,6 +362,12 @@ class ExportTest(test_utils.SequenceLayerTest):
           sl.ShapeDType((1, 16), jnp.int32),
       ],
       [sl.Sigmoid.Config()],
+      [sl.SincFilter1D.Config(kernel_size=3, strides=2, padding='causal')],
+      [
+          sl.SincFilter1DTranspose.Config(
+              kernel_size=3, strides=2, padding='causal'
+          )
+      ],
       [sl.Slice.Config(slices=(4,))],
       [sl.Softmax.Config()],
       [sl.Softplus.Config()],
