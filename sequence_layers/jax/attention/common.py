@@ -2909,9 +2909,12 @@ def _scale_query(
     # 1.0/jax.nn.softplus(0.0) = 1.442695041. Hard code this number so that we
     # can avoid unnecessary XLA op fusion mess on TPU.
     r_softplus_0 = 1.442695041
-    scale = jnp.array(r_softplus_0, dtype=queries.dtype) * jnp.array(
-        query_scale, dtype=queries.dtype
-    )
+    if isinstance(query_scale, (int, float, np.floating)):
+      scale = jnp.array(r_softplus_0 * float(query_scale), dtype=queries.dtype)
+    else:
+      scale = jnp.asarray(
+          r_softplus_0 * jnp.asarray(query_scale), dtype=queries.dtype
+      )
     queries *= scale * jax.nn.softplus(per_dim_scale.astype(queries.dtype))
   else:
     queries *= jnp.array(query_scale, queries.dtype)

@@ -163,6 +163,46 @@ class DotProductAttentionHelperTest(test_utils.SequenceLayerTest):
     )
     self.assertAllClose(probabilities, expected_probabilities)
 
+  @parameterized.named_parameters(
+      dict(testcase_name='default_none', make_query_scale=lambda: None),
+      dict(
+          testcase_name='python_float',
+          make_query_scale=lambda: float(1 / np.sqrt(192)),
+      ),
+      dict(
+          testcase_name='numpy_float64',
+          make_query_scale=lambda: np.float64(1 / np.sqrt(192)),
+      ),
+      dict(
+          testcase_name='numpy_float32',
+          make_query_scale=lambda: np.float32(1 / np.sqrt(192)),
+      ),
+      dict(
+          testcase_name='jax_scalar_float32',
+          make_query_scale=lambda: jnp.asarray(
+              1 / np.sqrt(192), dtype=jnp.float32
+          ),
+      ),
+  )
+  def test_scale_query_bfloat16_single_rounding(self, make_query_scale):
+    queries = jnp.ones((1, 1, 1, 192), dtype=jnp.bfloat16)
+    per_dim_scale = jnp.zeros((192,), dtype=jnp.bfloat16)
+    expected_scale = jnp.array(1.442695041 / np.sqrt(192), dtype=jnp.bfloat16)
+    expected = jnp.full(
+        (1, 1, 1, 192),
+        expected_scale * jax.nn.softplus(jnp.array(0.0, dtype=jnp.bfloat16)),
+        dtype=jnp.bfloat16,
+    )
+
+    scaled = common._scale_query(queries, per_dim_scale, make_query_scale())
+    jitted_scaled = jax.jit(common._scale_query)(
+        queries, per_dim_scale, make_query_scale()
+    )
+
+    self.assertEqual(scaled.dtype, jnp.bfloat16)
+    self.assertAllEqual(scaled, expected)
+    self.assertAllEqual(jitted_scaled, expected)
+
   @parameterized.product(
       (
           {'num_query_heads': 1, 'num_kv_heads': 1},
