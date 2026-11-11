@@ -1041,6 +1041,175 @@ class ConditioningTest(test_utils.SequenceLayerTest):
     ).mask_invalid()
     self.assertSequencesClose(conditioned_x, expected_conditioned_x)
 
+  def test_subclass_custom_constants_key_output_dtype(self):
+    class CustomKeyConditioning(conditioning.Conditioning):
+
+      def _get_conditioning_channel_shape(self, constants):
+        table_key = f'__{self._conditioning_name}_table__'
+        if constants is None or table_key not in constants:
+          raise ValueError(f'Missing {table_key}')
+        return constants[table_key].channel_shape
+
+    table = test_utils.random_sequence(4, 1, 6, dtype=jnp.float32)
+    constants = {'__cleanliness_table__': table}
+    input_spec = types.ChannelSpec((4,), jnp.bfloat16)
+
+    identity_layer = CustomKeyConditioning(
+        conditioning.Conditioning.Config('cleanliness', IDENTITY, CONCAT)
+    ).bind({})
+    self.assertEqual(
+        identity_layer.get_output_spec(input_spec, constants=constants),
+        types.ChannelSpec((10,), jnp.bfloat16),
+    )
+    self.assertEqual(
+        identity_layer.get_output_spec(
+            input_spec, constants={'cleanliness': table, **constants}
+        ),
+        types.ChannelSpec((10,), jnp.float32),
+    )
+
+    direct_layer = (
+        conditioning.Conditioning.Config('cleanliness', IDENTITY, CONCAT)
+        .make()
+        .bind({})
+    )
+    self.assertEqual(direct_layer.get_output_dtype(jnp.bfloat16), jnp.bfloat16)
+    self.assertEqual(
+        direct_layer.get_output_dtype(jnp.bfloat16, constants=constants),
+        jnp.bfloat16,
+    )
+    self.assertEqual(
+        direct_layer.get_output_dtype(
+            jnp.bfloat16, constants={'cleanliness': table}
+        ),
+        jnp.float32,
+    )
+    with self.assertRaises(ValueError):
+      direct_layer.get_output_spec(input_spec, constants=constants)
+
+    linear_layer = CustomKeyConditioning(
+        conditioning.Conditioning.Config(
+            'cleanliness', LINEAR, ADD, param_dtype=jnp.float32
+        )
+    ).bind({})
+    self.assertEqual(
+        linear_layer.get_output_spec(input_spec, constants=constants),
+        types.ChannelSpec((4,), jnp.float32),
+    )
+
+    bfloat16_layer = CustomKeyConditioning(
+        conditioning.Conditioning.Config(
+            'cleanliness',
+            LINEAR_AFFINE,
+            AFFINE,
+            param_dtype=jnp.float32,
+            compute_dtype=jnp.bfloat16,
+        )
+    ).bind({})
+    self.assertEqual(
+        bfloat16_layer.get_output_spec(input_spec, constants=constants),
+        types.ChannelSpec((4,), jnp.bfloat16),
+    )
+
+  def test_get_output_dtype_validation_and_affine_scale_offset(self):
+    invalid_layer = (
+        conditioning.Conditioning.Config('test', LINEAR, AFFINE).make().bind({})
+    )
+    with self.assertRaises(ValueError):
+      invalid_layer.get_output_dtype(jnp.float32)
+
+    key = jax.random.PRNGKey(1234)
+    x = test_utils.random_sequence(2, 4, 3, dtype=jnp.float32)
+    c = test_utils.random_sequence(2, 4, 3, dtype=jnp.float32)
+    constants = {'test': c}
+    for projection, combination, expected_dtype in (
+        (LINEAR_AFFINE, AFFINE, jnp.dtype(jnp.complex64)),
+        (LINEAR, AFFINE_SCALE, jnp.dtype(jnp.complex64)),
+        (LINEAR, ADD, jnp.dtype(jnp.float32)),
+    ):
+      l = conditioning.Conditioning.Config(
+          'test',
+          projection,
+          combination,
+          affine_scale_offset=1.0 + 0.5j,
+      ).make()
+      l = self.init_and_bind_layer(key, l, x, constants=constants)
+      self.assertEqual(
+          l.get_output_dtype(jnp.float32, constants=constants), expected_dtype
+      )
+      y = l.layer(x, training=False, constants=constants)
+      self.assertEqual(y.dtype, expected_dtype)
+
+  @parameterized.product(
+      tuple(test_utils.standard_dtype_configs())
+      + (
+          {
+              'param_dtype': jnp.float32,
+              'input_dtype': jnp.bfloat16,
+              'compute_dtype': None,
+          },
+      ),
+      projection_and_combination=(
+          (IDENTITY, ADD),
+          (LINEAR, ADD),
+          (LINEAR_AFFINE, AFFINE),
+      ),
+  )
+  def test_dtypes(
+      self,
+      param_dtype,
+      input_dtype,
+      compute_dtype,
+      projection_and_combination,
+  ):
+    projection, combination = projection_and_combination
+    key = jax.random.PRNGKey(1234)
+    x = test_utils.random_sequence(2, 6, 4, low_length=3, dtype=input_dtype)
+    c = test_utils.random_sequence(2, 6, 4, low_length=3, dtype=input_dtype)
+    constants = {'test': c}
+    l = conditioning.Conditioning.Config(
+        'test',
+        projection,
+        combination,
+        param_dtype=param_dtype,
+        compute_dtype=compute_dtype,
+        name='conditioning',
+    ).make()
+    l = self.init_and_bind_layer(key, l, x, constants=constants)
+    if projection == IDENTITY:
+      expected_dtype = jnp.dtype(input_dtype)
+    else:
+      expected_dtype = jnp.result_type(
+          input_dtype,
+          compute_dtype
+          if compute_dtype is not None
+          else jnp.result_type(input_dtype, param_dtype),
+      )
+    self.assertEqual(
+        l.get_output_dtype(input_dtype, constants=constants), expected_dtype
+    )
+    self.assertEqual(l.get_output_dtype(input_dtype), expected_dtype)
+    low_precision_grad = (
+        jnp.dtype(param_dtype) != jnp.float32
+        or jnp.dtype(input_dtype) != jnp.float32
+        or (
+            compute_dtype is not None
+            and jnp.dtype(compute_dtype) != jnp.float32
+        )
+    )
+    y = self.verify_contract(
+        l,
+        x,
+        training=False,
+        pad_constants=True,
+        constants=constants,
+        atol=1e-2 if expected_dtype != jnp.float32 else 1e-5,
+        rtol=1e-2 if expected_dtype != jnp.float32 else 1e-5,
+        grad_atol=1e-1 if low_precision_grad else 1e-5,
+        grad_rtol=1e-1 if low_precision_grad else 1e-5,
+    )
+    self.assertEqual(y.dtype, expected_dtype)
+
 
 if __name__ == '__main__':
   test_utils.main()

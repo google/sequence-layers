@@ -719,6 +719,52 @@ class ReshapeTest(test_utils.SequenceLayerTest):
       l.layer(x, training=False)
 
 
+class ExpandDimsTest(test_utils.SequenceLayerTest):
+
+  @parameterized.parameters(
+      ((1, 2, 3, 4), 0, (1, 3, 4)),
+      ((1, 2, 3, 4), -1, (3, 4, 1)),
+      ((1, 2, 3, 4), (0, -2), (1, 3, 1, 4)),
+      ((1, 2, 3, 4), (0, -3), (1, 1, 3, 4)),
+      ((1, 2, 3, 4), (0, -1), (1, 3, 4, 1)),
+      ((1, 2, 3, 4), [2, 0], (1, 3, 1, 4)),
+      ((1, 2), 0, (1,)),
+      ((1, 2), -1, (1,)),
+      ((1, 2), (), ()),
+  )
+  def test_expand_dims(self, shape, axis, expected_channel_shape):
+    key = jax.random.PRNGKey(1234)
+    x = test_utils.random_sequence(*shape)
+    config = simple.ExpandDims.Config(axis=axis, name='expand_dims')
+    self.assertIsNotNone(hash(config))
+    self.assertEqual(config.copy(), config)
+    l = self.init_and_bind_layer(key, config.make(), x)
+
+    self.assertEqual(l.get_output_shape_for_sequence(x), expected_channel_shape)
+    y = self.verify_contract(l, x, training=False)
+    self.assertEqual(y.channel_shape, expected_channel_shape)
+
+    expected_frame_shape = np.expand_dims(
+        np.zeros(x.channel_shape), axis=axis
+    ).shape
+    self.assertEqual(y.channel_shape, expected_frame_shape)
+
+  @parameterized.parameters(
+      ((1, 2, 3, 4), 3),
+      ((1, 2, 3, 4), -4),
+      ((1, 2, 3, 4), (0, 0)),
+      ((1, 2, 3, 4), (0, -4)),
+      ((1, 2, 3, 4), (-1, 3)),
+  )
+  def test_expand_dims_invalid_axes(self, shape, axis):
+    l = simple.ExpandDims.Config(axis=axis).make().bind({})
+    x = test_utils.random_sequence(*shape)
+    with self.assertRaises(ValueError):
+      l.get_output_shape_for_sequence(x)
+    with self.assertRaises(ValueError):
+      l.layer(x, training=False)
+
+
 class TransposeTest(test_utils.SequenceLayerTest):
 
   @parameterized.parameters(
@@ -884,6 +930,13 @@ class MoveAxisTest(test_utils.SequenceLayerTest):
     with self.assertRaises(ValueError):
       l.layer(x, training=False)
 
+  def test_moveaxis_config_hashable(self):
+    config = simple.MoveAxis.Config([2, 3], [3, 2], name='moveaxis')
+    self.assertEqual(config.source, (2, 3))
+    self.assertEqual(config.destination, (3, 2))
+    self.assertIsNotNone(hash(config))
+    self.assertEqual(config.copy(name='copy').name, 'copy')
+
 
 class EinopsRearrangeTest(test_utils.SequenceLayerTest):
 
@@ -1001,6 +1054,19 @@ class GlobalEinopsRearrangeTest(test_utils.SequenceLayerTest):
       simple.GlobalEinopsRearrange.Config(
           pattern, axes_lengths, name='rearrange'
       ).make()
+
+  def test_global_einops_rearrange_receptive_field_per_step(self):
+    l = (
+        simple.GlobalEinopsRearrange.Config('t c -> t c', name='rearrange')
+        .make()
+        .bind({})
+    )
+    self.assertEqual(l.receptive_field, (-np.inf, np.inf))
+    self.assertEqual(l.receptive_field_per_step, {0: (-np.inf, np.inf)})
+    self.assertEqual(
+        test_utils.utils.receptive_field_per_step_of_serial_layers([l]),
+        {0: (-np.inf, np.inf)},
+    )
 
 
 class GradientClippingTest(test_utils.SequenceLayerTest):
@@ -1540,6 +1606,30 @@ class SnakeTest(test_utils.SequenceLayerTest):
       )
     chex.assert_trees_all_equal_shapes_and_dtypes(variables, expected_params)
 
+  @parameterized.product(
+      input_dtype=(jnp.bfloat16, jnp.float16, jnp.float32),
+      param_dtype=(jnp.bfloat16, jnp.float32),
+      separate_beta=(False, True),
+  )
+  def test_snake_dtypes(self, input_dtype, param_dtype, separate_beta):
+    key = jax.random.PRNGKey(1234)
+    x = test_utils.random_sequence(2, 3, 4, dtype=input_dtype)
+    l = simple.Snake.Config(
+        separate_beta=separate_beta, param_dtype=param_dtype, name='snake'
+    ).make()
+    l = self.init_and_bind_layer(key, l, x)
+    expected_dtype = jnp.result_type(input_dtype, param_dtype)
+    self.assertEqual(l.get_output_dtype(input_dtype), expected_dtype)
+    y = self.verify_contract(
+        l,
+        x,
+        training=False,
+        atol=1e-2 if jnp.dtype(expected_dtype) != jnp.float32 else 1e-5,
+        rtol=1e-2 if jnp.dtype(expected_dtype) != jnp.float32 else 1e-5,
+        **test_utils.get_grad_tols(l, x, param_dtype, input_dtype),
+    )
+    self.assertEqual(y.dtype, expected_dtype)
+
 
 class AffineTest(test_utils.SequenceLayerTest):
 
@@ -1719,6 +1809,17 @@ class AffineTest(test_utils.SequenceLayerTest):
 
     with self.assertRaises(ValueError):
       l.layer(x, training=False)
+
+  def test_affine_config_hashable(self):
+    config_default = simple.Affine.Config()
+    self.assertEqual(config_default.shape, ())
+    self.assertIsNotNone(hash(config_default))
+    self.assertEqual(config_default.copy(use_bias=False).use_bias, False)
+
+    config_list = simple.Affine.Config(shape=[4, 3])
+    self.assertEqual(config_list.shape, (4, 3))
+    self.assertIsNotNone(hash(config_list))
+    self.assertEqual(config_list.copy(name='affine').name, 'affine')
 
 
 class PointwiseMathTest(test_utils.SequenceLayerTest):
@@ -1927,6 +2028,39 @@ class PointwiseMathTest(test_utils.SequenceLayerTest):
     )(x_gelu)
     self.assertEqual(float(grad_gelu_default.squeeze()), 0.0)
     self.assertLess(float(grad_gelu_fp32.squeeze()), 0.0)
+
+  @parameterized.parameters(
+      (2.0, False),
+      (0.5, False),
+      (0.0, True),
+      (-1.0, True),
+      (2.0 + 0.0j, False),
+      (1.0 + 1.0j, True),
+      (-1.0 + 0.0j, True),
+  )
+  def test_power_masked_sequence(self, power, expected_mask_required):
+    xm = types.Sequence(
+        jnp.array([[[2.0, 4.0], [3.0, 5.0]]], dtype=jnp.float32),
+        jnp.array([[True, False]]),
+    ).mask_invalid()
+    l = simple.Power.Config(power=power).make().bind({})
+    self.assertEqual(l.mask_required, expected_mask_required)
+    expected_dtype = jnp.result_type(xm.dtype, power)
+    self.assertEqual(l.get_output_dtype(xm.dtype), expected_dtype)
+    y = l.layer(xm, training=False)
+    self.assertEqual(y.dtype, expected_dtype)
+    if expected_mask_required:
+      self.assertNotIsInstance(y, types.MaskedSequence)
+    else:
+      self.assertIsInstance(y, types.MaskedSequence)
+      self.verify_masked(y)
+    ym = y.mask_invalid()
+    self.assertIsInstance(ym, types.MaskedSequence)
+    self.verify_masked(ym)
+    self.assertAllClose(
+        ym.values[0, 0], jnp.power(jnp.array([2.0, 4.0]), power)
+    )
+    self.assertAllEqual(ym.values[0, 1], jnp.zeros((2,), dtype=expected_dtype))
 
 
 class CastTest(test_utils.SequenceLayerTest):

@@ -60,9 +60,7 @@ def _get_conditioning(
   return typing.cast(jax.Array | types.Sequence, conditioning)
 
 
-class BaseConditioning(
-    types.PreservesType, types.SequenceLayer, metaclass=abc.ABCMeta
-):
+class BaseConditioning(types.SequenceLayer, metaclass=abc.ABCMeta):
   """Base class for conditioning types."""
 
   @enum.unique
@@ -125,6 +123,14 @@ class BaseConditioning(
       return conditioning.channel_shape
     else:
       return conditioning.shape[1:]
+
+  @abc.abstractmethod
+  def _get_conditioning_dtype(
+      self,
+      input_dtype: types.DType,
+      constants: types.Constants | None,
+  ) -> types.DType:
+    pass
 
   @property
   @abc.abstractmethod
@@ -202,6 +208,38 @@ class BaseConditioning(
         and self._projection == self.Projection.LINEAR_AFFINE
     ):
       raise ValueError('LINEAR_AFFINE projection requires AFFINE combination.')
+
+  @nn.nowrap
+  def get_output_dtype(
+      self,
+      input_dtype: types.DType,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.DType:
+    self._validate()
+    match self._projection:
+      case self.Projection.IDENTITY:
+        projected_dtype = self._get_conditioning_dtype(input_dtype, constants)
+      case self.Projection.LINEAR | self.Projection.LINEAR_AFFINE:
+        if self._compute_dtype is not None:
+          projected_dtype = utils.get_promoted_dtype(dtype=self._compute_dtype)
+        else:
+          conditioning_dtype = self._get_conditioning_dtype(
+              input_dtype, constants
+          )
+          projected_dtype = utils.get_promoted_dtype(
+              conditioning_dtype, self._param_dtype
+          )
+      case _:
+        raise ValueError(f'Unsupported projection: {self._projection}')
+    if self._combination in (
+        self.Combination.AFFINE,
+        self.Combination.AFFINE_SCALE,
+    ):
+      projected_dtype = jnp.result_type(
+          projected_dtype, self.affine_scale_offset
+      )
+    return jnp.result_type(input_dtype, projected_dtype)
 
   def get_output_shape(
       self,
@@ -454,6 +492,15 @@ class Conditioning(BaseConditioning):
   @property
   def _bias_sharding(self) -> types.Sharding | None:
     return self.config.bias_sharding
+
+  def _get_conditioning_dtype(
+      self,
+      input_dtype: types.DType,
+      constants: types.Constants | None,
+  ) -> types.DType:
+    if constants is None or self._conditioning_name not in constants:
+      return input_dtype
+    return _get_conditioning(self, self._conditioning_name, constants).dtype
 
   def get_initial_state(
       self,

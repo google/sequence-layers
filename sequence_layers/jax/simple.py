@@ -219,7 +219,7 @@ class Affine(types.PreservesType, types.Stateless):
 
     def __post_init__(self):
       object.__setattr__(
-          self, 'shape', [] if self.shape is None else self.shape
+          self, 'shape', () if self.shape is None else tuple(self.shape)
       )
 
     def make(self) -> 'Affine':
@@ -1161,7 +1161,7 @@ class CheckpointName(types.PreservesType, types.StatelessPointwiseFunctor):
     return values, mask
 
 
-class Snake(types.PreservesType, types.StatelessPointwiseFunctor):
+class Snake(types.StatelessPointwiseFunctor):
   """The "snake" activation, i.e. x + 1/beta * sin^2(x*alpha) activation.
 
   Originally proposed in: https://arxiv.org/abs/2006.08195
@@ -1187,6 +1187,16 @@ class Snake(types.PreservesType, types.StatelessPointwiseFunctor):
   @property
   def mask_required(self):
     return False
+
+  @nn.nowrap
+  def get_output_dtype(
+      self,
+      input_dtype: types.DType,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.DType:
+    del constants
+    return utils.get_promoted_dtype(input_dtype, self.config.param_dtype)
 
   @nn.compact
   def fn(
@@ -1399,12 +1409,12 @@ class Log(types.PreservesType, types.StatelessPointwiseFunctor):
     return typing.cast(types.ValuesT, jnp.log(values)), mask
 
 
-class Power(types.PreservesType, types.StatelessPointwiseFunctor):
+class Power(types.StatelessPointwiseFunctor):
   """Raises the input to the specified power."""
 
   @dataclasses.dataclass(frozen=True)
   class Config(types.SequenceLayerConfig):
-    power: float = 1.0
+    power: complex = 1.0
     name: str | None = None
 
     def make(self) -> 'Power':
@@ -1413,8 +1423,20 @@ class Power(types.PreservesType, types.StatelessPointwiseFunctor):
   config: Config
 
   @property
-  def mask_required(self):
-    return False
+  def mask_required(self) -> bool:
+    if isinstance(self.config.power, complex):
+      return self.config.power.imag != 0 or not (self.config.power.real > 0)
+    return not (self.config.power > 0)
+
+  @nn.nowrap
+  def get_output_dtype(
+      self,
+      input_dtype: types.DType,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.DType:
+    del constants
+    return jnp.result_type(input_dtype, self.config.power)
 
   @nn.nowrap
   def fn(
@@ -2017,18 +2039,22 @@ class ExpandDims(types.PreservesType, types.Stateless):
     rank = len(input_shape)
     axis = self.config.axis
     if isinstance(axis, int):
-      axis = [axis]
+      axis = (axis,)
 
-    # Negative axes refer to one past their normal index.
-    dims = [a + rank + 1 if a < 0 else a for a in axis]
-    dims = sorted(set(dims))
+    out_ndim = rank + len(axis)
+    dims = [a + out_ndim if a < 0 else a for a in axis]
     for dim in dims:
-      if dim < 0 or dim > rank:
+      if dim < 0 or dim >= out_ndim:
         raise ValueError(
             'ExpandDims axes must all refer to channels dimensions. Got:'
             f' {self.config.axis}.'
         )
-    return dims
+    if len(set(dims)) != len(dims):
+      raise ValueError(
+          'ExpandDims axes must not contain repeated axes. Got:'
+          f' {self.config.axis}.'
+      )
+    return sorted(dims)
 
   @nn.nowrap
   def get_output_shape(
@@ -2345,7 +2371,7 @@ class MoveAxis(_BaseTranspose):
     name: str | None = None
 
     def __post_init__(self):
-      to_tuple = lambda x: (x,) if isinstance(x, int) else x
+      to_tuple = lambda x: (x,) if isinstance(x, int) else tuple(x)
       object.__setattr__(self, 'source', to_tuple(self.source))
       object.__setattr__(self, 'destination', to_tuple(self.destination))
 
@@ -3053,8 +3079,8 @@ class GlobalEinopsRearrange(types.PreservesType, types.Stateless):
 
   @property
   @override
-  def receptive_field(self) -> types.ReceptiveField:
-    return (-np.inf, np.inf)
+  def receptive_field_per_step(self) -> dict[int, types.ReceptiveField]:
+    return {0: (-np.inf, np.inf)}
 
   def _get_rearrange_fn(self) -> Callable[[jax.Array], jax.Array]:
     before, after = self.config.pattern.split('->')
