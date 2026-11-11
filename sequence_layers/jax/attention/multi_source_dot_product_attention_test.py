@@ -99,6 +99,122 @@ class MultiSourceDotProductAttentionTest(test_utils.SequenceLayerTest):
         grad_rtol=1e-5,
     )
 
+  def test_segment_ids_and_positions_sequences(self):
+    key = jax.random.PRNGKey(1234)
+    batch_size, time, channels = 2, 5, 3
+    s1_time, s2_time, source_channels = 4, 6, 2
+    layer = (
+        multi_source_dot_product_attention.MultiSourceDotProductAttention.Config(
+            source_names=('s1', 's2'),
+            flash_attention_query_block_size=2,
+            flash_attention_source_block_sizes=(2, 3),
+            num_heads=2,
+            units_per_head=4,
+            query_positions_name='qp',
+            query_segment_ids_name='qs',
+            source_position_names=('sp1', 'sp2'),
+            source_segment_ids_names=('ss1', 'ss2'),
+        ).make()
+    )
+
+    x = test_utils.random_sequence(
+        batch_size, time, channels, random_lengths=False
+    )
+    seq_cls = type(x.unmask())
+    s1 = test_utils.random_sequence(
+        batch_size, s1_time, source_channels, random_lengths=False
+    )
+    s2 = test_utils.random_sequence(
+        batch_size, s2_time, source_channels, random_lengths=False
+    )
+
+    qp = seq_cls(
+        jnp.broadcast_to(jnp.arange(time, dtype=jnp.int32), (batch_size, time)),
+        jnp.ones((batch_size, time), dtype=jnp.bool_),
+    )
+    qs = seq_cls(
+        jnp.array([[0, 0, 1, 1, 1], [1, 1, 0, 0, 1]], dtype=jnp.int32),
+        jnp.ones((batch_size, time), dtype=jnp.bool_),
+    )
+    sp1 = seq_cls(
+        jnp.broadcast_to(
+            jnp.arange(s1_time, dtype=jnp.int32), (batch_size, s1_time)
+        ),
+        jnp.ones((batch_size, s1_time), dtype=jnp.bool_),
+    )
+    sp2 = seq_cls(
+        jnp.broadcast_to(
+            jnp.arange(s2_time, dtype=jnp.int32), (batch_size, s2_time)
+        ),
+        jnp.ones((batch_size, s2_time), dtype=jnp.bool_),
+    )
+    ss1 = seq_cls(
+        jnp.array([[0, 0, 1, 1], [1, 0, 0, 1]], dtype=jnp.int32),
+        jnp.ones((batch_size, s1_time), dtype=jnp.bool_),
+    )
+    ss2 = seq_cls(
+        jnp.array([[0, 1, 1, 0, 1, 1], [1, 1, 0, 0, 0, 1]], dtype=jnp.int32),
+        jnp.ones((batch_size, s2_time), dtype=jnp.bool_),
+    )
+    constants = {
+        's1': s1,
+        's2': s2,
+        'qp': qp,
+        'qs': qs,
+        'sp1': sp1,
+        'sp2': sp2,
+        'ss1': ss1,
+        'ss2': ss2,
+    }
+    bound = self.init_and_bind_layer(
+        key, layer, x, randomize_weights=True, constants=constants
+    )
+    y_layer = bound.layer(x, training=False, constants=constants)
+
+    # Verify step-by-step equivalence with streamed query positions/segments.
+    state = bound.get_initial_state(
+        batch_size, x.channel_spec, training=False, constants=constants
+    )
+    step_outputs = []
+    for t in range(time):
+      step_constants = dict(
+          constants,
+          qp=qp[:, t : t + 1],
+          qs=qs[:, t : t + 1],
+      )
+      y_t, state = bound.step(
+          x[:, t : t + 1], state, training=False, constants=step_constants
+      )
+      step_outputs.append(y_t)
+    y_step = seq_cls.concatenate_sequences(step_outputs)
+    self.assertSequencesClose(y_layer, y_step, atol=1e-5, rtol=1e-5)
+
+    # Verify SegmentMask isolates segment 0 queries from segment 1 keys.
+    s1_perturbed = seq_cls(
+        jnp.where(
+            (ss1.values == 1)[:, :, jnp.newaxis], s1.values + 100.0, s1.values
+        ),
+        s1.mask,
+    )
+    s2_perturbed = seq_cls(
+        jnp.where(
+            (ss2.values == 1)[:, :, jnp.newaxis], s2.values + 100.0, s2.values
+        ),
+        s2.mask,
+    )
+    y_perturbed = bound.layer(
+        x,
+        training=False,
+        constants=dict(constants, s1=s1_perturbed, s2=s2_perturbed),
+    )
+    # Batch 0 queries 0..1 and batch 1 queries 2..3 have segment_id == 0.
+    self.assertAllClose(
+        y_layer.values[0, :2], y_perturbed.values[0, :2], atol=1e-5, rtol=1e-5
+    )
+    self.assertAllClose(
+        y_layer.values[1, 2:4], y_perturbed.values[1, 2:4], atol=1e-5, rtol=1e-5
+    )
+
   @parameterized.product(
       test_utils.standard_dtype_configs(),
       config=(

@@ -339,14 +339,14 @@ class MultiSourceDotProductAttention(types.Emitting):
       if position_name:
         positions = common.get_source(
             self, position_name, constants, required_rank=2
-        )
+        ).values
       else:
         positions = jnp.arange(keys.shape[1])[jnp.newaxis, :]
 
       if segment_ids_name:
         segment_ids = common.get_source(
             self, segment_ids_name, constants, required_rank=2
-        )
+        ).values
       else:
         segment_ids = None
 
@@ -494,7 +494,7 @@ class MultiSourceDotProductAttention(types.Emitting):
           self.config.query_segment_ids_name,
           constants,
           required_rank=2,
-      )
+      ).values
     else:
       query_segment_ids = None
 
