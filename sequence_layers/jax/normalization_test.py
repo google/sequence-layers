@@ -737,6 +737,210 @@ class GroupNormalizationTest(test_utils.SequenceLayerTest):
     self.assertSequencesEqual(x, y)
 
 
+class InstanceNormalizationTest(test_utils.SequenceLayerTest):
+
+  def test_invalid_axis(self):
+    """Normalizing over batch/time or empty/out-of-range axes is disallowed."""
+    key = jax.random.PRNGKey(1234)
+    x = test_utils.random_sequence(2, 3, 5)
+    for bad_axis in (0, 1, -3, -2, 3, -4, ()):
+      l = normalization.InstanceNormalization.Config(axis=bad_axis).make()
+      with self.assertRaises(ValueError):
+        self.init_and_bind_layer(key, l, x)
+
+    x_2d = test_utils.random_sequence(2, 3)
+    l_default = normalization.InstanceNormalization.Config().make()
+    with self.assertRaises(ValueError):
+      self.init_and_bind_layer(key, l_default, x_2d)
+
+    l_valid = normalization.InstanceNormalization.Config(axis=2).make()
+    self.init_and_bind_layer(key, l_valid, x)
+
+  @parameterized.parameters(
+      itertools.product(
+          [
+              ((8, 6, 6), -1, [6]),
+              ((8, 6, 5, 6), -2, [5]),
+              ((8, 6, 5, 6), [-1, -2], [5, 6]),
+          ],
+          (False, True),
+      )
+  )
+  def test_instance_normalization(self, shape_axes, cumulative):
+    key = jax.random.PRNGKey(1234)
+    shape, axis, expected_param_shape = shape_axes
+    l = normalization.InstanceNormalization.Config(
+        cumulative=cumulative,
+        axis=axis,
+        name='instance_normalization',
+    ).make()
+    self.assertEqual(l.block_size, 1)
+    self.assertEqual(l.output_ratio, 1)
+    self.assertEqual(l.name, 'instance_normalization')
+    self.assertEqual(l.supports_step, cumulative)
+    self.assertEqual(l.receptive_field, (-np.inf, 0 if cumulative else np.inf))
+
+    x = test_utils.random_sequence(*shape)
+    l = self.init_and_bind_layer(key, l, x, randomize_weights=False)
+    self.assertEqual(l.get_output_shape_for_sequence(x), shape[2:])
+
+    if not cumulative:
+      with self.assertRaises(ValueError):
+        l.get_initial_state(shape[0], x.channel_spec, training=False)
+      with self.assertRaises(ValueError):
+        l.step(x, (), training=False)
+
+    y = self.verify_contract(
+        l,
+        x,
+        training=True,
+        grad_rtol=1e-5,
+        grad_atol=1e-4,
+    )
+    y_test = self.verify_contract(
+        l,
+        x,
+        training=False,
+        grad_rtol=1e-5,
+        grad_atol=1e-4,
+    )
+
+    # Training mode doesn't affect behavior.
+    self.assertSequencesEqual(y, y_test)
+
+    unboxed_variables = flax.core.meta.unbox(l.variables)
+    chex.assert_trees_all_equal_shapes_and_dtypes(
+        unboxed_variables,
+        {
+            'params': {
+                'scale': jnp.zeros(expected_param_shape),
+                'bias': jnp.zeros(expected_param_shape),
+            }
+        },
+    )
+
+    # For single-axis configs, verify exact equivalence with GroupNormalization
+    # when num_groups == num_channels.
+    if isinstance(axis, int):
+      resolved_axis = axis + len(shape) if axis < 0 else axis
+      gn = normalization.GroupNormalization.Config(
+          num_groups=shape[resolved_axis],
+          axis=axis,
+          cumulative=cumulative,
+      ).make()
+      gn = gn.bind(unboxed_variables)
+      y_gn = gn.layer(x, training=False).mask_invalid()
+      self.assertSequencesClose(y, y_gn)
+
+    if cumulative:
+      return
+
+    axes_list = [axis] if isinstance(axis, int) else list(axis)
+    resolved_axes = sorted(
+        ax + len(shape) if ax < 0 else ax for ax in axes_list
+    )
+    expanded_param_shape = [
+        shape[ax] if ax in resolved_axes else 1 for ax in range(len(shape))
+    ]
+    scale = unboxed_variables['params']['scale'].reshape(expanded_param_shape)
+    bias = unboxed_variables['params']['bias'].reshape(expanded_param_shape)
+
+    reduction_dims = tuple(
+        a for a in range(len(shape)) if a not in (0, *resolved_axes)
+    )
+    x_masked = x.mask_invalid()
+    expanded_mask = x_masked.expanded_mask()
+    x_mean = np.mean(
+        x_masked.values,
+        axis=reduction_dims,
+        keepdims=True,
+        where=expanded_mask,
+    )
+    x_var = np.var(
+        x_masked.values,
+        axis=reduction_dims,
+        keepdims=True,
+        where=expanded_mask,
+    )
+    x_mean = np.where(np.isnan(x_mean), 0.0, x_mean)
+    x_var = np.where(np.isnan(x_var), 0.0, x_var)
+    y_expected = types.Sequence(
+        scale * (x_masked.values - x_mean) / np.sqrt(x_var + l.config.epsilon)
+        + bias,
+        x.mask,
+    ).mask_invalid()
+    self.assertSequencesClose(y, y_expected)
+
+  @parameterized.product(
+      test_utils.standard_dtype_configs(param=True, input=True),
+      config=(
+          dict(epsilon=1.0),
+          dict(cumulative=True),
+          dict(use_bias=False),
+          dict(use_bias=False, use_scale=False),
+          dict(guard_against_excess_precision=True),
+          dict(cumulative=True, guard_against_excess_precision=True),
+      ),
+      training=(False, True),
+  )
+  def test_instance_normalization_dtypes(
+      self, param_dtype, input_dtype, config, training
+  ):
+    key = jax.random.PRNGKey(1234)
+    shape, axis, expected_param_shape = (8, 6, 5, 4), [-1, -2], [5, 4]
+    defaults = dict(
+        axis=axis,
+        epsilon=1e-6,
+        cumulative=False,
+        use_scale=True,
+        use_bias=True,
+        param_dtype=param_dtype,
+    )
+    layer = normalization.InstanceNormalization.Config(
+        **(defaults | config)
+    ).make()
+    inputs = test_utils.random_sequence(*shape, dtype=input_dtype)
+    layer = self.init_and_bind_layer(key, layer, inputs)
+    unboxed_variables = flax.core.meta.unbox(layer.variables)
+
+    params = {}
+    if layer.config.use_scale:
+      params['scale'] = jnp.ones(expected_param_shape, dtype=param_dtype)
+    if layer.config.use_bias:
+      params['bias'] = jnp.zeros(expected_param_shape, dtype=param_dtype)
+    if params:
+      chex.assert_trees_all_equal(unboxed_variables['params'], params)
+      chex.assert_trees_all_equal_dtypes(unboxed_variables['params'], params)
+    else:
+      self.assertNotIn('params', unboxed_variables)
+
+    self.verify_contract(
+        layer,
+        inputs,
+        training=training,
+        **test_utils.get_grad_tols(layer, inputs, param_dtype, input_dtype),
+    )
+
+  def test_instance_normalization_zero_length_sequence(self):
+    key = jax.random.PRNGKey(1234)
+    l = normalization.InstanceNormalization.Config(
+        cumulative=False,
+        axis=-1,
+        name='instance_normalization',
+    ).make()
+
+    x = types.MaskedSequence(jnp.zeros((1, 3, 8)), jnp.zeros((1, 3), jnp.bool_))
+    l = self.init_and_bind_layer(key, l, x, randomize_weights=True)
+
+    y = l.layer(x, training=False).mask_invalid()
+    # InstanceNormalization leaves length-zero sequences unchanged.
+    self.assertSequencesEqual(x, y)
+
+    x_empty = test_utils.random_sequence(2, 0, 8)
+    y_empty = l.layer(x_empty, training=False)
+    self.assertEqual(y_empty.shape, (2, 0, 8))
+
+
 class ZeroInputStabilityTest(test_utils.SequenceLayerTest):
 
   @parameterized.parameters(
@@ -749,6 +953,12 @@ class ZeroInputStabilityTest(test_utils.SequenceLayerTest):
       ),
       normalization.GroupNormalization.Config(
           num_groups=2,
+          epsilon=1e-32,
+          cumulative=True,
+          use_bias=False,
+      ),
+      normalization.InstanceNormalization.Config(epsilon=1e-32, use_bias=False),
+      normalization.InstanceNormalization.Config(
           epsilon=1e-32,
           cumulative=True,
           use_bias=False,

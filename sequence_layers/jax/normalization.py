@@ -31,6 +31,7 @@ __all__ = (
     # go/keep-sorted start
     'BatchNormalization',
     'GroupNormalization',
+    'InstanceNormalization',
     'L2Normalize',
     'L2WeightNormalization',
     'LayerNormalization',
@@ -1006,6 +1007,303 @@ class GroupNormalization(types.PreservesType, types.StatelessPointwise):
 
       # Combine num_groups and group_size.
       values = jnp.reshape(grouped_values, x.values.shape)
+      return self._scale_and_shift(values, reduced_feature_shape, feature_shape)
+
+    # Normalization leaves padded regions unmasked.
+    return types.Sequence(reductions(x), x.mask)
+
+
+class InstanceNormalization(types.PreservesType, types.StatelessPointwise):
+  """Applies instance normalization to input sequences.
+
+  Normalizes each channel (along `axis`) independently per example across valid
+  timesteps and any remaining non-axis dimensions. Equivalent to
+  `GroupNormalization` with `num_groups` equal to the channel count when `axis`
+  is a single axis, without requiring the channel dimension size at config
+  construction time.
+
+  https://arxiv.org/abs/1607.08022
+  """
+
+  @dataclasses.dataclass(frozen=True)
+  class Config(types.SequenceLayerConfig):
+    """Config for InstanceNormalization."""
+
+    # Channel axis or axes to keep distinct (each slice along `axis` is
+    # normalized independently over time and any remaining non-batch axes).
+    axis: int | types.ShapeLike = -1
+    # Small constant added to variance to avoid division by zero.
+    epsilon: float = 1e-6
+    # If true, accumulates moments causally over time so step-wise execution is
+    # supported.
+    cumulative: bool = False
+    # Whether to add a learnable per-channel bias.
+    use_bias: bool = True
+    # Whether to multiply by a learnable per-channel scale.
+    use_scale: bool = True
+    # Initializer for the bias parameter.
+    bias_init: nn.initializers.Initializer = nn.initializers.zeros_init()
+    # Initializer for the scale parameter.
+    scale_init: nn.initializers.Initializer = nn.initializers.ones_init()
+    # Optional sharding for scale and bias parameters.
+    sharding: types.Sharding | None = None
+    # Parameter dtype for scale and bias.
+    param_dtype: types.DType = jnp.float32
+    # If true, guards against "excess precision" introduced by XLA fusions in
+    # the backward pass. Equivalent to --noxla_allow_excess_precision but only
+    # for the input to this layer.
+    guard_against_excess_precision: bool = False
+    # An optional name for the layer.
+    name: str | None = None
+
+    def __post_init__(self):
+      # Use hashable types for sequences.
+      if not isinstance(self.axis, int):
+        object.__setattr__(self, 'axis', tuple(self.axis))
+
+    def make(self) -> 'InstanceNormalization':
+      return InstanceNormalization(self, name=self.name)
+
+  config: Config
+
+  @property
+  def supports_step(self) -> bool:
+    return self.config.cumulative
+
+  @property
+  def receptive_field_per_step(self) -> dict[int, types.ReceptiveField]:
+    return {0: (-np.inf, 0 if self.config.cumulative else np.inf)}
+
+  @nn.nowrap
+  def _normalize_axes(self, input_shape: types.Shape) -> tuple[int, ...]:
+    axis_arg = (
+        [self.config.axis]
+        if isinstance(self.config.axis, int)
+        else list(self.config.axis)
+    )
+    axes = _validate_and_normalize_axes(axis_arg, input_shape)
+    if not axes:
+      raise ValueError(
+          f'Expected at least one channel axis for {type(self).__name__},'
+          f' got {self.config.axis=}.'
+      )
+    return axes
+
+  @nn.nowrap
+  def _prepare_inputs_and_shapes(
+      self, x: types.Sequence
+  ) -> tuple[types.Sequence, tuple[int, ...], list[int], list[int]]:
+    axes = self._normalize_axes(x.shape)
+    feature_shape = [1] * x.ndim
+    reduced_feature_shape = []
+    for ax in axes:
+      feature_shape[ax] = x.shape[ax]
+      reduced_feature_shape.append(x.shape[ax])
+
+    if self.config.guard_against_excess_precision:
+      x = x.apply_values_masked(_guard_against_excess_precision)
+    return x, axes, feature_shape, reduced_feature_shape
+
+  def get_initial_state(
+      self,
+      batch_size: int,
+      input_spec: types.ShapeDType,
+      *,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> types.State:
+    del training, constants
+    if not self.supports_step:
+      raise ValueError(
+          'Step-wise processing requires cumulative mode for'
+          ' InstanceNormalization.'
+      )
+    assert self.config.cumulative
+    axes = self._normalize_axes((None, None) + input_spec.shape)
+
+    expanded_shape = (batch_size, 1) + input_spec.shape + (1,)
+    dtype = jnp.promote_types(input_spec.dtype, jnp.float32)
+    moments_shape = [
+        expanded_shape[ax] if ax in (0, 1, *axes) else 1
+        for ax in range(len(expanded_shape))
+    ]
+
+    sum_v = jnp.zeros(moments_shape, dtype)
+    count_v = jnp.zeros(moments_shape, dtype)
+    sum_vv = jnp.zeros(moments_shape, dtype)
+
+    return sum_v, count_v, sum_vv
+
+  @nn.compact
+  def _scale_and_shift(
+      self,
+      values: jax.Array,
+      reduced_feature_shape: list[int],
+      feature_shape: list[int],
+  ) -> jax.Array:
+    if self.config.use_scale:
+      scale_init = utils.shard_initializer(
+          self.config.scale_init,
+          self.config.sharding,
+          labels=[meta.IS_NORMALIZER],
+      )
+      values *= jnp.reshape(
+          self.param(
+              'scale',
+              scale_init,
+              reduced_feature_shape,
+              self.config.param_dtype,
+          ),
+          feature_shape,
+      )
+
+    if self.config.use_bias:
+      bias_init = utils.shard_initializer(
+          self.config.bias_init, self.config.sharding
+      )
+      values += jnp.reshape(
+          self.param(
+              'bias',
+              bias_init,
+              reduced_feature_shape,
+              self.config.param_dtype,
+          ),
+          feature_shape,
+      )
+
+    return values
+
+  @types.check_step
+  def step(
+      self,
+      x: types.Sequence,
+      state: types.State,
+      *,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> tuple[types.Sequence, types.State]:
+    del training, constants
+    if not self.supports_step:
+      raise ValueError(
+          'Step-wise processing requires cumulative mode for'
+          ' InstanceNormalization.'
+      )
+    assert self.config.cumulative
+
+    x, axes, feature_shape, reduced_feature_shape = (
+        self._prepare_inputs_and_shapes(x)
+    )
+
+    # InstanceNorm's gradients are sensitive (like GroupNorm), so perform
+    # moment reductions and scale/shift in at least float32.
+    @utils.run_in_at_least_fp32
+    def reductions(x: types.Sequence) -> jax.Array:
+      nonlocal state
+
+      state_sum_v, state_count_v, state_sum_vv = state
+      # Ensures reduction_axes is never empty by adding a dummy dimension,
+      # which allows reusing standard moment reduction functions even when all
+      # input dimensions are preserved as channel axes.
+      expanded_x = x.apply_values_masked(lambda v: v[..., jnp.newaxis])
+      expanded_rank = x.values.ndim + 1
+
+      reduction_axes = [
+          ax for ax in range(expanded_rank) if ax not in (0, 1, *axes)
+      ]
+
+      def forward_fn(
+          expanded_x: types.Sequence,
+          state_sum_v: jax.Array,
+          state_count_v: jax.Array,
+          state_sum_vv: jax.Array,
+      ) -> tuple[jt.AnyPyTree, jt.AnyPyTree]:
+        mean, variance, state_sum_v, state_count_v, state_sum_vv = (
+            _cumulative_masked_moments_streaming(
+                expanded_x,
+                reduction_axes,
+                cumulative_axis=1,
+                accum_sum_v=state_sum_v,
+                accum_count_v=state_count_v,
+                accum_sum_vv=state_sum_vv,
+            )
+        )
+
+        stddev_inv = jax.lax.rsqrt(variance + self.config.epsilon)
+        normed_values = (expanded_x.values - mean) * stddev_inv
+        # Zeroing gradients for zero-variance inputs prevents NaN propagation
+        # during the backward pass.
+        should_zero_gradient = (
+            variance == 0.0,
+            jnp.zeros(state_sum_v.shape, jnp.bool_),
+            jnp.zeros(state_count_v.shape, jnp.bool_),
+            jnp.zeros(state_sum_vv.shape, jnp.bool_),
+        )
+        return (
+            (normed_values, state_sum_v, state_count_v, state_sum_vv),
+            should_zero_gradient,
+        )
+
+      normed_values, state_sum_v, state_count_v, state_sum_vv = (  # pylint: disable=unbalanced-tuple-unpacking
+          _zero_gradient_helper(
+              forward_fn, expanded_x, state_sum_v, state_count_v, state_sum_vv
+          )
+      )
+
+      state = (state_sum_v, state_count_v, state_sum_vv)
+      values = jnp.reshape(normed_values, x.values.shape)
+      return self._scale_and_shift(values, reduced_feature_shape, feature_shape)
+
+    # Normalization leaves padded regions unmasked.
+    return types.Sequence(reductions(x), x.mask), state
+
+  @types.check_layer
+  def layer(
+      self,
+      x: types.Sequence,
+      *,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> types.Sequence:
+    del training, constants
+    x, axes, feature_shape, reduced_feature_shape = (
+        self._prepare_inputs_and_shapes(x)
+    )
+
+    # InstanceNorm's gradients are sensitive (like GroupNorm), so perform
+    # moment reductions and scale/shift in at least float32.
+    @utils.run_in_at_least_fp32
+    def reductions(x: types.Sequence) -> jax.Array:
+      expanded_x = x.apply_values_masked(lambda v: v[..., jnp.newaxis])
+      expanded_rank = x.values.ndim + 1
+
+      if self.config.cumulative:
+        reduction_axes = [
+            ax for ax in range(expanded_rank) if ax not in (0, 1, *axes)
+        ]
+      else:
+        reduction_axes = [
+            ax for ax in range(expanded_rank) if ax not in (0, *axes)
+        ]
+
+      def forward_fn(
+          expanded_x: types.Sequence,
+      ) -> tuple[jt.AnyPyTree, jt.AnyPyTree]:
+        mean, variance = _masked_moments(
+            expanded_x,
+            reduction_axes,
+            cumulative_axis=1 if self.config.cumulative else None,
+        )
+
+        stddev_inv = jax.lax.rsqrt(variance + self.config.epsilon)
+        normed_values = (expanded_x.values - mean) * stddev_inv
+
+        # Guard against blowup from all-zero inputs.
+        should_zero_gradient = variance == 0.0
+
+        return normed_values, (should_zero_gradient,)
+
+      normed_values = _zero_gradient_helper(forward_fn, expanded_x)
+      values = jnp.reshape(normed_values, x.values.shape)
       return self._scale_and_shift(values, reduced_feature_shape, feature_shape)
 
     # Normalization leaves padded regions unmasked.
