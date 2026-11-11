@@ -107,6 +107,14 @@ scenarios (or a **Full Port** combining them):
     field name for backward compatibility. If a rename is justified, document
     the reason in the spec docstring and provide a backward-compatible alias in
     JAX.
+11. **Inline per-field comments (no `Attributes:` blocks)**: Document fields on
+    dataclasses, `Config` classes, and `PyTreeNode` / struct classes using
+    detailed inline `#` comments placed directly above each field (as in
+    `Dense.Config`), rather than listing fields in an `Attributes:` section of
+    the class docstring.
+12. **Spell out `config` (never `cfg`)**: Always spell out `config` in
+    identifier and parameter names (e.g., `config`, `router_config`,
+    `expert_config`) rather than abbreviating as `cfg`.
 
 ### Testing
 

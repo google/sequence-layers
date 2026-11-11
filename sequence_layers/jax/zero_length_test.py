@@ -196,6 +196,14 @@ def _make_all_layer_cases() -> tuple[_ZeroLengthCase, ...]:
           'GroupNormalization_cumulative',
           sl.GroupNormalization.Config(num_groups=2, cumulative=True),
       ),
+      _ZeroLengthCase(
+          'InstanceNormalization',
+          sl.InstanceNormalization.Config(cumulative=False),
+      ),
+      _ZeroLengthCase(
+          'InstanceNormalization_cumulative',
+          sl.InstanceNormalization.Config(cumulative=True),
+      ),
       _ZeroLengthCase('L2Normalize', sl.L2Normalize.Config()),
       _ZeroLengthCase('LayerNormalization', sl.LayerNormalization.Config()),
       _ZeroLengthCase('RMSNormalization', sl.RMSNormalization.Config()),
@@ -396,9 +404,7 @@ def _make_all_layer_cases() -> tuple[_ZeroLengthCase, ...]:
       ),
       # DSP layers:
       _ZeroLengthCase('DFT', sl.DFT.Config(8)),
-      _ZeroLengthCase(
-          'DFT_magnitude', sl.DFT.Config(8, output_magnitude=True)
-      ),
+      _ZeroLengthCase('DFT_magnitude', sl.DFT.Config(8, output_magnitude=True)),
       _ZeroLengthCase('Delay', sl.Delay.Config(3)),
       _ZeroLengthCase(
           'FFT',
@@ -623,6 +629,35 @@ def _make_all_layer_cases() -> tuple[_ZeroLengthCase, ...]:
           sl.HyperConnection.Config(
               layers=[sl.Dense.Config(2)],
               use_sinkhorn=False,
+          ),
+      ),
+      _ZeroLengthCase(
+          'MixtureOfExperts',
+          sl.MixtureOfExperts.Config(
+              expert=sl.Dense.Config(6),
+              num_experts=3,
+              top_k=2,
+              router=sl.Dense.Config(3),
+          ),
+      ),
+      _ZeroLengthCase(
+          'MixtureOfExperts_capacity',
+          sl.MixtureOfExperts.Config(
+              expert=sl.Dense.Config(6),
+              num_experts=3,
+              top_k=2,
+              router=sl.Dense.Config(3),
+              capacity_factor=1.25,
+          ),
+      ),
+      _ZeroLengthCase(
+          'MixtureOfExpertsMLP',
+          sl.MixtureOfExpertsMLP.Config(
+              num_experts=3,
+              hidden_features=12,
+              top_k=2,
+              router=sl.Dense.Config(3),
+              features=6,
           ),
       ),
       _ZeroLengthCase(
@@ -1005,6 +1040,26 @@ class ZeroLengthSequenceTest(test_utils.SequenceLayerTest):
       ),
       ('BatchNormalization', sl.BatchNormalization.Config()),
       ('Dropout', sl.Dropout.Config(rate=0.5)),
+      (
+          'MixtureOfExperts',
+          sl.MixtureOfExperts.Config(
+              expert=sl.Dense.Config(8),
+              num_experts=3,
+              top_k=2,
+              router=sl.Dense.Config(3),
+              jitter_noise=0.1,
+          ),
+      ),
+      (
+          'MixtureOfExpertsMLP',
+          sl.MixtureOfExpertsMLP.Config(
+              num_experts=3,
+              hidden_features=12,
+              top_k=2,
+              router=sl.Dense.Config(3),
+              jitter_noise=0.1,
+          ),
+      ),
   )
   def test_zero_length_training_mode_layers(
       self, config: sl.SequenceLayerConfig
