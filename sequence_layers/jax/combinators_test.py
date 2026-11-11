@@ -1974,6 +1974,60 @@ class BidirectionalTest(test_utils.SequenceLayerTest):
     self.assertEqual(y.dtype, expected_output_dtype)
 
 
+class _ScalarEmitLayer(
+    types.PreservesShape, types.PreservesType, types.Emitting
+):
+  """Test helper layer that emits a 0-D scalar jax.Array."""
+
+  @dataclasses.dataclass(frozen=True)
+  class Config(types.SequenceLayerConfig):
+    name: str | None = None
+
+    def make(self) -> '_ScalarEmitLayer':
+      return _ScalarEmitLayer(self, name=self.name)
+
+  config: Config
+
+  def setup(self):
+    self._scale = self.param('scale', nn.initializers.normal(), (), jnp.float32)
+
+  def get_initial_state(
+      self,
+      batch_size: int,
+      input_spec: types.ChannelSpec,
+      *,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> types.State:
+    del batch_size, input_spec, training, constants
+    return ()
+
+  @types.check_step_with_emits
+  def step_with_emits(
+      self,
+      x: types.Sequence,
+      state: types.State,
+      *,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> tuple[types.Sequence, types.State, types.Emits]:
+    del training, constants
+    y = x.mask_invalid()
+    return y, state, self._scale * jnp.sum(y.values)
+
+  @types.check_layer_with_emits
+  def layer_with_emits(
+      self,
+      x: types.Sequence,
+      *,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> tuple[types.Sequence, types.Emits]:
+    del training, constants
+    y = x.mask_invalid()
+    return y, self._scale * jnp.sum(y.values)
+
+
 class RepeatTest(test_utils.SequenceLayerTest, parameterized.TestCase):
 
   @parameterized.parameters(True, False)
@@ -2685,6 +2739,250 @@ class RepeatTest(test_utils.SequenceLayerTest, parameterized.TestCase):
             method=child.layer,
         )
       self.assertSequencesClose(y, y_manual.mask_invalid())
+
+  @parameterized.product(
+      unroll_layer=(True, False),
+      unroll_step=(True, False),
+  )
+  def test_emits_empty_tuple(self, unroll_layer: bool, unroll_step: bool):
+    key = jax.random.PRNGKey(1234)
+    num_repeats = 3
+    l = combinators.Repeat.Config(
+        dense.Dense.Config(5, name='dense'),
+        num_repeats=num_repeats,
+        unroll_layer=unroll_layer,
+        unroll_step=unroll_step,
+        name='repeat',
+    ).make()
+    x = test_utils.random_sequence(2, 4, 5)
+    l = self.init_and_bind_layer(key, l, x)
+
+    expected = ((),) * num_repeats
+    _, layer_emits = l.layer_with_emits(x, training=False)
+    self.assertIsInstance(layer_emits, tuple)
+    self.assertEqual(layer_emits, expected)
+
+    s0 = l.get_initial_state(x.shape[0], x.channel_spec, training=False)
+    _, _, step_emits = l.step_with_emits(x[:, :1], s0, training=False)
+    self.assertIsInstance(step_emits, tuple)
+    self.assertEqual(step_emits, expected)
+
+    # Nested Repeat preserves the full hierarchical tuple structure of emits.
+    nested = combinators.Repeat.Config(
+        combinators.Repeat.Config(
+            dense.Dense.Config(5, name='dense'),
+            num_repeats=2,
+            unroll_layer=unroll_layer,
+            unroll_step=unroll_step,
+            name='inner',
+        ),
+        num_repeats=num_repeats,
+        unroll_layer=unroll_layer,
+        unroll_step=unroll_step,
+        name='outer',
+    ).make()
+    nested = self.init_and_bind_layer(key, nested, x)
+    expected_nested = (((), ()),) * num_repeats
+    _, nested_layer_emits = nested.layer_with_emits(x, training=False)
+    self.assertEqual(nested_layer_emits, expected_nested)
+    s0_nested = nested.get_initial_state(
+        x.shape[0], x.channel_spec, training=False
+    )
+    _, _, nested_step_emits = nested.step_with_emits(
+        x[:, :1], s0_nested, training=False
+    )
+    self.assertEqual(nested_step_emits, expected_nested)
+
+  @parameterized.product(
+      unroll_layer=(True, False),
+      unroll_step=(True, False),
+  )
+  def test_emits_zero_leaf_dict(self, unroll_layer: bool, unroll_step: bool):
+    key = jax.random.PRNGKey(1234)
+    num_repeats = 3
+    l = combinators.Repeat.Config(
+        combinators.Serial.Config(
+            [simple.Identity.Config(name='identity')],
+            name='serial',
+        ),
+        num_repeats=num_repeats,
+        unroll_layer=unroll_layer,
+        unroll_step=unroll_step,
+        name='repeat',
+    ).make()
+    x = test_utils.random_sequence(2, 4, 5)
+    l = self.init_and_bind_layer(key, l, x)
+
+    expected = ({'identity': ()},) * num_repeats
+    _, layer_emits = l.layer_with_emits(x, training=False)
+    self.assertIsInstance(layer_emits, tuple)
+    self.assertEqual(layer_emits, expected)
+    self.assertIsNot(layer_emits[0], layer_emits[1])
+
+    s0 = l.get_initial_state(x.shape[0], x.channel_spec, training=False)
+    _, _, step_emits = l.step_with_emits(x[:, :1], s0, training=False)
+    self.assertIsInstance(step_emits, tuple)
+    self.assertEqual(step_emits, expected)
+    self.assertIsNot(step_emits[0], step_emits[1])
+
+  @parameterized.product(
+      unroll_layer=(True, False),
+      unroll_step=(True, False),
+  )
+  def test_emits_sequence(self, unroll_layer: bool, unroll_step: bool):
+    key = jax.random.PRNGKey(1234)
+    num_repeats = 2
+    child_cfg = combinators.Serial.Config(
+        [
+            dense.Dense.Config(5, name='dense'),
+            simple.Emit.Config(name='emit'),
+        ],
+        name='serial',
+    )
+    l = combinators.Repeat.Config(
+        child_cfg,
+        num_repeats=num_repeats,
+        unroll_layer=unroll_layer,
+        unroll_step=unroll_step,
+        name='repeat',
+    ).make()
+    ref = combinators.Repeat.Config(
+        child_cfg,
+        num_repeats=num_repeats,
+        unroll_layer=True,
+        unroll_step=True,
+        name='repeat',
+    ).make()
+    x = test_utils.random_sequence(2, 4, 5)
+    l = self.init_and_bind_layer(key, l, x)
+    ref = ref.bind(l.variables)
+
+    _, layer_emits = l.layer_with_emits(x, training=False)
+    _, ref_layer_emits = ref.layer_with_emits(x, training=False)
+    self.assertIsInstance(layer_emits, tuple)
+    self.assertLen(layer_emits, num_repeats)
+    self.assertEqual(
+        jax.tree_util.tree_structure(layer_emits),
+        jax.tree_util.tree_structure(ref_layer_emits),
+    )
+    for emit_i, ref_i in zip(layer_emits, ref_layer_emits):
+      self.assertIsInstance(emit_i['emit'], types.Sequence)
+      self.assertSequencesClose(emit_i['emit'], ref_i['emit'])
+
+    # Also test direct Sequence emits (without a wrapping Serial dict).
+    direct = combinators.Repeat.Config(
+        simple.Emit.Config(),
+        num_repeats=num_repeats,
+        unroll_layer=unroll_layer,
+        unroll_step=unroll_step,
+    ).make()
+    direct = self.init_and_bind_layer(key, direct, x)
+    _, direct_layer_emits = direct.layer_with_emits(x, training=False)
+    s0_direct = direct.get_initial_state(
+        x.shape[0], x.channel_spec, training=False
+    )
+    _, _, direct_step_emits = direct.step_with_emits(
+        x[:, :1], s0_direct, training=False
+    )
+    self.assertIsInstance(direct_layer_emits, tuple)
+    self.assertLen(direct_layer_emits, num_repeats)
+    self.assertIsInstance(direct_step_emits, tuple)
+    self.assertLen(direct_step_emits, num_repeats)
+    self.assertEqual(
+        jax.tree_util.tree_structure(direct_layer_emits),
+        jax.tree_util.tree_structure(direct_step_emits),
+    )
+    for emit_layer_i, emit_step_i in zip(direct_layer_emits, direct_step_emits):
+      self.assertIsInstance(emit_layer_i, types.Sequence)
+      self.assertIsInstance(emit_step_i, types.Sequence)
+      self.assertSequencesClose(emit_layer_i[:, :1], emit_step_i)
+
+    s0 = l.get_initial_state(x.shape[0], x.channel_spec, training=False)
+    s0_ref = ref.get_initial_state(x.shape[0], x.channel_spec, training=False)
+    _, _, step_emits = l.step_with_emits(x[:, :1], s0, training=False)
+    _, _, ref_step_emits = ref.step_with_emits(x[:, :1], s0_ref, training=False)
+    self.assertIsInstance(step_emits, tuple)
+    self.assertLen(step_emits, num_repeats)
+    self.assertEqual(
+        jax.tree_util.tree_structure(step_emits),
+        jax.tree_util.tree_structure(ref_step_emits),
+    )
+    self.assertEqual(
+        jax.tree_util.tree_structure(layer_emits),
+        jax.tree_util.tree_structure(step_emits),
+    )
+    for emit_i, ref_i in zip(step_emits, ref_step_emits):
+      self.assertIsInstance(emit_i['emit'], types.Sequence)
+      self.assertSequencesClose(emit_i['emit'], ref_i['emit'])
+
+  @parameterized.product(
+      unroll_layer=(True, False),
+      unroll_step=(True, False),
+  )
+  def test_emits_scalar_0d_array(self, unroll_layer: bool, unroll_step: bool):
+    key = jax.random.PRNGKey(1234)
+    num_repeats = 3
+    l = combinators.Repeat.Config(
+        _ScalarEmitLayer.Config(name='scalar_emit'),
+        num_repeats=num_repeats,
+        unroll_layer=unroll_layer,
+        unroll_step=unroll_step,
+        name='repeat',
+    ).make()
+    x = test_utils.random_sequence(2, 4, 5)
+    l = self.init_and_bind_layer(key, l, x)
+    scales = flax.core.meta.unbox(l.variables)['params']['scalar_emit']['scale']
+
+    _, layer_emits = jax.jit(
+        lambda seq: l.layer_with_emits(seq, training=False)
+    )(x)
+    self.assertIsInstance(layer_emits, tuple)
+    self.assertLen(layer_emits, num_repeats)
+    expected_layer_sum = jnp.sum(x.mask_invalid().values)
+    for i, emit_i in enumerate(layer_emits):
+      self.assertEqual(emit_i.shape, ())
+      self.assertAllClose(emit_i, scales[i] * expected_layer_sum)
+
+    s0 = l.get_initial_state(x.shape[0], x.channel_spec, training=False)
+    x_step = x[:, :1]
+    _, _, step_emits = jax.jit(
+        lambda seq, st: l.step_with_emits(seq, st, training=False)
+    )(x_step, s0)
+    self.assertIsInstance(step_emits, tuple)
+    self.assertLen(step_emits, num_repeats)
+    expected_step_sum = jnp.sum(x_step.mask_invalid().values)
+    for i, emit_i in enumerate(step_emits):
+      self.assertEqual(emit_i.shape, ())
+      self.assertAllClose(emit_i, scales[i] * expected_step_sum)
+
+    # Also test 0-D scalar emits combined with non-empty child state.
+    stateful = combinators.Repeat.Config(
+        combinators.Serial.Config(
+            [
+                convolution.Conv1D.Config(
+                    5, kernel_size=3, padding='causal', name='conv'
+                ),
+                _ScalarEmitLayer.Config(name='scalar_emit'),
+            ],
+            name='serial',
+        ),
+        num_repeats=num_repeats,
+        unroll_layer=unroll_layer,
+        unroll_step=unroll_step,
+        name='repeat_stateful',
+    ).make()
+    stateful = self.init_and_bind_layer(key, stateful, x)
+    s0_stateful = stateful.get_initial_state(
+        x.shape[0], x.channel_spec, training=False
+    )
+    _, s1_stateful, stateful_step_emits = stateful.step_with_emits(
+        x_step, s0_stateful, training=False
+    )
+    chex.assert_trees_all_equal_shapes_and_dtypes(s1_stateful, s0_stateful)
+    self.assertIsInstance(stateful_step_emits, tuple)
+    self.assertLen(stateful_step_emits, num_repeats)
+    for emit_i in stateful_step_emits:
+      self.assertEqual(emit_i['scalar_emit'].shape, ())
 
 
 class CheckpointGradientTest(test_utils.SequenceLayerTest):

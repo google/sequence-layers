@@ -1555,6 +1555,19 @@ class HyperConnection(SerialCombinatorMixin, types.Emitting):
     return self._reshape_from_streams(h_out), new_state, body_emits
 
 
+def _finalize_repeat_scanned_emits(
+    emits: types.Emits, *, num_repeats: int, with_emits: bool
+) -> types.Emits:
+  if not with_emits:
+    return ()
+  leaves, treedef = jax.tree_util.tree_flatten(emits)
+  if not leaves:
+    return tuple(
+        jax.tree_util.tree_unflatten(treedef, ()) for _ in range(num_repeats)
+    )
+  return tuple(utils.unstack_tree(emits, axis=0))
+
+
 class Repeat(types.Emitting):
   """A combinator that repeats the specified SequenceLayer N times.
 
@@ -1562,7 +1575,9 @@ class Repeat(types.Emitting):
   layer logic only has to be compiled once.
 
   Variables and layer state are represented in a stacked fashion, with a
-  `num_repeats` leading dimension.
+  `num_repeats` leading dimension. Emits from `layer_with_emits` and
+  `step_with_emits` are returned as a tuple of length `num_repeats` containing
+  each repeated layer's emits.
 
   Requires that the layer being repeated has an `output_ratio` of 1, and that
   the output dtype and shape are equal to the input dtype and shape, since the
@@ -1884,7 +1899,7 @@ class Repeat(types.Emitting):
         )(self.child_layer, x, ())
         emits.append(emit_i)
 
-      return x, tuple(emits)
+      return x, tuple(emits) if with_emits else ()
 
     repeat = nn.scan(
         scan_fn,
@@ -1910,10 +1925,9 @@ class Repeat(types.Emitting):
     )
 
     y = scan_carry_output
-    emits = scan_output
-
-    # Emits are stacked on axis 0. Unpack them.
-    emits = utils.unstack_tree(emits)
+    emits = _finalize_repeat_scanned_emits(
+        scan_output, num_repeats=self.config.num_repeats, with_emits=with_emits
+    )
 
     return y, emits
 
@@ -2089,14 +2103,18 @@ class Repeat(types.Emitting):
         states.append(state_i)
         emits.append(emit_i)
 
-      return x, tuple(states), tuple(emits)
+      return (
+          x,
+          tuple(states),
+          tuple(emits) if with_emits else (),
+      )
 
     repeat = nn.scan(
         scan_fn,
         variable_axes={True: 0},  # Slice all variables on axis 0.
         variable_broadcast=False,
         in_axes=1,  # State packed on axis 1.
-        out_axes=1,  # State and emits stacked on axis 1.
+        out_axes=(1, 0),  # State stacked on axis 1, emits stacked on axis 0.
         split_rngs={
             'params': self.is_initializing(),
             nn.DenyList(('params',)): True,
@@ -2115,8 +2133,9 @@ class Repeat(types.Emitting):
     y = scan_carry_output
     state, emits = scan_output
 
-    # Emits are stacked on axis 1. Unpack them.
-    emits = utils.unstack_tree(emits, axis=1)
+    emits = _finalize_repeat_scanned_emits(
+        emits, num_repeats=self.config.num_repeats, with_emits=with_emits
+    )
 
     return y, state, emits
 
