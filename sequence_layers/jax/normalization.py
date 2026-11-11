@@ -299,6 +299,48 @@ class LayerNormalization(types.PreservesType, types.StatelessPointwise):
     return types.Sequence(y, x.mask)
 
 
+def rms_normalize(
+    values: jax.Array,
+    *,
+    axes: int | tuple[int, ...] = -1,
+    epsilon: float = 1e-6,
+    reductions_in_at_least_fp32: bool = True,
+    guard_against_excess_precision: bool = False,
+) -> jax.Array:
+  """RMS-normalizes values over axes, without a scale.
+
+  Args:
+    values: The values to normalize.
+    axes: The axes to normalize over.
+    epsilon: Small constant added to the mean square for numerical stability.
+    reductions_in_at_least_fp32: Whether to compute in at least float32. The
+      result is cast back to the input dtype.
+    guard_against_excess_precision: If true, guards against "excess precision"
+      introduced by XLA fusions in the backward pass.
+
+  Returns:
+    The normalized values, with the gradient zeroed for all-zero inputs.
+  """
+  if guard_against_excess_precision:
+    values = _guard_against_excess_precision(values)
+
+  @utils.maybe_in_at_least_fp32(reductions_in_at_least_fp32)
+  def reductions(values: jax.Array) -> jax.Array:
+
+    def forward_fn(values: jax.Array) -> tuple[jt.AnyPyTree, jt.AnyPyTree]:
+      mean_square = jnp.mean(jnp.square(values), axis=axes, keepdims=True)
+      normed = values * jax.lax.rsqrt(mean_square + epsilon)
+
+      # Guard against blowup from all-zero inputs.
+      should_zero_gradient = mean_square == 0
+
+      return normed, (should_zero_gradient,)
+
+    return _zero_gradient_helper(forward_fn, values)
+
+  return reductions(values)
+
+
 class RMSNormalization(types.PreservesType, types.StatelessPointwise):
   """A simplified version of LayerNormalization used in T5.
 
@@ -359,30 +401,17 @@ class RMSNormalization(types.PreservesType, types.StatelessPointwise):
       feature_shape[ax] = x.values.shape[ax]
       reduced_feature_shape.append(x.values.shape[ax])
 
-    if self.config.guard_against_excess_precision:
-      x = x.apply_values_masked(_guard_against_excess_precision)
-
-    @utils.maybe_in_at_least_fp32(self.config.reductions_in_at_least_fp32)
-    def reductions(values: jax.Array) -> jax.Array:
-
-      def forward_fn(values: jax.Array) -> tuple[jt.AnyPyTree, jt.AnyPyTree]:
-        # Since RMS normalization does not operate over batch and time, we can
-        # skip masking the moment calculation.
-        mean_square = jnp.mean(
-            jnp.square(values), axis=reduction_axes, keepdims=True
-        )
-        # TODO(rryan): Evaluate the flax approach of applying scale before
-        # broadcasting.
-        normed = values * jax.lax.rsqrt(mean_square + self.config.epsilon)
-
-        # Guard against blowup from all-zero inputs.
-        should_zero_gradient = mean_square == 0
-
-        return normed, (should_zero_gradient,)
-
-      return _zero_gradient_helper(forward_fn, values)
-
-    y = reductions(x.values)
+    # Since RMS normalization does not operate over batch and time, we can skip
+    # masking the moment calculation.
+    y = rms_normalize(
+        x.values,
+        axes=reduction_axes,
+        epsilon=self.config.epsilon,
+        reductions_in_at_least_fp32=self.config.reductions_in_at_least_fp32,
+        guard_against_excess_precision=(
+            self.config.guard_against_excess_precision
+        ),
+    )
 
     # Apply scale and bias.
     if self.config.use_scale:

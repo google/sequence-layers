@@ -18,6 +18,7 @@ import dataclasses
 import fractions
 import functools
 import math
+import typing
 from typing import Callable, Sequence as TypingSequence, TypeVar
 
 import flax
@@ -26,6 +27,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from sequence_layers.jax import meta
+from sequence_layers.jax import normalization
 from sequence_layers.jax import simple
 from sequence_layers.jax import utils
 from sequence_layers.jax._src import types
@@ -39,6 +41,7 @@ __all__ = (
     'CheckpointGradient',
     'CombinationMode',
     'DenseMixtureOfExperts',
+    'HyperConnection',
     'Parallel',
     'ParallelChannels',
     'Repeat',
@@ -1049,6 +1052,507 @@ class Residual(SerialCombinatorMixin, types.Emitting):
     # TODO(rryan): We should probably disallow automatic type promotion between
     # integer and float types, since this is usually a sign of a bug.
     return jnp.result_type(layer_dtype, shortcut_dtype)
+
+
+def _sinkhorn_knopp(
+    logits: jax.Array,
+    num_iterations: int = 20,
+    epsilon: float = 1e-6,
+) -> jax.Array:
+  """Projects logits onto doubly stochastic matrices via Sinkhorn-Knopp.
+
+  `logits[..., i, j]` is the log-weight with which source stream `i` feeds
+  destination stream `j`. This follows the official DeepSeek-V4 reference
+  (`hc_split_sinkhorn`) and MaxText (`maxtext.layers.mhc.sinkhorn`): a row
+  softmax (plus `epsilon`), a column normalization, then `num_iterations - 1`
+  alternating row/column normalizations. Transposed, this is exactly Eq. (9)
+  of arXiv:2512.24880: M(0) = exp(logits^T) followed by `num_iterations` steps
+  of M(t) = T_r(T_c(M(t-1))).
+
+  Args:
+    logits: Input matrices of shape [..., n, n].
+    num_iterations: Number of Sinkhorn-Knopp iterations (t_max in the paper).
+    epsilon: Small constant for numerical stability.
+
+  Returns:
+    Doubly stochastic matrices of shape [..., n, n] in float32.
+  """
+  if num_iterations < 1:
+    raise ValueError(f'{num_iterations=} must be >= 1.')
+  m = jax.nn.softmax(logits.astype(jnp.float32), axis=-1) + epsilon
+  m = m / (jnp.sum(m, axis=-2, keepdims=True) + epsilon)
+
+  def body_fun(_, val):
+    val = val / (jnp.sum(val, axis=-1, keepdims=True) + epsilon)
+    val = val / (jnp.sum(val, axis=-2, keepdims=True) + epsilon)
+    return val
+
+  return jax.lax.fori_loop(0, num_iterations - 1, body_fun, m)
+
+
+class HyperConnection(SerialCombinatorMixin, types.Emitting):
+  """Hyper-Connection wrapper implementing HC/mHC n-stream residuals.
+
+  Wraps a sequence of layers with hyper-connection mappings that enable
+  richer information flow via n parallel residual streams. The input is
+  expected to have shape [batch, time, num_streams * channels], representing
+  n parallel streams of features (stream-major).
+
+  This implements both:
+  - HC (Hyper-Connections): arxiv.org/abs/2409.19606 (use_sinkhorn=False).
+  - mHC (Manifold-Constrained HC): arxiv.org/abs/2512.24880 (use_sinkhorn=True).
+
+  With H = [h_0, ..., h_{n-1}] the n input streams, the forward pass is:
+    1. Width connection: x = sum_i a_m[i] h_i.
+    2. Apply layers: y = F(x).
+    3. Depth connection: h'_j = sum_i a_r[i, j] h_i + beta[j] y.
+
+  `a_r` is indexed [source, destination], matching the official HC pseudocode
+  (Algorithm 2, `alpha.transpose(-1, -2) @ h`) and the official DeepSeek-V4 /
+  MaxText mHC code, so parameters can be ported directly. In the notation of
+  arXiv:2512.24880 Eq. (3), H^pre = a_m, H^post = beta and H^res = a_r^T.
+
+  mHC (use_sinkhorn=True) uses Eq. (7)-(9) of arXiv:2512.24880:
+    a_m = sigmoid(pre) + epsilon, beta = 2 sigmoid(post),
+    a_r = Sinkhorn-Knopp(res) (doubly stochastic).
+  where, when dynamic=True, the pre-activations are
+    alpha * (RMSNorm(vec(H)) @ phi) + b
+  computed from all n * channels features of the current timestep.
+
+  HC (use_sinkhorn=False) uses the unconstrained mappings
+    alpha * tanh(RMSNorm(h_i) @ theta) + b
+  computed per stream, following the 3-gate RMSNorm formulation of Eq. (5) of
+  arXiv:2512.24880. Note that Algorithm 2 of arXiv:2409.19606 instead uses a
+  LayerNorm and a single gate shared by the pre and res mappings. The static
+  mappings are initialized as in Eq. (14) of arXiv:2409.19606.
+
+  Differences from arXiv:2512.24880: `epsilon` and `norm_epsilon` default to
+  the DeepSeek-V4 reference values (the paper has no epsilon on H^pre or in
+  Sinkhorn-Knopp), and the RMSNorm has no learnable scale (as in the
+  DeepSeek-V4 reference, where it is absorbed into phi). To port MaxText
+  weights, fold `mhc_norm.scale[:, None]` into the `kernel_*` kernels.
+
+  Static mHC (use_sinkhorn=True, dynamic=False) is symmetric across streams at
+  initialization (uniform a_m and a_r, beta = 1), so identical input streams
+  never differentiate. Prefer dynamic mappings, as in both papers.
+
+  Parameters (paper notation in parentheses):
+    bias_pre, bias_post: [n] static mappings (b^pre, b^post).
+    bias_residual: [n, n] static residual mapping (b^res, transposed).
+    kernel_{pre,post,residual}: dynamic projections (phi or theta).
+    gating_{pre,post,residual}: scalar gating factors (alpha).
+
+  Attributes:
+    config: The configuration for this layer.
+  """
+
+  @dataclasses.dataclass(frozen=True)
+  class Config(types.SequenceLayerConfig):
+    """Config for HyperConnection."""
+
+    layers: TypingSequence[types.SequenceLayerConfig]
+    # Expansion rate n of the residual stream.
+    num_streams: int = 4
+    # Layer index, used for the HC static initialization of a_m.
+    layer_index: int = 0
+    # If true, uses mHC (manifold-constrained) mappings, otherwise HC.
+    use_sinkhorn: bool = True
+    # Number of Sinkhorn-Knopp iterations (t_max).
+    sinkhorn_iterations: int = 20
+    # Whether to use input-dependent (dynamic) mappings, as in both papers.
+    dynamic: bool = True
+    # Initial value of the gating factors alpha^{pre, post, res} (0.01 in
+    # Table 5 of arXiv:2512.24880 and Algorithm 2 of arXiv:2409.19606).
+    gating_init: float = 0.01
+    # mHC epsilon added to H^pre and used in Sinkhorn-Knopp (`hc_eps` in the
+    # DeepSeek-V4 reference).
+    epsilon: float = 1e-6
+    # Epsilon of the RMS normalization of the dynamic mapping inputs.
+    norm_epsilon: float = 1e-6
+    # Initializer of the dynamic projections. Defaults to LeCun normal for
+    # mHC and zeros for HC (Algorithm 2 of arXiv:2409.19606).
+    kernel_init: nn.initializers.Initializer | None = None
+    # Optional sharding of the dynamic projection kernels.
+    kernel_sharding: types.Sharding | None = None
+    # Whether the dynamic projection kernels are projectable by optimizers.
+    projectable: bool = True
+    # Precision of the dynamic projections and the stream mixing.
+    precision: nn.linear.PrecisionLike = None
+    # The dtype of the mapping parameters.
+    param_dtype: types.DType = jnp.float32
+    share_scope: bool | TypingSequence[bool] = False
+    name: str | None = None
+
+    def __post_init__(self):
+      object.__setattr__(self, 'layers', tuple(self.layers))
+      if not isinstance(self.share_scope, bool):
+        object.__setattr__(self, 'share_scope', tuple(self.share_scope))
+      if self.num_streams < 1:
+        raise ValueError(f'{self.num_streams=} must be >= 1.')
+      if self.sinkhorn_iterations < 1:
+        raise ValueError(f'{self.sinkhorn_iterations=} must be >= 1.')
+      if self.epsilon < 0.0:
+        raise ValueError(f'{self.epsilon=} must be >= 0.')
+      if self.norm_epsilon <= 0.0:
+        raise ValueError(f'{self.norm_epsilon=} must be > 0.')
+
+    def make(self) -> 'HyperConnection':
+      return HyperConnection(self, name=self.name)
+
+  config: Config
+
+  def setup(self) -> None:
+    self.layers = tuple(l.make() for l in self.config.layers)
+    if self.config.share_scope:
+      utils.setup_shared_scope(self, self.layers, self.config.share_scope)
+
+    if super().output_ratio != 1:
+      raise ValueError(
+          f'{self.name}: HyperConnection layers must have an output ratio of'
+          f' 1, got {super().output_ratio}.'
+      )
+    if super().input_latency != 0 or super().output_latency != 0:
+      raise ValueError(
+          f'{self.name}: HyperConnection layers must have zero input and'
+          f' output latency, got {super().input_latency=} and'
+          f' {super().output_latency=}.'
+      )
+
+    n = self.config.num_streams
+    param_dtype = self.config.param_dtype
+
+    def constant_init(value: np.ndarray) -> nn.initializers.Initializer:
+      return lambda key, shape, dtype: jnp.asarray(value, dtype)
+
+    if self.config.use_sinkhorn:
+      # sigmoid(0) + eps ~= 0.5, 2 sigmoid(0) = 1 and Sinkhorn(0) = 1/n, as in
+      # the MaxText / GLM-5 mHC implementations.
+      bias_pre = np.zeros((n,), np.float32)
+      bias_residual = np.zeros((n, n), np.float32)
+      bias_post = np.zeros((n,), np.float32)
+    else:
+      # Eq. (14) of arXiv:2409.19606.
+      bias_pre = np.zeros((n,), np.float32)
+      bias_pre[self.config.layer_index % n] = 1.0
+      bias_residual = np.eye(n, dtype=np.float32)
+      bias_post = np.ones((n,), np.float32)
+
+    # bias_residual is indexed [source, destination].
+    self.bias_pre = self.param(
+        'bias_pre', constant_init(bias_pre), (n,), param_dtype
+    )
+    self.bias_residual = self.param(
+        'bias_residual', constant_init(bias_residual), (n, n), param_dtype
+    )
+    self.bias_post = self.param(
+        'bias_post', constant_init(bias_post), (n,), param_dtype
+    )
+
+    if self.config.dynamic:
+      if self.config.kernel_init is not None:
+        kernel_init = self.config.kernel_init
+      elif self.config.use_sinkhorn:
+        kernel_init = nn.linear.default_kernel_init
+      else:
+        kernel_init = nn.initializers.zeros
+
+      def dense(features: int, name: str) -> utils.FlaxEinsumDense:
+        # The static mappings act as the biases (Eq. (7) of arXiv:2512.24880).
+        return utils.FlaxEinsumDense(
+            '...a,ab->...b',
+            output_shape=(features,),
+            param_dtype=param_dtype,
+            precision=self.config.precision,
+            kernel_init=utils.shard_initializer(
+                kernel_init,
+                self.config.kernel_sharding,
+                projectable=self.config.projectable,
+                axes_types=(meta.AxisType.FANIN, None),
+            ),
+            name=name,
+        )
+
+      if self.config.use_sinkhorn:
+        # phi^pre, phi^post in R^{nC x n}, phi^res in R^{nC x n^2}.
+        self.kernel_pre = dense(n, 'kernel_pre')
+        self.kernel_post = dense(n, 'kernel_post')
+        self.kernel_residual = dense(n * n, 'kernel_residual')
+      else:
+        # theta^pre, theta^post in R^{C x 1}, theta^res in R^{C x n}, shared
+        # across streams.
+        self.kernel_pre = dense(1, 'kernel_pre')
+        self.kernel_post = dense(1, 'kernel_post')
+        self.kernel_residual = dense(n, 'kernel_residual')
+      gating_init = nn.initializers.constant(self.config.gating_init)
+      self.gating_pre = self.param('gating_pre', gating_init, (), param_dtype)
+      self.gating_post = self.param('gating_post', gating_init, (), param_dtype)
+      self.gating_residual = self.param(
+          'gating_residual', gating_init, (), param_dtype
+      )
+
+  def get_accumulated_input_latency(self, input_latency: int) -> int:
+    latency = super().get_accumulated_input_latency(input_latency)
+    if latency != input_latency:
+      raise ValueError(
+          f'{self.name}: HyperConnection layers must not add input latency,'
+          f' got {latency} for {input_latency=}.'
+      )
+    return latency
+
+  def get_accumulated_output_latency(self, output_latency: int) -> int:
+    latency = super().get_accumulated_output_latency(output_latency)
+    if latency != output_latency:
+      raise ValueError(
+          f'{self.name}: HyperConnection layers must not add output latency,'
+          f' got {latency} for {output_latency=}.'
+      )
+    return latency
+
+  @functools.cached_property
+  def receptive_field_per_step(self) -> dict[int, types.ReceptiveField]:
+    # The mappings and the stream shortcut only see the current timestep.
+    body_rf_per_step = super().receptive_field_per_step
+    types.validate_receptive_field_per_step(body_rf_per_step)
+    return {
+        step: utils.receptive_field_union(rf, (0, 0))
+        for step, rf in body_rf_per_step.items()
+    }
+
+  def _get_body_input_shape(self, input_shape: types.ShapeLike) -> types.Shape:
+    """Returns the input shape for the body layers (after width connection)."""
+    input_shape = tuple(input_shape)
+    if len(input_shape) != 1:
+      raise ValueError(
+          f'{self.name}: HyperConnection requires a rank 3 input [batch, time,'
+          f' num_streams * channels], got channel shape {input_shape=}.'
+      )
+    n = self.config.num_streams
+    if input_shape[-1] % n != 0:
+      raise ValueError(
+          f'Input channels ({input_shape[-1]}) must be divisible by'
+          f' num_streams ({n}).'
+      )
+    return (input_shape[-1] // n,)
+
+  @nn.nowrap
+  def get_output_shape(
+      self,
+      input_shape: types.ShapeLike,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.Shape:
+    body_input_shape = self._get_body_input_shape(input_shape)
+    body_output_shape = super().get_output_shape(
+        body_input_shape, constants=_copy_constants(constants)
+    )
+    if tuple(body_output_shape) != body_input_shape:
+      raise ValueError(
+          f'{self.name}: HyperConnection layers must preserve the per-stream'
+          f' shape {body_input_shape}, got {body_output_shape}.'
+      )
+    return tuple(input_shape)
+
+  @nn.nowrap
+  def get_output_dtype(
+      self,
+      input_dtype: types.DType,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.DType:
+    # The updated residual streams are cast back to the input dtype.
+    return input_dtype
+
+  def _compute_mappings(
+      self, h: types.MaskedSequence
+  ) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Computes the a_m (width), a_r (residual) and beta (depth) mappings.
+
+    Args:
+      h: Input sequence with shape [batch, time, n, channels]. Used for dynamic
+        mappings when config.dynamic=True.
+
+    Returns:
+      Tuple of float32 (a_m, a_r, beta) where:
+        - a_m: [n] or [batch, time, n] width mapping (H^pre).
+        - a_r: [n, n] or [batch, time, n, n] residual mapping indexed [source,
+          destination] (H^res transposed); doubly stochastic if use_sinkhorn.
+        - beta: [n] or [batch, time, n] depth mapping (H^post).
+    """
+    n = self.config.num_streams
+    # Mappings are computed in float32 (Eq. (12)-(19) of arXiv:2512.24880).
+    pre = self.bias_pre.astype(jnp.float32)
+    res = self.bias_residual.astype(jnp.float32)
+    post = self.bias_post.astype(jnp.float32)
+
+    def rms_normalize(x: jax.Array) -> jax.Array:
+      return normalization.rms_normalize(
+          x.astype(jnp.float32),
+          epsilon=self.config.norm_epsilon,
+          reductions_in_at_least_fp32=True,
+          guard_against_excess_precision=False,
+      )
+
+    if self.config.dynamic:
+      if self.config.use_sinkhorn:
+        # Eq. (7) of arXiv:2512.24880 on the flattened streams vec(H).
+        batch, time, _, channels = h.values.shape
+        x = rms_normalize(h.values.reshape(batch, time, n * channels))
+        d_pre = self.kernel_pre(x)
+        d_post = self.kernel_post(x)
+        d_res = self.kernel_residual(x).reshape(batch, time, n, n)
+      else:
+        # Eq. (5) of arXiv:2512.24880 / Algorithm 2 of arXiv:2409.19606.
+        x = rms_normalize(h.values)
+        d_pre = jnp.tanh(self.kernel_pre(x)[..., 0])
+        d_post = jnp.tanh(self.kernel_post(x)[..., 0])
+        d_res = jnp.tanh(self.kernel_residual(x))
+      pre = self.gating_pre.astype(jnp.float32) * d_pre + pre
+      post = self.gating_post.astype(jnp.float32) * d_post + post
+      res = self.gating_residual.astype(jnp.float32) * d_res + res
+
+    if self.config.use_sinkhorn:
+      # Eq. (8) of arXiv:2512.24880.
+      pre = jax.nn.sigmoid(pre) + self.config.epsilon
+      post = 2.0 * jax.nn.sigmoid(post)
+      res = _sinkhorn_knopp(
+          res, self.config.sinkhorn_iterations, self.config.epsilon
+      )
+    return pre, res, post
+
+  def _width_connection(
+      self, h: types.MaskedSequence, a_m: jax.Array
+  ) -> types.Sequence:
+    """Aggregates n streams into single layer input via a_m.
+
+    Args:
+      h: Input with shape [batch, time, n, channels].
+      a_m: Aggregation weights [n] or [batch, time, n].
+
+    Returns:
+      Layer input with shape [batch, time, channels].
+    """
+    precision = self.config.precision
+    if self.config.dynamic:
+      h0 = jnp.einsum('btn,btnc->btc', a_m, h.values, precision=precision)
+    else:
+      h0 = jnp.einsum('n,btnc->btc', a_m, h.values, precision=precision)
+    return types.Sequence(h0.astype(h.values.dtype), h.mask)
+
+  def _depth_connection(
+      self,
+      h: types.Sequence,
+      y: types.Sequence,
+      a_r: jax.Array,
+      beta: jax.Array,
+  ) -> types.Sequence:
+    """Mixes residual streams and writes layer output back.
+
+    Args:
+      h: Original input [batch, time, n, channels].
+      y: Layer output [batch, time, channels].
+      a_r: Residual mixing matrix [n, n] or [batch, time, n, n], indexed
+        [source, destination].
+      beta: Output broadcast weights [n] or [batch, time, n].
+
+    Returns:
+      Updated streams [batch, time, n, channels].
+    """
+    if y.values.shape[:2] != h.values.shape[:2]:
+      raise ValueError(
+          f'{self.name}: HyperConnection layers must preserve the batch and'
+          f' time shape {h.values.shape[:2]}, got {y.values.shape[:2]}.'
+      )
+    precision = self.config.precision
+    if self.config.dynamic:
+      h_mixed = jnp.einsum(
+          'btmn,btmc->btnc', a_r, h.values, precision=precision
+      )
+      y_broadcast = jnp.einsum(
+          'btn,btc->btnc', beta, y.values, precision=precision
+      )
+    else:
+      h_mixed = jnp.einsum('mn,btmc->btnc', a_r, h.values, precision=precision)
+      y_broadcast = jnp.einsum(
+          'n,btc->btnc', beta, y.values, precision=precision
+      )
+    h_out = (h_mixed + y_broadcast).astype(h.values.dtype)
+    return types.Sequence(h_out, utils.combine_mask(h.mask, y.mask))
+
+  def _reshape_to_streams(self, x: types.Sequence) -> types.Sequence:
+    """Reshapes [batch, time, n*c] to [batch, time, n, c]."""
+    n = self.config.num_streams
+    batch, time = x.values.shape[:2]
+    (channels,) = self._get_body_input_shape(x.values.shape[2:])
+    return x.apply_values_masked(lambda v: v.reshape(batch, time, n, channels))
+
+  def _reshape_from_streams(self, h: types.Sequence) -> types.Sequence:
+    """Reshapes [batch, time, n, c] to [batch, time, n*c]."""
+    batch, time, n, channels = h.values.shape
+    return h.apply_values_masked(lambda v: v.reshape(batch, time, n * channels))
+
+  @types.check_layer_with_emits
+  def layer_with_emits(
+      self,
+      x: types.Sequence,
+      *,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> tuple[types.Sequence, types.Emits]:
+    self.get_output_shape(x.channel_shape, constants=constants)
+    # Zero invalid timesteps so they cannot leak NaNs into the dynamic mappings
+    # and parameter gradients.
+    h = typing.cast(
+        types.MaskedSequence, self._reshape_to_streams(x).mask_invalid()
+    )
+    a_m, a_r, beta = self._compute_mappings(h)
+    h0 = self._width_connection(h, a_m)
+    y, body_emits = super().layer_with_emits(
+        h0, training=training, constants=_copy_constants(constants)
+    )
+    h_out = self._depth_connection(h, y, a_r, beta)
+    return self._reshape_from_streams(h_out), body_emits
+
+  def get_initial_state(
+      self,
+      batch_size: int,
+      input_spec: types.ShapeDType,
+      *,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> types.State:
+    body_input_shape = self._get_body_input_shape(input_spec.shape)
+    body_input_spec = types.ChannelSpec(
+        shape=body_input_shape, dtype=input_spec.dtype
+    )
+    return super().get_initial_state(
+        batch_size,
+        body_input_spec,
+        training=training,
+        constants=_copy_constants(constants),
+    )
+
+  @types.check_step_with_emits
+  def step_with_emits(
+      self,
+      x: types.Sequence,
+      state: types.State,
+      *,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> tuple[types.Sequence, types.State, types.Emits]:
+    self.get_output_shape(x.channel_shape, constants=constants)
+    # Zero invalid timesteps so they cannot leak NaNs into the dynamic mappings
+    # and parameter gradients.
+    h = typing.cast(
+        types.MaskedSequence, self._reshape_to_streams(x).mask_invalid()
+    )
+    a_m, a_r, beta = self._compute_mappings(h)
+    h0 = self._width_connection(h, a_m)
+    y, new_state, body_emits = super().step_with_emits(
+        h0, state, training=training, constants=_copy_constants(constants)
+    )
+    h_out = self._depth_connection(h, y, a_r, beta)
+    return self._reshape_from_streams(h_out), new_state, body_emits
 
 
 class Repeat(types.Emitting):

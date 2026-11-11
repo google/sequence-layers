@@ -314,6 +314,68 @@ class RMSNormalizationTest(test_utils.SequenceLayerTest):
     )
 
 
+class RmsNormalizeTest(parameterized.TestCase):
+
+  @parameterized.parameters(
+      ((2, 3, 8), -1),
+      ((2, 3, 4, 8), (-2, -1)),
+  )
+  def test_matches_reference(self, shape, axes):
+    x = jax.random.normal(jax.random.PRNGKey(0), shape)
+    epsilon = 1e-1
+    y = normalization.rms_normalize(x, axes=axes, epsilon=epsilon)
+    mean_square = np.mean(np.square(x), axis=axes, keepdims=True)
+    chex.assert_trees_all_close(
+        y, x / np.sqrt(mean_square + epsilon), rtol=1e-5, atol=1e-5
+    )
+
+  @parameterized.product(
+      reductions_in_at_least_fp32=(False, True),
+      guard_against_excess_precision=(False, True),
+  )
+  def test_options(
+      self, reductions_in_at_least_fp32, guard_against_excess_precision
+  ):
+    x = jax.random.normal(jax.random.PRNGKey(0), (2, 3, 8))
+    kwargs = dict(
+        reductions_in_at_least_fp32=reductions_in_at_least_fp32,
+        guard_against_excess_precision=guard_against_excess_precision,
+    )
+    # The options preserve the input dtype and do not change the float32
+    # result.
+    y_bf16 = normalization.rms_normalize(x.astype(jnp.bfloat16), **kwargs)
+    self.assertEqual(y_bf16.dtype, jnp.bfloat16)
+    chex.assert_trees_all_close(
+        normalization.rms_normalize(x, **kwargs),
+        normalization.rms_normalize(x),
+    )
+    # Gradients flow through the guard.
+    grad = jax.grad(
+        lambda x: jnp.sum(normalization.rms_normalize(x, **kwargs) * x)
+    )(x)
+    self.assertTrue(np.all(np.isfinite(grad)))
+    self.assertGreater(np.max(np.abs(grad)), 0.0)
+
+  def test_zero_input_has_zero_gradient(self):
+    x = jnp.zeros((2, 3, 8)).at[0].set(1.0)
+    y, grad = jax.value_and_grad(
+        lambda x: jnp.sum(normalization.rms_normalize(x))
+    )(x)
+    self.assertTrue(np.isfinite(y))
+    chex.assert_trees_all_equal(grad[1], jnp.zeros_like(grad[1]))
+    self.assertTrue(np.all(np.isfinite(grad)))
+
+  def test_matches_rms_normalization_without_scale(self):
+    x = test_utils.random_sequence(2, 3, 4, 8)
+    l = normalization.RMSNormalization.Config(
+        axis=(-2, -1), use_scale=False
+    ).make()
+    y = l.bind({}).layer(x, training=False)
+    chex.assert_trees_all_close(
+        y.values, normalization.rms_normalize(x.values, axes=(-2, -1))
+    )
+
+
 class BatchNormalizationTest(test_utils.SequenceLayerTest):
 
   def test_batch_normalization_invalid_axis(self):

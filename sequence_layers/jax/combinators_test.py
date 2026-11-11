@@ -29,6 +29,7 @@ from sequence_layers.jax import attention
 from sequence_layers.jax import combinators
 from sequence_layers.jax import convolution
 from sequence_layers.jax import dense
+from sequence_layers.jax import dsp
 from sequence_layers.jax import normalization
 from sequence_layers.jax import recurrent
 from sequence_layers.jax import sharding as sharding_lib
@@ -1215,6 +1216,588 @@ class ResidualTest(test_utils.SequenceLayerTest):
 
     with self.assertRaises(flax.errors.NameInUseError):
       self.init_and_bind_layer(key, l, x)
+
+
+class _InvalidateLastTimestep(
+    types.PreservesType, types.PreservesShape, types.Stateless
+):
+  """Identity layer that marks the last timestep invalid (layer-wise only)."""
+
+  @dataclasses.dataclass(frozen=True)
+  class Config(types.SequenceLayerConfig):
+    name: str | None = None
+
+    def make(self) -> '_InvalidateLastTimestep':
+      return _InvalidateLastTimestep(self, name=self.name)
+
+  config: Config
+
+  def layer(
+      self,
+      x: types.Sequence,
+      *,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> types.Sequence:
+    return types.Sequence(x.values, x.mask.at[:, -1].set(False))
+
+
+class HyperConnectionTest(test_utils.SequenceLayerTest):
+
+  def test_sinkhorn_produces_doubly_stochastic(self):
+    logits = jax.random.normal(jax.random.PRNGKey(0), (4, 4))
+    ds_matrix = combinators._sinkhorn_knopp(logits, num_iterations=20)
+
+    row_sums = jnp.sum(ds_matrix, axis=-1)
+    col_sums = jnp.sum(ds_matrix, axis=-2)
+    np.testing.assert_allclose(row_sums, jnp.ones(4), atol=1e-5)
+    np.testing.assert_allclose(col_sums, jnp.ones(4), atol=1e-5)
+    self.assertTrue(jnp.all(ds_matrix >= 0))
+
+  def test_basic_mhc_mode(self):
+    key = jax.random.PRNGKey(1234)
+    num_streams = 4
+    l = combinators.HyperConnection.Config(
+        layers=[simple.Scale.Config(2.0)],
+        num_streams=num_streams,
+        use_sinkhorn=True,
+        dynamic=False,
+        name='hyper_conn',
+    ).make()
+
+    batch_size, time, channels = 2, 5, 8
+    x = test_utils.random_sequence(batch_size, time, channels)
+    l = self.init_and_bind_layer(key, l, x)
+
+    self.assertEqual(l.block_size, 1)
+    self.assertEqual(l.output_ratio, 1)
+    self.assertTrue(l.supports_step)
+    self.assertEqual(l.get_output_shape(x.channel_shape), (8,))
+    self.verify_contract(l, x, training=False, grad_atol=1e-4, grad_rtol=1e-4)
+
+  def test_dynamic_mhc_mode(self):
+    key = jax.random.PRNGKey(1234)
+    num_streams = 4
+    l = combinators.HyperConnection.Config(
+        layers=[simple.Scale.Config(2.0)],
+        num_streams=num_streams,
+        use_sinkhorn=True,
+        dynamic=True,
+        name='hyper_conn',
+    ).make()
+
+    batch_size, time, channels = 2, 5, 8
+    x = test_utils.random_sequence(batch_size, time, channels)
+    l = self.init_and_bind_layer(key, l, x)
+
+    self.assertEqual(l.block_size, 1)
+    self.assertEqual(l.output_ratio, 1)
+    self.assertTrue(l.supports_step)
+    self.assertEqual(l.get_output_shape(x.channel_shape), (8,))
+    self.verify_contract(l, x, training=False, grad_atol=1e-4, grad_rtol=1e-4)
+
+  def test_basic_hc_mode(self):
+    key = jax.random.PRNGKey(1234)
+    num_streams = 4
+    l = combinators.HyperConnection.Config(
+        layers=[simple.Scale.Config(2.0)],
+        num_streams=num_streams,
+        use_sinkhorn=False,
+        dynamic=False,
+        name='hyper_conn',
+    ).make()
+
+    batch_size, time, channels = 2, 5, 8
+    x = test_utils.random_sequence(batch_size, time, channels)
+    l = self.init_and_bind_layer(key, l, x)
+
+    self.assertEqual(l.block_size, 1)
+    self.assertEqual(l.output_ratio, 1)
+    self.assertTrue(l.supports_step)
+    self.verify_contract(l, x, training=False)
+
+  def test_with_conv_layers(self):
+    key = jax.random.PRNGKey(1234)
+    num_streams = 2
+    l = combinators.HyperConnection.Config(
+        layers=[
+            convolution.Conv1D.Config(
+                filters=4,
+                kernel_size=3,
+                strides=1,
+                padding='causal',
+            ),
+        ],
+        num_streams=num_streams,
+        use_sinkhorn=True,
+    ).make()
+
+    batch_size, time, channels = 2, 8, 8
+    x = test_utils.random_sequence(batch_size, time, channels)
+    l = self.init_and_bind_layer(key, l, x)
+
+    self.assertEqual(l.block_size, 1)
+    self.assertTrue(l.supports_step)
+    self.verify_contract(l, x, training=False, grad_atol=1e-4, grad_rtol=1e-4)
+
+  def test_different_num_streams(self):
+    key = jax.random.PRNGKey(1234)
+    for num_streams in [2, 4, 8]:
+      l = combinators.HyperConnection.Config(
+          layers=[simple.Identity.Config()],
+          num_streams=num_streams,
+      ).make()
+
+      batch_size, time = 2, 5
+      channels = num_streams * 4
+      x = test_utils.random_sequence(batch_size, time, channels)
+      l = self.init_and_bind_layer(key, l, x)
+      self.verify_contract(l, x, training=False, grad_atol=1e-4, grad_rtol=1e-4)
+
+  def test_emits(self):
+    key = jax.random.PRNGKey(1234)
+    l = combinators.HyperConnection.Config(
+        layers=[simple.Emit.Config(name='emit')],
+        num_streams=4,
+    ).make()
+
+    batch_size, time, channels = 2, 8, 16
+    x = test_utils.random_sequence(batch_size, time, channels)
+    l = self.init_and_bind_layer(key, l, x)
+    y, emits = l.layer_with_emits(x, training=False)
+
+    self.assertEqual(emits['emit'].values.shape, (2, 8, 4))
+    self.assertEqual(y.values.shape, x.values.shape)
+    self.verify_contract(l, x, training=False, grad_atol=1e-4, grad_rtol=1e-4)
+
+  def test_sinkhorn_matches_paper_eq9(self):
+    # Eq. (9) of arXiv:2512.24880 applied to logits^T, then transposed back.
+    logits = 3.0 * jax.random.normal(jax.random.PRNGKey(0), (3, 4, 4))
+    m = jnp.exp(jnp.swapaxes(logits, -1, -2))
+    for _ in range(20):
+      m = m / jnp.sum(m, axis=-2, keepdims=True)  # T_c
+      m = m / jnp.sum(m, axis=-1, keepdims=True)  # T_r
+    expected = jnp.swapaxes(m, -1, -2)
+    actual = combinators._sinkhorn_knopp(logits, 20, epsilon=0.0)
+    np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-6)
+
+  @parameterized.parameters(True, False)
+  def test_dynamic_hc_mode(self, use_sinkhorn):
+    key = jax.random.PRNGKey(1234)
+    l = combinators.HyperConnection.Config(
+        layers=[simple.Scale.Config(2.0)],
+        num_streams=4,
+        use_sinkhorn=use_sinkhorn,
+        dynamic=True,
+        # Non-zero kernels so the dynamic path is exercised for HC too.
+        kernel_init=nn.initializers.normal(0.5),
+        gating_init=1.0,
+        name='hyper_conn',
+    ).make()
+    x = test_utils.random_sequence(2, 5, 8)
+    l = self.init_and_bind_layer(key, l, x)
+    self.verify_contract(l, x, training=False, grad_atol=1e-4, grad_rtol=1e-4)
+
+  @parameterized.parameters(True, False)
+  def test_parameter_tree_and_init(self, use_sinkhorn):
+    n, c = 4, 3
+    x = test_utils.random_sequence(2, 5, n * c)
+    l = combinators.HyperConnection.Config(
+        layers=[simple.Identity.Config()],
+        num_streams=n,
+        use_sinkhorn=use_sinkhorn,
+        dynamic=True,
+        layer_index=1,
+    ).make()
+    l = self.init_and_bind_layer(jax.random.PRNGKey(0), l, x)
+    # mHC projects the flattened streams, HC projects each stream separately.
+    fan_in, pre_post, residual = (
+        (n * c, n, n * n) if use_sinkhorn else (c, 1, n)
+    )
+    chex.assert_trees_all_equal_shapes_and_dtypes(
+        flax.core.meta.unbox(l.variables),
+        {
+            'params': {
+                'bias_pre': jnp.zeros((n,)),
+                'bias_residual': jnp.zeros((n, n)),
+                'bias_post': jnp.zeros((n,)),
+                'kernel_pre': {'kernel': jnp.zeros((fan_in, pre_post))},
+                'kernel_post': {'kernel': jnp.zeros((fan_in, pre_post))},
+                'kernel_residual': {'kernel': jnp.zeros((fan_in, residual))},
+                'gating_pre': jnp.zeros(()),
+                'gating_post': jnp.zeros(()),
+                'gating_residual': jnp.zeros(()),
+            }
+        },
+    )
+
+    params = flax.core.meta.unbox(l.variables['params'])
+    for name in ('gating_pre', 'gating_post', 'gating_residual'):
+      np.testing.assert_allclose(params[name], 0.01)
+    if use_sinkhorn:
+      for name in ('bias_pre', 'bias_residual', 'bias_post'):
+        np.testing.assert_array_equal(params[name], 0.0)
+    else:
+      # Eq. (14) and Algorithm 2 of arXiv:2409.19606.
+      np.testing.assert_array_equal(params['bias_pre'], np.eye(n)[1])
+      np.testing.assert_array_equal(params['bias_residual'], np.eye(n))
+      np.testing.assert_array_equal(params['bias_post'], 1.0)
+      for name in ('kernel_pre', 'kernel_post', 'kernel_residual'):
+        np.testing.assert_array_equal(params[name]['kernel'], 0.0)
+
+  def test_hc_static_init_is_residual(self):
+    # At HC init, stream layer_index feeds F and every stream is kept.
+    n, c = 4, 3
+    x = test_utils.random_sequence(2, 5, n * c)
+    l = combinators.HyperConnection.Config(
+        layers=[simple.Scale.Config(2.0)],
+        num_streams=n,
+        use_sinkhorn=False,
+        dynamic=False,
+        layer_index=2,
+    ).make()
+    l = self.init_and_bind_layer(jax.random.PRNGKey(0), l, x)
+    y = l.layer(x, training=False)
+    h = x.values.reshape(2, 5, n, c)
+    expected = h + 2.0 * h[:, :, 2:3, :]
+    np.testing.assert_allclose(
+        y.values, expected.reshape(2, 5, n * c), rtol=1e-6
+    )
+
+  def test_mask_is_combined(self):
+    # A body that invalidates the last timestep must invalidate the output.
+    n, c = 2, 3
+    x = test_utils.random_sequence(2, 6, n * c, random_lengths=False)
+    l = combinators.HyperConnection.Config(
+        layers=[_InvalidateLastTimestep.Config()], num_streams=n
+    ).make()
+    l = self.init_and_bind_layer(jax.random.PRNGKey(0), l, x)
+    y = l.layer(x, training=False)
+    np.testing.assert_array_equal(y.mask, x.mask.at[:, -1].set(False))
+
+  def test_invalid_timesteps_do_not_leak(self):
+    # NaNs in invalid timesteps must not reach valid outputs or gradients.
+    n, c = 2, 3
+    x = test_utils.random_sequence(2, 6, n * c, random_lengths=False)
+    mask = x.mask.at[:, -2:].set(False)
+    x = types.Sequence(jnp.where(mask[:, :, None], x.values, jnp.nan), mask)
+    l = combinators.HyperConnection.Config(
+        layers=[dense.Dense.Config(c)], num_streams=n, gating_init=1.0
+    ).make()
+    params = flax.core.meta.unbox(
+        l.init(jax.random.PRNGKey(0), x, training=False)['params']
+    )
+
+    def loss(params):
+      y = l.bind({'params': params}).layer(x, training=False)
+      return jnp.sum(jnp.where(y.mask[:, :, None], y.values, 0.0))
+
+    self.assertTrue(np.isfinite(loss(params)))
+    for g in jax.tree.leaves(jax.grad(loss)(params)):
+      self.assertTrue(np.all(np.isfinite(g)))
+
+  def test_invalid_configs(self):
+    x = test_utils.random_sequence(2, 5, 8)
+    with self.subTest('num_streams'):
+      with self.assertRaises(ValueError):
+        combinators.HyperConnection.Config(
+            layers=[simple.Identity.Config()], num_streams=0
+        )
+    with self.subTest('sinkhorn_iterations'):
+      with self.assertRaises(ValueError):
+        combinators.HyperConnection.Config(
+            layers=[simple.Identity.Config()], sinkhorn_iterations=0
+        )
+    with self.subTest('epsilon'):
+      with self.assertRaises(ValueError):
+        combinators.HyperConnection.Config(
+            layers=[simple.Identity.Config()], epsilon=-1.0
+        )
+      combinators.HyperConnection.Config(
+          layers=[simple.Identity.Config()], epsilon=0.0
+      )
+    with self.subTest('norm_epsilon'):
+      with self.assertRaises(ValueError):
+        combinators.HyperConnection.Config(
+            layers=[simple.Identity.Config()], norm_epsilon=0.0
+        )
+    with self.subTest('rank'):
+      l = combinators.HyperConnection.Config(
+          layers=[simple.Identity.Config()], num_streams=2
+      ).make()
+      with self.assertRaises(ValueError):
+        l.init(
+            jax.random.PRNGKey(0),
+            test_utils.random_sequence(2, 5, 2, 4),
+            training=False,
+        )
+    with self.subTest('output_latency'):
+      l = combinators.HyperConnection.Config(
+          layers=[dsp.Lookahead.Config(1, preserve_length_in_layer=True)],
+          num_streams=4,
+      ).make()
+      with self.assertRaises(ValueError):
+        l.init(jax.random.PRNGKey(0), x, training=False)
+    with self.subTest('share_scope_hashable'):
+      cfg = combinators.HyperConnection.Config(
+          layers=[simple.Identity.Config()], share_scope=[True]
+      )
+      hash(cfg)
+    with self.subTest('channels_not_divisible'):
+      l = combinators.HyperConnection.Config(
+          layers=[simple.Identity.Config()], num_streams=3
+      ).make()
+      with self.assertRaises(ValueError):
+        l.init(jax.random.PRNGKey(0), x, training=False)
+
+    with self.subTest('shape_changing_layer'):
+      l = combinators.HyperConnection.Config(
+          layers=[dense.Dense.Config(5)], num_streams=4
+      ).make()
+      with self.assertRaises(ValueError):
+        l.init(jax.random.PRNGKey(0), x, training=False)
+
+    with self.subTest('output_ratio'):
+      l = combinators.HyperConnection.Config(
+          layers=[
+              convolution.Conv1D.Config(
+                  filters=2, kernel_size=2, strides=2, padding='causal'
+              )
+          ],
+          num_streams=4,
+      ).make()
+      with self.assertRaises(ValueError):
+        l.init(jax.random.PRNGKey(0), x, training=False)
+
+  @parameterized.parameters(True, False)
+  def test_bfloat16(self, dynamic):
+    key = jax.random.PRNGKey(1234)
+    l = combinators.HyperConnection.Config(
+        layers=[dense.Dense.Config(4)],
+        num_streams=2,
+        dynamic=dynamic,
+        gating_init=1.0,
+    ).make()
+    x = test_utils.random_sequence(2, 5, 8, dtype=jnp.bfloat16)
+    l = self.init_and_bind_layer(key, l, x)
+    self.assertEqual(l.get_output_dtype(jnp.dtype(jnp.bfloat16)), jnp.bfloat16)
+    y = self.verify_contract(
+        l,
+        x,
+        training=False,
+        rtol=1e-2,
+        atol=1e-2,
+        grad_rtol=5e-2,
+        grad_atol=5e-2,
+    )
+    self.assertEqual(y.dtype, jnp.bfloat16)
+    # Mapping parameters stay float32 by default.
+    for p in jax.tree.leaves(l.variables['params']):
+      self.assertEqual(p.dtype, jnp.float32)
+
+  def test_param_dtype(self):
+    l = combinators.HyperConnection.Config(
+        layers=[simple.Identity.Config()],
+        num_streams=2,
+        dynamic=True,
+        param_dtype=jnp.dtype(jnp.bfloat16),
+    ).make()
+    x = test_utils.random_sequence(2, 5, 8)
+    params = flax.core.meta.unbox(
+        l.init(jax.random.PRNGKey(0), x, training=False)['params']
+    )
+    for p in jax.tree.leaves(params):
+      self.assertEqual(p.dtype, jnp.bfloat16)
+    y = l.bind({'params': params}).layer(x, training=False)
+    self.assertEqual(y.dtype, jnp.float32)
+
+  @parameterized.parameters(True, False)
+  def test_dynamic_params_receive_gradients_at_init(self, use_sinkhorn):
+    # gating_init != 0 lets the projection kernels learn from step 0.
+    l = combinators.HyperConnection.Config(
+        layers=[simple.Scale.Config(2.0)],
+        num_streams=4,
+        use_sinkhorn=use_sinkhorn,
+        dynamic=True,
+        kernel_init=nn.initializers.normal(0.5),
+    ).make()
+    x = test_utils.random_sequence(2, 5, 8, random_lengths=False)
+    params = flax.core.meta.unbox(
+        l.init(jax.random.PRNGKey(0), x, training=False)['params']
+    )
+
+    def loss(params):
+      y = l.bind({'params': params}).layer(x, training=False)
+      return jnp.sum(jnp.square(y.values))
+
+    grads = jax.grad(loss)(params)
+    for name in (
+        'bias_pre',
+        'bias_residual',
+        'bias_post',
+        'gating_pre',
+        'gating_post',
+        'gating_residual',
+    ):
+      self.assertGreater(jnp.max(jnp.abs(grads[name])), 0.0, name)
+    for name in ('kernel_pre', 'kernel_post', 'kernel_residual'):
+      self.assertGreater(jnp.max(jnp.abs(grads[name]['kernel'])), 0.0, name)
+
+  def test_mhc_init_is_mean_residual(self):
+    # At mHC init: a_m = 0.5 + eps, beta = 1, a_r = 1/n (uniform mixing).
+    n, c, eps = 4, 3, 1e-6
+    x = test_utils.random_sequence(2, 5, n * c)
+    l = combinators.HyperConnection.Config(
+        layers=[simple.Scale.Config(2.0)],
+        num_streams=n,
+        epsilon=eps,
+        dynamic=False,
+    ).make()
+    l = self.init_and_bind_layer(jax.random.PRNGKey(0), l, x)
+    y = l.layer(x, training=False)
+    h = x.values.reshape(2, 5, n, c)
+    mean = jnp.mean(h, axis=2, keepdims=True)
+    expected = mean + 2.0 * (0.5 + eps) * jnp.sum(h, axis=2, keepdims=True)
+    np.testing.assert_allclose(
+        y.values,
+        jnp.broadcast_to(expected, h.shape).reshape(2, 5, n * c),
+        rtol=1e-5,
+        atol=1e-5,
+    )
+
+  def test_single_stream(self):
+    # n=1 degenerates to a gated residual: y = h + beta * F(a_m * h).
+    x = test_utils.random_sequence(2, 5, 3)
+    for use_sinkhorn in (True, False):
+      l = combinators.HyperConnection.Config(
+          layers=[simple.Scale.Config(2.0)],
+          num_streams=1,
+          use_sinkhorn=use_sinkhorn,
+          epsilon=0.0,
+          dynamic=False,
+      ).make()
+      l = self.init_and_bind_layer(jax.random.PRNGKey(0), l, x)
+      y = l.layer(x, training=False)
+      a_m = 0.5 if use_sinkhorn else 1.0
+      np.testing.assert_allclose(
+          y.values, x.values + 2.0 * a_m * x.values, rtol=1e-6
+      )
+      self.verify_contract(l, x, training=False)
+
+  def test_sinkhorn_batched_and_low_precision(self):
+    logits = 3.0 * jax.random.normal(jax.random.PRNGKey(0), (2, 3, 4, 4))
+    for dtype in (jnp.float32, jnp.bfloat16):
+      # Peaked logits need more than 20 iterations to converge tightly.
+      m = combinators._sinkhorn_knopp(logits.astype(dtype), 200)
+      self.assertEqual(m.dtype, jnp.float32)
+      self.assertEqual(m.shape, logits.shape)
+      np.testing.assert_allclose(jnp.sum(m, -1), 1.0, atol=1e-4)
+      np.testing.assert_allclose(jnp.sum(m, -2), 1.0, atol=1e-4)
+      self.assertTrue(jnp.all(m > 0))
+    # More iterations monotonically reduce the doubly-stochastic violation.
+    errs = []
+    for iters in (1, 5, 20, 100):
+      m = combinators._sinkhorn_knopp(logits, iters)
+      errs.append(float(jnp.max(jnp.abs(jnp.sum(m, -1) - 1.0))))
+    self.assertEqual(errs, sorted(errs, reverse=True))
+
+  def test_receptive_field(self):
+    l = combinators.HyperConnection.Config(
+        layers=[
+            convolution.Conv1D.Config(
+                filters=4, kernel_size=3, strides=1, padding='causal'
+            ),
+        ],
+        num_streams=2,
+    ).make()
+    x = test_utils.random_sequence(2, 8, 8)
+    l = self.init_and_bind_layer(jax.random.PRNGKey(0), l, x)
+    self.assertEqual(l.receptive_field, (-2, 0))
+    self.assertEqual(l.input_latency, 0)
+    self.assertEqual(l.output_latency, 0)
+
+  def test_stateful_sublayer(self):
+    key = jax.random.PRNGKey(1234)
+    l = combinators.HyperConnection.Config(
+        layers=[recurrent.LSTM.Config(4)],
+        num_streams=2,
+        dynamic=True,
+        gating_init=1.0,
+    ).make()
+    x = test_utils.random_sequence(2, 7, 8)
+    l = self.init_and_bind_layer(key, l, x)
+    self.assertTrue(l.supports_step)
+    self.verify_contract(l, x, training=False, grad_atol=1e-4, grad_rtol=1e-4)
+
+  def test_inside_repeat(self):
+    key = jax.random.PRNGKey(1234)
+    l = combinators.Repeat.Config(
+        combinators.HyperConnection.Config(
+            layers=[dense.Dense.Config(4), simple.Tanh.Config()],
+            num_streams=2,
+            dynamic=True,
+            gating_init=1.0,
+        ),
+        num_repeats=3,
+    ).make()
+    x = test_utils.random_sequence(2, 5, 8)
+    l = self.init_and_bind_layer(key, l, x)
+    self.verify_contract(l, x, training=False, grad_atol=1e-4, grad_rtol=1e-4)
+
+  def test_share_scope(self):
+    l = combinators.HyperConnection.Config(
+        layers=[dense.Dense.Config(4, name='body')],
+        num_streams=2,
+        dynamic=True,
+        share_scope=True,
+        name='hc',
+    ).make()
+    x = test_utils.random_sequence(2, 5, 8)
+    params = flax.core.meta.unbox(
+        l.init(jax.random.PRNGKey(0), x, training=False)['params']
+    )
+    # The body's parameters live directly in the HyperConnection scope.
+    self.assertSameElements(
+        params.keys(),
+        [
+            'kernel',
+            'bias',
+            'bias_pre',
+            'bias_residual',
+            'bias_post',
+            'kernel_pre',
+            'kernel_post',
+            'kernel_residual',
+            'gating_pre',
+            'gating_post',
+            'gating_residual',
+        ],
+    )
+    l = self.init_and_bind_layer(jax.random.PRNGKey(0), l, x)
+    self.verify_contract(l, x, training=False)
+
+  def test_constants(self):
+    """HyperConnection passes constants to its sublayers."""
+    key = jax.random.PRNGKey(1234)
+    x = test_utils.random_sequence(2, 3, 8)
+    l = combinators.HyperConnection.Config(
+        [test_utils.AssertConstantsLayer.Config()], num_streams=2
+    ).make()
+    constants = {'test': jnp.zeros(())}
+    l = self.init_and_bind_layer(key, l, x, constants=constants)
+    with self.assertRaises(ValueError):
+      l.get_output_shape(x.channel_shape)
+    with self.assertRaises(ValueError):
+      l.get_initial_state(1, x.channel_spec, training=False)
+    state = l.get_initial_state(
+        2, x.channel_spec, training=False, constants=constants
+    )
+    with self.assertRaises(ValueError):
+      l.layer(x, training=True)
+    with self.assertRaises(ValueError):
+      l.step(x, state, training=True)
+    l.layer(x, training=True, constants=constants)
+    l.step(x, state, training=True, constants=constants)
 
 
 class BidirectionalTest(test_utils.SequenceLayerTest):
