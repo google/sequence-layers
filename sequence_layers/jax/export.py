@@ -124,9 +124,9 @@ def _get_shape(
     input_shape: types.ShapeLike, unknown_batch: bool, unknown_time: bool
 ) -> tuple[int | None, ...]:
   shape: list[int | None] = [*input_shape]
-  if unknown_batch:
+  if unknown_batch and len(shape) >= 1:
     shape[0] = None
-  if unknown_time:
+  if unknown_time and len(shape) >= 2:
     shape[1] = None
   return tuple(shape)
 

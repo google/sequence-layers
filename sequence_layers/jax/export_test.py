@@ -490,6 +490,122 @@ class ExportTest(test_utils.SequenceLayerTest):
     )
     self.assertIn('unknown_batch=False', sig.verbose_repr())
 
+  def test_prepare_flat_signature_scalar_leaves_and_channels(self):
+    self.assertEqual(export._get_shape((), True, True), ())
+    self.assertEqual(export._get_shape((2,), True, True), (None,))
+    self.assertEqual(export._get_shape((2, 4), True, True), (None, None))
+
+    layer = sl.SequenceDense.Config(features=2, num_steps=4).make()
+    x = sl.Sequence(jnp.ones((2, 1, 3)), jnp.ones((2, 1), dtype=bool))
+    vars_ = layer.init(jax.random.key(0), x, training=False)
+    s0 = layer.bind(vars_).get_initial_state(2, x.channel_spec, training=False)
+    x_scalar_ch = sl.Sequence(jnp.ones((2, 3)), jnp.ones((2, 3), dtype=bool))
+
+    sig = export.Signature(
+        fn=lambda p, x_sc, state, scale, idx: (x_sc, state, scale, idx),
+        input_kwargs={
+            'x_sc': x_scalar_ch,
+            'state': s0,
+            'scale': jnp.array(2.0, dtype=jnp.float32),
+            'idx': jnp.zeros((2,), dtype=jnp.int32),
+        },
+        unknown_batch=True,
+        unknown_time=True,
+    )
+    _, flat_sig, poly_shape = export.prepare_flat_signature(sig)
+    self.assertEqual(flat_sig['state'].shape.as_list(), [])
+    self.assertEqual(flat_sig['scale'].shape.as_list(), [])
+    self.assertEqual(flat_sig['idx'].shape.as_list(), [None])
+    self.assertEqual(flat_sig['x_sc/values'].shape.as_list(), [None, None])
+    self.assertEqual(flat_sig['x_sc/mask'].shape.as_list(), [None, None])
+    self.assertEqual(poly_shape['state'], '()')
+    self.assertEqual(poly_shape['scale'], '()')
+    self.assertEqual(poly_shape['idx'], '(a)')
+    self.assertEqual(poly_shape['x_sc/values'], '(a, b)')
+    self.assertEqual(poly_shape['x_sc/mask'], '(a, b)')
+
+  @parameterized.parameters(
+      (
+          sl.SequenceDense.Config(features=2, num_steps=4),
+          sl.ShapeDType((3,), jnp.float32),
+      ),
+      (
+          sl.MaskedDense.Config(features=2, num_steps=4),
+          sl.ShapeDType((3,), jnp.float32),
+      ),
+      (
+          sl.SequenceEmbedding.Config(
+              dimension=2, num_embeddings_per_step=5, num_steps=4
+          ),
+          sl.ShapeDType((), jnp.int32),
+      ),
+  )
+  def test_saved_model_unknown_batch_with_scalar_state(
+      self, config, channel_spec
+  ):
+    layer = config.make()
+    x_init = test_utils.random_sequence(
+        2, 1, *channel_spec.shape, dtype=channel_spec.dtype, low=0, high=5
+    )
+    params = layer.init(jax.random.key(0), x_init, training=False)
+    bound = layer.bind(params)
+    s0_trace = bound.get_initial_state(2, channel_spec, training=False)
+    scale_trace = jnp.array(2.0, dtype=jnp.float32)
+
+    def step_fn(p, x: sl.Sequence, state: sl.State, scale: jax.Array):
+      y, next_state = layer.clone().bind(p).step(x, state, training=False)
+      y = y.apply_values(lambda v: v * scale.astype(v.dtype)).mask_invalid()
+      return {'y': y, 'state': next_state}
+
+    step_inputs = {'x': x_init, 'state': s0_trace, 'scale': scale_trace}
+    step_outputs_spec = jax.eval_shape(step_fn, params, **step_inputs)
+
+    export_dir = tempfile.mkdtemp()
+    export.export_to_tf_saved_model(
+        params,
+        {
+            'step': export.Signature(
+                step_fn,
+                step_inputs,
+                unknown_batch=True,
+            ),
+        },
+        export_dir,
+    )
+    restored = tf.saved_model.load(export_dir)
+    runner = restored.signatures['step']
+
+    for batch_size in (1, 2, 4):
+      state = bound.get_initial_state(batch_size, channel_spec, training=False)
+      for _ in range(2):
+        x_step = test_utils.random_sequence(
+            batch_size,
+            1,
+            *channel_spec.shape,
+            dtype=channel_spec.dtype,
+            low=0,
+            high=5,
+        )
+        expected = step_fn(params, x_step, state, scale_trace)
+        flat_args = export._tree_to_flat_dict(
+            export._tree_to_tf_sequence(
+                {'x': x_step, 'state': state, 'scale': scale_trace}
+            )
+        )
+        tf_args = jax.tree.map(tf.convert_to_tensor, flat_args)
+        raw_out = runner(**tf_args)
+        np_out = jax.tree.map(lambda t: jnp.asarray(t.numpy()), raw_out)
+        actual = export._tree_from_tf_sequence(
+            export._result_dict_to_tree(
+                np_out, export._tree_to_tf_sequence(step_outputs_spec)
+            )
+        )
+        self.assertSequencesClose(
+            actual['y'], expected['y'], rtol=1e-6, atol=1e-6
+        )
+        chex.assert_trees_all_close(actual['state'], expected['state'])
+        state = actual['state']
+
 
 if __name__ == '__main__':
   test_utils.main()
