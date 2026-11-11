@@ -525,7 +525,37 @@ class BatchNormalization(types.PreservesType, types.StatelessPointwise):
         use_fast_variance=self.config.use_fast_variance,
         name=self.config.name,
     )
-    y = bn(x.values, use_running_average=not training, mask=x.expanded_mask())
+    use_running_average = not training or x.shape[1] == 0
+    is_updating_stats = not use_running_average and not self.is_initializing()
+    if is_updating_stats:
+      prev_mean = bn.get_variable('batch_stats', 'mean')
+      prev_var = bn.get_variable('batch_stats', 'var')
+    else:
+      prev_mean = None
+      prev_var = None
+
+    expanded_mask = x.expanded_mask()
+    has_valid = jnp.any(x.mask)
+    x_vals = x.values if use_running_average else x.mask_invalid().values
+    safe_mask = (
+        expanded_mask
+        if use_running_average
+        else jnp.where(has_valid, expanded_mask, True)
+    )
+    y = bn(x_vals, use_running_average=use_running_average, mask=safe_mask)
+    if prev_mean is not None and prev_var is not None:
+      bn.put_variable(
+          'batch_stats',
+          'mean',
+          jnp.where(
+              has_valid, bn.get_variable('batch_stats', 'mean'), prev_mean
+          ),
+      )
+      bn.put_variable(
+          'batch_stats',
+          'var',
+          jnp.where(has_valid, bn.get_variable('batch_stats', 'var'), prev_var),
+      )
     # Normalization leaves padded regions unmasked.
     return types.Sequence(y, x.mask)
 

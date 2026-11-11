@@ -1560,6 +1560,9 @@ def _online_softmax_weighted_sum_step(
   assert state.denominator.shape == (b, q, nqpk, nk, 1)
   assert state.max_so_far.shape == (b, q, nqpk, nk, 1)
 
+  if k == 0:
+    return state
+
   logits_chunk, any_valid = logits_fn(query_chunk, kv_chunk)
   if logits_chunk.shape != (b, q, nqpk, nk, k):
     raise ValueError(

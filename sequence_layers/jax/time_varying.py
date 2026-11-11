@@ -875,20 +875,26 @@ class MaskedDenseV2(types.SequenceLayer):
         inputs, *kernels, bias, dtype=self.config.compute_dtype, inexact=False
     )
 
-    outputs = []
-    for t in range(time_delta):
-      x_slice = inputs[:, : t + 1, :]
-      y_t = jnp.einsum(
-          'bti,tio->bo',
-          x_slice,
-          kernels[t],
-          precision=self.config.precision,
+    if time_delta == 0:
+      ret = jnp.zeros(
+          (x.shape[0], 0, self.config.features),
+          dtype=self.get_output_dtype(x.dtype),
       )
-      if bias is not None:
-        y_t = utils.bias_add(y_t, bias[t])
-      outputs.append(y_t)
+    else:
+      outputs = []
+      for t in range(time_delta):
+        x_slice = inputs[:, : t + 1, :]
+        y_t = jnp.einsum(
+            'bti,tio->bo',
+            x_slice,
+            kernels[t],
+            precision=self.config.precision,
+        )
+        if bias is not None:
+          y_t = utils.bias_add(y_t, bias[t])
+        outputs.append(y_t)
 
-    ret = jnp.stack(outputs, axis=1)
+      ret = jnp.stack(outputs, axis=1)
 
     if self.config.activation is not None:
       ret = self.config.activation(ret)

@@ -889,6 +889,14 @@ def _contract_dft_axis(
   return result
 
 
+def _safe_hypot(x: jax.Array, y: jax.Array) -> jax.Array:
+  """Computes `jnp.hypot(x, y)` with zero gradient at `(0, 0)`."""
+  is_zero = (x == 0) & (y == 0)
+  safe_x = jnp.where(is_zero, jnp.ones_like(x), x)
+  safe_y = jnp.where(is_zero, jnp.zeros_like(y), y)
+  return jnp.where(is_zero, jnp.zeros_like(x), jnp.hypot(safe_x, safe_y))
+
+
 class DFT(FFTBase):
   """Computes the Discrete Fourier Transform using matrix multiplication.
 
@@ -991,7 +999,7 @@ class DFT(FFTBase):
               v_real, imag_dft_matrix, axis, self.config.precision
           )
         if self.config.output_magnitude:
-          return jnp.hypot(result_real, result_imag)
+          return _safe_hypot(result_real, result_imag)
         return jax.lax.complex(result_real, result_imag)
 
       return a.apply_values_masked(dft_inner)
@@ -1085,7 +1093,7 @@ class RDFT(FFTBase):
             v_real, imag_dft_matrix, axis, self.config.precision
         )
         if self.config.output_magnitude:
-          return jnp.hypot(result_real, result_imag)
+          return _safe_hypot(result_real, result_imag)
         return jax.lax.complex(result_real, result_imag)
 
       return a.apply_values_masked(rdft_inner)

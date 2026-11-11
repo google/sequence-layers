@@ -2080,13 +2080,17 @@ class Conv1DTranspose(types.SequenceLayer):
     )
 
     values, bias = self._layer(x.values, explicit_padding)
-    mask = compute_conv_transpose_mask(
-        x.mask,
-        self.config.kernel_size,
-        self.config.strides,
-        self.config.dilation_rate,
-        self.config.padding,
-    )
+    if x.shape[1] == 0:
+      values = values[:, :0]
+      mask = jnp.zeros((x.shape[0], 0), dtype=types.MASK_DTYPE)
+    else:
+      mask = compute_conv_transpose_mask(
+          x.mask,
+          self.config.kernel_size,
+          self.config.strides,
+          self.config.dilation_rate,
+          self.config.padding,
+      )
 
     if bias is not None:
       values = utils.bias_add(values, bias)
@@ -2457,13 +2461,17 @@ class Conv2DTranspose(types.SequenceLayer):
     values, bias = self._layer(
         x.values, (explicit_time_padding, explicit_spatial_padding)
     )
-    mask = compute_conv_transpose_mask(
-        x.mask,
-        self._kernel_size[0],
-        self._strides[0],
-        self._dilation_rate[0],
-        self.config.time_padding,
-    )
+    if x.shape[1] == 0:
+      values = values[:, :0]
+      mask = jnp.zeros((x.shape[0], 0), dtype=types.MASK_DTYPE)
+    else:
+      mask = compute_conv_transpose_mask(
+          x.mask,
+          self._kernel_size[0],
+          self._strides[0],
+          self._dilation_rate[0],
+          self.config.time_padding,
+      )
 
     if bias is not None:
       values = utils.bias_add(values, bias)
@@ -2858,13 +2866,17 @@ class SincFilter1DTranspose(types.SequenceLayer):
         self.config.padding,
     )
     values = self._layer(x.values, explicit_padding)
-    mask = compute_conv_transpose_mask(
-        x.mask,
-        self.config.kernel_size,
-        self.config.strides,
-        1,
-        self.config.padding,
-    )
+    if x.shape[1] == 0:
+      values = values[:, :0]
+      mask = jnp.zeros((x.shape[0], 0), dtype=types.MASK_DTYPE)
+    else:
+      mask = compute_conv_transpose_mask(
+          x.mask,
+          self.config.kernel_size,
+          self.config.strides,
+          1,
+          self.config.padding,
+      )
     return types.Sequence(values, mask)
 
   @types.check_step
