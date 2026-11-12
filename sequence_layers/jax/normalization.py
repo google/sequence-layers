@@ -148,6 +148,7 @@ class L2Normalize(types.PreservesType, types.StatelessPointwise):
 
     axis: int | types.ShapeLike = -1
     epsilon: float = 1e-12
+    # An optional name for the layer.
     name: str | None = None
 
     def __post_init__(self):
@@ -205,13 +206,16 @@ class LayerNormalization(types.PreservesType, types.StatelessPointwise):
     use_scale: bool = True
     bias_init: nn.initializers.Initializer = nn.initializers.zeros_init()
     scale_init: nn.initializers.Initializer = nn.initializers.ones_init()
+    # Optional sharding for the layer's parameters.
     sharding: types.Sharding | None = None
     reductions_in_at_least_fp32: bool = True
+    # The dtype of the layer's parameters.
     param_dtype: types.DType = jnp.float32
     # If true, guards against "excess precision" introduced by XLA fusions in
     # the backward pass. Equivalent to --noxla_allow_excess_precision but only
     # for the input to this layer.
     guard_against_excess_precision: bool = False
+    # An optional name for the layer.
     name: str | None = None
 
     def __post_init__(self):
@@ -364,13 +368,16 @@ class RMSNormalization(types.PreservesType, types.StatelessPointwise):
     epsilon: float = 1e-6
     use_scale: bool = True
     scale_init: nn.initializers.Initializer = nn.initializers.ones_init()
+    # Optional sharding for the layer's parameters.
     sharding: types.Sharding | None = None
     reductions_in_at_least_fp32: bool = True
+    # The dtype of the layer's parameters.
     param_dtype: types.DType = jnp.float32
     # If true, guards against "excess precision" introduced by XLA fusions in
     # the backward pass. Equivalent to --noxla_allow_excess_precision but only
     # for the input to this layer.
     guard_against_excess_precision: bool = False
+    # An optional name for the layer.
     name: str | None = None
 
     def __post_init__(self):
@@ -458,13 +465,16 @@ class BatchNormalization(types.PreservesType, types.StatelessPointwise):
     use_scale: bool = True
     bias_init: nn.initializers.Initializer = nn.initializers.zeros_init()
     scale_init: nn.initializers.Initializer = nn.initializers.ones_init()
+    # Optional sharding for the layer's parameters.
     sharding: types.Sharding | None = None
     use_fast_variance: bool = True
+    # The dtype of the layer's parameters.
     param_dtype: types.DType = jnp.float32
     # If true, guards against "excess precision" introduced by XLA fusions in
     # the backward pass. Equivalent to --noxla_allow_excess_precision but only
     # for the input to this layer.
     guard_against_excess_precision: bool = False
+    # An optional name for the layer.
     name: str | None = None
 
     def make(self) -> 'BatchNormalization':
@@ -723,12 +733,15 @@ class GroupNormalization(types.PreservesType, types.StatelessPointwise):
     use_scale: bool = True
     bias_init: nn.initializers.Initializer = nn.initializers.zeros_init()
     scale_init: nn.initializers.Initializer = nn.initializers.ones_init()
+    # Optional sharding for the layer's parameters.
     sharding: types.Sharding | None = None
+    # The dtype of the layer's parameters.
     param_dtype: types.DType = jnp.float32
     # If true, guards against "excess precision" introduced by XLA fusions in
     # the backward pass. Equivalent to --noxla_allow_excess_precision but only
     # for the input to this layer.
     guard_against_excess_precision: bool = False
+    # An optional name for the layer.
     name: str | None = None
 
     def make(self) -> 'GroupNormalization':
@@ -1045,9 +1058,9 @@ class InstanceNormalization(types.PreservesType, types.StatelessPointwise):
     bias_init: nn.initializers.Initializer = nn.initializers.zeros_init()
     # Initializer for the scale parameter.
     scale_init: nn.initializers.Initializer = nn.initializers.ones_init()
-    # Optional sharding for scale and bias parameters.
+    # Optional sharding for the layer's parameters.
     sharding: types.Sharding | None = None
-    # Parameter dtype for scale and bias.
+    # The dtype of the layer's parameters.
     param_dtype: types.DType = jnp.float32
     # If true, guards against "excess precision" introduced by XLA fusions in
     # the backward pass. Equivalent to --noxla_allow_excess_precision but only
@@ -1335,9 +1348,12 @@ class L2WeightNormalization(WeightNormalization):
 
     epsilon: float = 1e-12
     scale_init: nn.initializers.Initializer = nn.initializers.ones_init()
+    # Optional sharding for the layer's parameters.
     sharding: types.Sharding | None = None
     reductions_in_at_least_fp32: bool = False
+    # The dtype of the layer's parameters.
     param_dtype: types.DType = jnp.float32
+    # An optional name for the layer.
     name: str | None = None
 
     def make(self) -> 'L2WeightNormalization':
@@ -1380,13 +1396,16 @@ class SpectralWeightNormalization(WeightNormalization):
     """Config for SpectralWeightNormalization."""
 
     n_power_iteration: int = 1
+    # Optional sharding for the layer's parameters.
     sharding: types.Sharding | None = None
     u_init: nn.initializers.Initializer = nn.initializers.normal()
     epsilon: float = 1e-12
     reductions_in_at_least_fp32: bool = False
+    # The dtype of the layer's parameters.
     param_dtype: types.DType = jnp.float32
     error_on_non_matrix: bool = False
     collection_name: str = 'batch_stats'
+    # An optional name for the layer.
     name: str | None = None
 
     def make(self) -> 'SpectralWeightNormalization':

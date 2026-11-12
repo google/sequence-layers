@@ -89,18 +89,24 @@ class LSTM(types.SequenceLayer):
     """Config for LSTM."""
 
     units: int
+    # The dtype of the layer's computations.
     compute_dtype: types.DType | None = None
+    # The dtype of the layer's parameters.
     param_dtype: types.DType = jnp.float32
+    # Precision config to use for numerical operations.
     precision: nn.linear.PrecisionLike = None
     activation: Callable[[jax.Array], jax.Array] = jax.nn.tanh
     recurrent_activation: Callable[[jax.Array], jax.Array] = jax.nn.sigmoid
     use_bias: bool = True
     kernel_init: nn.initializers.Initializer = nn.linear.default_kernel_init
+    # Optional sharding for the kernel.
     kernel_sharding: types.Sharding | None = None
     recurrent_kernel_init: nn.initializers.Initializer = orthogonal_init()
     recurrent_kernel_sharding: types.Sharding | None = None
     bias_init: nn.initializers.Initializer = unit_forget_bias
+    # Optional sharding for the bias.
     bias_sharding: types.Sharding | None = None
+    # An optional name for the layer.
     name: str | None = None
 
     def make(self) -> 'LSTM':
@@ -272,12 +278,12 @@ class GRU(types.SequenceLayer):
 
     # Positive integer dimensionality of the output space.
     units: int
-    # The dtype to use for layer compute. If None, promoted from inputs and
+    # The dtype of the layer's computations. If None, promoted from inputs and
     # parameters.
     compute_dtype: types.DType | None = None
-    # The dtype to use for layer parameters.
+    # The dtype of the layer's parameters.
     param_dtype: types.DType = jnp.float32
-    # Numerical precision of the matrix multiplications.
+    # Precision config to use for numerical operations.
     precision: nn.linear.PrecisionLike = None
     # Activation function to use for the candidate state.
     activation: Callable[[jax.Array], jax.Array] = jax.nn.tanh
@@ -290,7 +296,7 @@ class GRU(types.SequenceLayer):
     reset_after: bool = True
     # Initializer for the input kernel weights matrix.
     kernel_init: nn.initializers.Initializer = nn.linear.default_kernel_init
-    # Optional sharding for the input kernel weights matrix.
+    # Optional sharding for the kernel.
     kernel_sharding: types.Sharding | None = None
     # Initializer for the recurrent kernel weights matrix.
     recurrent_kernel_init: nn.initializers.Initializer = orthogonal_init()
@@ -298,7 +304,7 @@ class GRU(types.SequenceLayer):
     recurrent_kernel_sharding: types.Sharding | None = None
     # Initializer for the bias vector.
     bias_init: nn.initializers.Initializer = nn.initializers.zeros_init()
-    # Optional sharding for the bias vector.
+    # Optional sharding for the bias.
     bias_sharding: types.Sharding | None = None
     # An optional name for the layer.
     name: str | None = None
@@ -614,7 +620,9 @@ class RGLRU(types.SequenceLayer):
     # [num_heads, units // units_per_head] if only_real or [num_heads, units //
     # (2 * units_per_head)] if complex.
     gate_bias_sharding: types.Sharding | None = None
+    # The dtype of the layer's computations.
     compute_dtype: types.DType | None = None
+    # The dtype of the layer's parameters.
     param_dtype: types.DType = jnp.float32
     # An optional name for the layer.
     name: str | None = None
@@ -969,6 +977,7 @@ class CumulativeSumAcrossTime(
   class Config(types.SequenceLayerConfig):
     """Config for CumulativeSumAcrossTime."""
 
+    # An optional name for the layer.
     name: str | None = None
 
     def make(self) -> 'CumulativeSumAcrossTime':
@@ -1040,6 +1049,7 @@ class CumulativeAverageAcrossTime(
   class Config(types.SequenceLayerConfig):
     """Config for CumulativeAverageAcrossTime."""
 
+    # An optional name for the layer.
     name: str | None = None
 
     def make(self) -> 'CumulativeAverageAcrossTime':

@@ -38,13 +38,18 @@ class ShawRelativePositionEmbedding(common.RelativePositionEmbedding):
 
   @dataclasses.dataclass(frozen=True)
   class Config(common.RelativePositionEmbedding.Config):
+    """Config for ShawRelativePositionEmbedding."""
+
     max_backward: int
     max_forward: int
     num_heads: int
     units_per_head: int
     embedding_init: nn.initializers.Initializer = nn.linear.default_embed_init
+    # Optional sharding for the embedding table.
     embedding_sharding: types.Sharding | None = None
+    # The dtype of the layer's parameters.
     param_dtype: types.DType = jnp.float32
+    # The dtype of the layer's computations.
     compute_dtype: types.DType = jnp.float32
 
     def make(self) -> 'ShawRelativePositionEmbedding':

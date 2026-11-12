@@ -148,12 +148,12 @@ class DotProductSelfAttentionV2(types.Emitting):
     # heads. At initialization (or if per_dim_scale is false), queries are
     # scaled by 1/sqrt(units_per_head) or query_scale.
     per_dim_scale: bool = False
-    # Sharding configuration for the per_dim_scale factor.
+    # Optional sharding for the per_dim_scale factor.
     per_dim_scale_sharding: types.Sharding | None = None
     # A manual query scale to apply. If unset, queries are scaled by
     # 1/sqrt(units_per_head).
     query_scale: float | None = None
-    # Precision config to use for einsums.
+    # Precision config to use for numerical operations.
     precision: nn.linear.PrecisionLike = None
     # The dtype of the layer's computations.
     compute_dtype: types.DType | None = None

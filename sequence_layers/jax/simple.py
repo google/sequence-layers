@@ -170,6 +170,7 @@ class Scale(StatelessPointwiseBroadcasting):
     # to the dtype of the input, so the type of the input is preserved.
     # PEP 484 says to use complex when you mean any numeric type.
     scale: complex | np.ndarray | types.HashableArray
+    # An optional name for the layer.
     name: str | None = None
 
     def __post_init__(self):
@@ -209,12 +210,16 @@ class Affine(types.PreservesType, types.Stateless):
     use_bias: bool = True
     use_scale: bool = True
     shape: types.ShapeLike | None = None
+    # The dtype of the layer's parameters.
     param_dtype: types.DType = jnp.float32
     scale_init: nn.initializers.Initializer = nn.initializers.ones_init()
     bias_init: nn.initializers.Initializer = nn.initializers.zeros_init()
+    # Optional sharding for the scale.
     scale_sharding: types.Sharding | None = None
+    # Optional sharding for the bias.
     bias_sharding: types.Sharding | None = None
 
+    # An optional name for the layer.
     name: str | None = None
 
     def __post_init__(self):
@@ -297,6 +302,7 @@ class Add(StatelessPointwiseBroadcasting):
     # to the dtype of the input, so the type of the input is preserved.
     # PEP 484 says to use complex when you mean any numeric type.
     shift: complex | np.ndarray | types.HashableArray
+    # An optional name for the layer.
     name: str | None = None
 
     def __post_init__(self):
@@ -338,6 +344,7 @@ class Maximum(StatelessPointwiseBroadcasting):
     # to the dtype of the input, so the type of the input is preserved.
     # PEP 484 says to use complex when you mean any numeric type.
     maximum: complex | np.ndarray | types.HashableArray
+    # An optional name for the layer.
     name: str | None = None
 
     def __post_init__(self):
@@ -379,6 +386,7 @@ class Mod(StatelessPointwiseBroadcasting):
     # cast to the dtype of the input, so the type of the input is preserved.
     # PEP 484 says to use complex when you mean any numeric type.
     divisor: complex | np.ndarray | types.HashableArray
+    # An optional name for the layer.
     name: str | None = None
 
     def __post_init__(self):
@@ -422,6 +430,7 @@ class Minimum(StatelessPointwiseBroadcasting):
     # to the dtype of the input, so the type of the input is preserved.
     # PEP 484 says to use complex when you mean any numeric type.
     minimum: complex | np.ndarray | types.HashableArray
+    # An optional name for the layer.
     name: str | None = None
 
     def __post_init__(self):
@@ -463,6 +472,7 @@ class _ReduceChannels(
     # The axis or axes to reduce over. Negative axis values are supported.
     axis: int | TypingSequence[int] | None = -1
     keepdims: bool = False
+    # An optional name for the layer.
     name: str | None = None
 
     def __post_init__(self):
@@ -601,6 +611,7 @@ class Abs(types.StatelessPointwiseFunctor):
 
   @dataclasses.dataclass(frozen=True)
   class Config(types.SequenceLayerConfig):
+    # An optional name for the layer.
     name: str | None = None
 
     def make(self) -> 'Abs':
@@ -643,6 +654,7 @@ class Cast(types.StatelessPointwiseFunctor):
   @dataclasses.dataclass(frozen=True)
   class Config(types.SequenceLayerConfig):
     dtype: types.DType
+    # An optional name for the layer.
     name: str | None = None
 
     def make(self) -> 'Cast':
@@ -742,7 +754,7 @@ class GatedUnit(_BaseGatedUnit):
     feature_activation: Callable[[jax.Array], jax.Array] | None
     # Optional activation applied to the gate half of the split input.
     gate_activation: Callable[[jax.Array], jax.Array] | None
-    # Optional name for the layer.
+    # An optional name for the layer.
     name: str | None = None
     # If True, reshapes the trailing 2 * C channel dimension to (C, 2) and
     # splits interleaved (feature, gate) pairs along axis=-1 rather than
@@ -810,6 +822,7 @@ class GatedLinearUnit(_BaseGatedUnit):
 
   @dataclasses.dataclass(frozen=True)
   class Config(types.SequenceLayerConfig):
+    # An optional name for the layer.
     name: str | None = None
     in_at_least_fp32: bool = False
 
@@ -827,6 +840,7 @@ class GatedTanhUnit(_BaseGatedUnit):
 
   @dataclasses.dataclass(frozen=True)
   class Config(types.SequenceLayerConfig):
+    # An optional name for the layer.
     name: str | None = None
     in_at_least_fp32: bool = False
 
@@ -847,6 +861,7 @@ class GradientClipping(types.PreservesType, types.StatelessPointwise):
   @dataclasses.dataclass(frozen=True)
   class Config(types.SequenceLayerConfig):
     clip_value: float
+    # An optional name for the layer.
     name: str | None = None
 
     def make(self) -> 'GradientClipping':
@@ -900,6 +915,7 @@ class StopGradient(types.PreservesType, types.StatelessPointwiseFunctor):
 
   @dataclasses.dataclass(frozen=True)
   class Config(types.SequenceLayerConfig):
+    # An optional name for the layer.
     name: str | None = 'stop_gradient'
 
     def make(self) -> 'StopGradient':
@@ -923,6 +939,7 @@ class Identity(types.PreservesType, types.StatelessPointwise):
 
   @dataclasses.dataclass(frozen=True)
   class Config(types.SequenceLayerConfig):
+    # An optional name for the layer.
     name: str | None = None
 
     def make(self) -> 'Identity':
@@ -947,6 +964,7 @@ class ApplySharding(types.PreservesType, types.StatelessPointwise):
   class Config(types.SequenceLayerConfig):
     values_sharding: types.Sharding | None = None
     mask_sharding: types.Sharding | None = None
+    # An optional name for the layer.
     name: str | None = None
 
     def make(self) -> 'ApplySharding':
@@ -985,6 +1003,7 @@ class OptimizationBarrier(types.PreservesType, types.StatelessPointwise):
   @dataclasses.dataclass(frozen=True)
   class Config(types.SequenceLayerConfig):
     apply_to_mask: bool = False
+    # An optional name for the layer.
     name: str | None = None
 
     def make(self) -> 'OptimizationBarrier':
@@ -1172,6 +1191,7 @@ class CheckpointName(types.PreservesType, types.StatelessPointwiseFunctor):
   @dataclasses.dataclass(frozen=True)
   class Config(types.SequenceLayerConfig):
     checkpoint_name: str
+    # An optional name for the layer.
     name: str | None = None
 
     def make(self) -> 'CheckpointName':
@@ -1210,7 +1230,9 @@ class Snake(types.StatelessPointwiseFunctor):
     """Config for Snake."""
 
     separate_beta: bool
+    # The dtype of the layer's parameters.
     param_dtype: types.DType = jnp.float32
+    # An optional name for the layer.
     name: str | None = None
 
     def make(self) -> 'Snake':
@@ -1266,6 +1288,7 @@ class Tanh(types.PreservesType, types.StatelessPointwiseFunctor):
 
   @dataclasses.dataclass(frozen=True)
   class Config(types.SequenceLayerConfig):
+    # An optional name for the layer.
     name: str | None = None
     in_at_least_fp32: bool = False
 
@@ -1293,6 +1316,7 @@ class Relu(types.PreservesType, types.StatelessPointwiseFunctor):
 
   @dataclasses.dataclass(frozen=True)
   class Config(types.SequenceLayerConfig):
+    # An optional name for the layer.
     name: str | None = None
 
     def make(self) -> 'Relu':
@@ -1317,6 +1341,7 @@ class LeakyRelu(types.PreservesType, types.StatelessPointwiseFunctor):
   @dataclasses.dataclass(frozen=True)
   class Config(types.SequenceLayerConfig):
     negative_slope: complex = 0.01
+    # An optional name for the layer.
     name: str | None = None
 
     def make(self) -> 'LeakyRelu':
@@ -1344,7 +1369,9 @@ class PRelu(types.PreservesType, types.StatelessPointwiseFunctor):
   @dataclasses.dataclass(frozen=True)
   class Config(types.SequenceLayerConfig):
     negative_slope_init: float = 0.01
+    # The dtype of the layer's parameters.
     param_dtype: types.DType = jnp.float32
+    # An optional name for the layer.
     name: str | None = None
 
     def make(self) -> 'PRelu':
@@ -1384,6 +1411,7 @@ class Elu(types.PreservesType, types.StatelessPointwiseFunctor):
   @dataclasses.dataclass(frozen=True)
   class Config(types.SequenceLayerConfig):
     alpha: complex = 1.0
+    # An optional name for the layer.
     name: str | None = None
 
     def make(self) -> 'Elu':
@@ -1406,6 +1434,7 @@ class Exp(types.PreservesType, types.StatelessPointwiseFunctor):
 
   @dataclasses.dataclass(frozen=True)
   class Config(types.SequenceLayerConfig):
+    # An optional name for the layer.
     name: str | None = None
 
     def make(self) -> 'Exp':
@@ -1427,6 +1456,7 @@ class Log(types.PreservesType, types.StatelessPointwiseFunctor):
 
   @dataclasses.dataclass(frozen=True)
   class Config(types.SequenceLayerConfig):
+    # An optional name for the layer.
     name: str | None = None
 
     def make(self) -> 'Log':
@@ -1449,6 +1479,7 @@ class Power(types.StatelessPointwiseFunctor):
   @dataclasses.dataclass(frozen=True)
   class Config(types.SequenceLayerConfig):
     power: complex = 1.0
+    # An optional name for the layer.
     name: str | None = None
 
     def make(self) -> 'Power':
@@ -1487,6 +1518,7 @@ class Sigmoid(types.PreservesType, types.StatelessPointwiseFunctor):
 
   @dataclasses.dataclass(frozen=True)
   class Config(types.SequenceLayerConfig):
+    # An optional name for the layer.
     name: str | None = None
     in_at_least_fp32: bool = False
 
@@ -1510,6 +1542,7 @@ class Softplus(types.PreservesType, types.StatelessPointwiseFunctor):
 
   @dataclasses.dataclass(frozen=True)
   class Config(types.SequenceLayerConfig):
+    # An optional name for the layer.
     name: str | None = None
     in_at_least_fp32: bool = False
 
@@ -1536,6 +1569,7 @@ class Softmax(types.PreservesType, types.StatelessPointwiseFunctor):
   @dataclasses.dataclass(frozen=True)
   class Config(types.SequenceLayerConfig):
     axis: int = -1
+    # An optional name for the layer.
     name: str | None = None
     in_at_least_fp32: bool = False
 
@@ -1567,6 +1601,7 @@ class Swish(types.PreservesType, types.StatelessPointwiseFunctor):
 
   @dataclasses.dataclass(frozen=True)
   class Config(types.SequenceLayerConfig):
+    # An optional name for the layer.
     name: str | None = None
     in_at_least_fp32: bool = False
 
@@ -1595,6 +1630,7 @@ class Gelu(types.PreservesType, types.StatelessPointwiseFunctor):
   @dataclasses.dataclass(frozen=True)
   class Config(types.SequenceLayerConfig):
     approximate: bool = True
+    # An optional name for the layer.
     name: str | None = None
     in_at_least_fp32: bool = False
 
@@ -1635,6 +1671,7 @@ class Slice(types.PreservesType, types.Stateless):
     slices: TypingSequence[
         tuple[int | None, int | None, int | None] | int | None
     ]
+    # An optional name for the layer.
     name: str | None = None
 
     def __post_init__(self):
@@ -1722,6 +1759,7 @@ class Flatten(types.PreservesType, types.Stateless):
 
   @dataclasses.dataclass(frozen=True)
   class Config(types.SequenceLayerConfig):
+    # An optional name for the layer.
     name: str | None = None
 
     def make(self) -> 'Flatten':
@@ -1757,7 +1795,9 @@ class OneHot(types.Stateless):
   @dataclasses.dataclass(frozen=True)
   class Config(types.SequenceLayerConfig):
     depth: int
+    # The dtype of the layer's computations.
     compute_dtype: types.DType = jnp.float32
+    # An optional name for the layer.
     name: str | None = None
 
     def make(self) -> 'OneHot':
@@ -1823,15 +1863,15 @@ class Embedding(types.Stateless):
     # The number of embeddings in the embedding table. Inputs are expected to be
     # in the range [0, num_embeddings).
     num_embeddings: int
-    # The dtype of the embeddings output by the layer.
+    # The dtype of the layer's computations (i.e. the output embeddings).
     compute_dtype: types.DType | None = None
-    # The dtype to use for layer parameters.
+    # The dtype of the layer's parameters.
     param_dtype: types.DType = jnp.float32
     # By default, initialize embeddings to have a norm of 1.
     embedding_init: nn.initializers.Initializer = nn.linear.default_embed_init
     # Optional sharding for the embedding table.
     embedding_sharding: types.Sharding | None = None
-    # Optional name for the layer.
+    # An optional name for the layer.
     name: str | None = None
     embedding_param_name: str = 'embedding'
     projectable: bool = True
@@ -1957,11 +1997,13 @@ class EmbeddingTranspose(types.Stateless):
     # Optional sharding for the bias.
     bias_sharding: types.Sharding = None
 
-    # The dtype for layer compute; if set, overrides embedding's dtype.
+    # The dtype of the layer's computations. If set, overrides embedding's
+    # compute_dtype.
     compute_dtype: types.DType | None = None
-    # The dtype for layer parameters; if set, overrides embedding's param_dtype.
+    # The dtype of the layer's parameters. If set, overrides embedding's
+    # param_dtype.
     param_dtype: types.DType | None = None
-    # Optional name for the layer.
+    # An optional name for the layer.
     name: str | None = None
 
     @override
@@ -2363,6 +2405,7 @@ class SwapAxes(_BaseTranspose):
   class Config(types.SequenceLayerConfig):
     axis1: int
     axis2: int
+    # An optional name for the layer.
     name: str | None = None
 
     def make(self) -> 'SwapAxes':
@@ -2402,6 +2445,7 @@ class MoveAxis(_BaseTranspose):
 
     source: int | TypingSequence[int]
     destination: int | TypingSequence[int]
+    # An optional name for the layer.
     name: str | None = None
 
     def __post_init__(self):
@@ -2453,6 +2497,7 @@ class Emit(types.PreservesType, types.PreservesShape, types.StatelessEmitting):
 
   @dataclasses.dataclass(frozen=True)
   class Config(types.SequenceLayerConfig):
+    # An optional name for the layer.
     name: str | None = None
 
     def make(self) -> 'Emit':
@@ -2479,6 +2524,7 @@ class NamedEmit(
   @dataclasses.dataclass(frozen=True)
   class Config(types.SequenceLayerConfig):
     emit_name: str
+    # An optional name for the layer.
     name: str | None = None
 
     def make(self) -> 'NamedEmit':
@@ -2505,6 +2551,7 @@ class Dropout(types.PreservesType, types.StatelessPointwise):
     rate: float = 0.0
     broadcast_dims: TypingSequence[int] = ()
     rng_collection: str = 'dropout'
+    # An optional name for the layer.
     name: str | None = None
 
     def make(self) -> 'Dropout':
@@ -2693,6 +2740,7 @@ class Downsample1D(types.PreservesType, types.PreservesShape, types.Stateless):
     """Configuration for Downsample1D."""
 
     rate: int
+    # An optional name for the layer.
     name: str | None = None
 
     def make(self) -> 'Downsample1D':
@@ -2731,6 +2779,7 @@ class Upsample1D(types.PreservesType, types.PreservesShape, types.Stateless):
     """Configuration for Upsample1D."""
 
     rate: int
+    # An optional name for the layer.
     name: str | None = None
 
     def make(self) -> 'Upsample1D':
@@ -2770,6 +2819,7 @@ class Upsample2D(types.PreservesType, types.Stateless):
     """Configuration for Upsample2D."""
 
     rate: int | TypingSequence[int]
+    # An optional name for the layer.
     name: str | None = None
 
     def __post_init__(self):
@@ -2833,6 +2883,7 @@ class MaskInvalid(types.PreservesType, types.StatelessPointwise):
 
   @dataclasses.dataclass(frozen=True)
   class Config(types.SequenceLayerConfig):
+    # An optional name for the layer.
     name: str | None = None
 
     def make(self) -> 'MaskInvalid':
@@ -2969,6 +3020,7 @@ class Argmax(types.Stateless):
 
   @dataclasses.dataclass(frozen=True)
   class Config(types.SequenceLayerConfig):
+    # An optional name for the layer.
     name: str | None = None
 
     def make(self) -> 'Argmax':
@@ -3016,7 +3068,7 @@ class EinopsRearrange(types.PreservesType, types.Stateless):
     pattern: str
     # A dictionary of additional length specifications for dimensions.
     axes_lengths: Mapping[str, int] | None = None
-    # Optional name of this layer.
+    # An optional name for the layer.
     name: str | None = None
 
     def __post_init__(self):
@@ -3089,7 +3141,7 @@ class GlobalEinopsRearrange(types.PreservesType, types.Stateless):
     # invalid steps. If ceil mode is True, then Then the last frame is valid if
     # it contains at least one valid value.
     ceil_mode: bool = False
-    # Optional name of this layer.
+    # An optional name for the layer.
     name: str | None = None
 
     def __post_init__(self):
@@ -3186,6 +3238,7 @@ class Squeeze(types.PreservesType, types.Stateless):
 
     axis: int | TypingSequence[int] | None = None
 
+    # An optional name for the layer.
     name: str | None = None
 
     def make(self) -> 'Squeeze':

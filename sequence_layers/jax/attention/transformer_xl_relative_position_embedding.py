@@ -43,8 +43,12 @@ class TransformerXLRelativePositionEmbedding(common.RelativePositionEmbedding):
     u_sharding: types.Sharding | None = None
     v_sharding: types.Sharding | None = None
     pos_proj_sharding: types.Sharding | None = None
+    # The dtype of the layer's parameters.
     param_dtype: types.DType = jnp.float32
+    # Optional callable that returns a jnp.einsum-compatible function to use
+    # instead of jnp.einsum. For example, to enable quantization aware training.
     einsum_factory: types.EinsumFactoryT | None = None
+    # Optional quantization provider for quantization aware training.
     quantization_provider: types.QuantizationProviderT | None = None
 
     def make(self) -> 'TransformerXLRelativePositionEmbedding':

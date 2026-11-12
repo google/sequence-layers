@@ -47,11 +47,11 @@ class Dense(types.Stateless, utils.EinsumCommon):
     use_bias: bool = True
     # An optional activation to apply after the dense layer.
     activation: Callable[[jax.Array], jax.Array] | None = None
-    # The dtype to use for layer compute.
+    # The dtype of the layer's computations.
     compute_dtype: types.DType | None = None
-    # The dtype to use for layer parameters.
+    # The dtype of the layer's parameters.
     param_dtype: types.DType = jnp.float32
-    # An optional precision to use for the einsum.
+    # Precision config to use for numerical operations.
     precision: nn.linear.PrecisionLike = None
     # Initializer for the kernel.
     kernel_init: nn.initializers.Initializer = nn.linear.default_kernel_init
@@ -67,9 +67,10 @@ class Dense(types.Stateless, utils.EinsumCommon):
     # Optional callable that returns a jnp.einsum-compatible function to use
     # instead of jnp.einsum. For example, to enable quantization aware training.
     einsum_factory: types.EinsumFactoryT | None = None
-    # Optional name for the layer.
+    # An optional name for the layer.
     name: str | None = None
     projectable: bool = True
+    # Optional quantization provider for quantization aware training.
     quantization_provider: types.QuantizationProviderT | None = None
 
     def make(self) -> 'Dense':
@@ -163,11 +164,11 @@ class DenseShaped(types.Stateless, utils.EinsumCommon):
     use_bias: bool = True
     # An optional activation to apply after the dense layer.
     activation: Callable[[jax.Array], jax.Array] | None = None
-    # The dtype to use for layer compute.
+    # The dtype of the layer's computations.
     compute_dtype: types.DType | None = None
-    # The dtype to use for layer parameters.
+    # The dtype of the layer's parameters.
     param_dtype: types.DType = jnp.float32
-    # An optional precision to use for the einsum.
+    # Precision config to use for numerical operations.
     precision: nn.linear.PrecisionLike = None
     # Initializer for the kernel.
     kernel_init: nn.initializers.Initializer = nn.linear.default_kernel_init
@@ -178,12 +179,13 @@ class DenseShaped(types.Stateless, utils.EinsumCommon):
     bias_init: nn.initializers.Initializer = nn.initializers.zeros_init()
     # Optional sharding for the bias.
     bias_sharding: types.Sharding | None = None
-    # Optional name for the layer.
+    # An optional name for the layer.
     name: str | None = None
     projectable: bool = True
     # Optional callable that returns a jnp.einsum-compatible function to use
     # instead of jnp.einsum. For example, to enable quantization aware training.
     einsum_factory: types.EinsumFactoryT | None = None
+    # Optional quantization provider for quantization aware training.
     quantization_provider: types.QuantizationProviderT | None = None
 
     def __post_init__(self):
@@ -320,11 +322,11 @@ class EinsumDense(types.Stateless, utils.EinsumCommon):
 
     # An optional activation to apply after the dense layer.
     activation: Callable[[jax.Array], jax.Array] | None = None
-    # The dtype to use for layer compute.
+    # The dtype of the layer's computations.
     compute_dtype: types.DType | None = None
-    # The dtype to use for layer parameters.
+    # The dtype of the layer's parameters.
     param_dtype: types.DType = jnp.float32
-    # An optional precision to use for the einsum.
+    # Precision config to use for numerical operations.
     precision: nn.linear.PrecisionLike = None
     # Initializer for the kernel.
     kernel_init: nn.initializers.Initializer = nn.linear.default_kernel_init
@@ -335,11 +337,12 @@ class EinsumDense(types.Stateless, utils.EinsumCommon):
     bias_init: nn.initializers.Initializer = nn.initializers.zeros_init()
     # Optional sharding for the bias.
     bias_sharding: types.Sharding | None = None
-    # Optional name for the layer.
+    # An optional name for the layer.
     name: str | None = None
     # Optional callable that returns a jnp.einsum-compatible function to use
     # instead of jnp.einsum. For example, to enable quantization aware training.
     einsum_factory: types.EinsumFactoryT | None = None
+    # Optional quantization provider for quantization aware training.
     quantization_provider: types.QuantizationProviderT | None = None
 
     def __post_init__(self):

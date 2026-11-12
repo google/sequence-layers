@@ -340,6 +340,7 @@ class Serial(SerialCombinatorMixin, types.Emitting):
     # child layers have conflicting parameter names, a flax.errors.NameInUsError
     # is thrown. No parameter sharing will occur.
     share_scope: bool | TypingSequence[bool] = False
+    # An optional name for the layer.
     name: str | None = None
 
     def __post_init__(self):
@@ -407,6 +408,7 @@ class Parallel(types.Emitting):
     # child layers have conflicting parameter names, a flax.errors.NameInUsError
     # is thrown. No parameter sharing will occur.
     share_scope: bool | TypingSequence[bool] = False
+    # An optional name for the layer.
     name: str | None = None
 
     def __post_init__(self):
@@ -645,6 +647,7 @@ class ParallelChannels(WrapperMixin, types.SequenceLayer):
     child_layer: types.SequenceLayerConfig
     num_groups: int
     combination: utils.CombinationMode = utils.CombinationMode.STACK
+    # An optional name for the layer.
     name: str | None = None
 
     def make(self) -> types.SequenceLayer:
@@ -826,6 +829,7 @@ class Residual(SerialCombinatorMixin, types.Emitting):
     # tree. If child layers have conflicting parameter names, a
     # flax.errors.NameInUsError is thrown. No parameter sharing will occur.
     share_scope: bool | TypingSequence[bool] = False
+    # An optional name for the layer.
     name: str | None = None
 
     def __post_init__(self):
@@ -1171,15 +1175,17 @@ class HyperConnection(SerialCombinatorMixin, types.Emitting):
     # Initializer of the dynamic projections. Defaults to LeCun normal for
     # mHC and zeros for HC (Algorithm 2 of arXiv:2409.19606).
     kernel_init: nn.initializers.Initializer | None = None
-    # Optional sharding of the dynamic projection kernels.
+    # Optional sharding for the kernel. Applies to the dynamic projection
+    # kernels.
     kernel_sharding: types.Sharding | None = None
     # Whether the dynamic projection kernels are projectable by optimizers.
     projectable: bool = True
-    # Precision of the dynamic projections and the stream mixing.
+    # Precision config to use for numerical operations.
     precision: nn.linear.PrecisionLike = None
-    # The dtype of the mapping parameters.
+    # The dtype of the layer's parameters.
     param_dtype: types.DType = jnp.float32
     share_scope: bool | TypingSequence[bool] = False
+    # An optional name for the layer.
     name: str | None = None
 
     def __post_init__(self):
@@ -2170,6 +2176,7 @@ class CheckpointGradient(WrapperMixin, types.Emitting):
     # Whether to share the scope of the wrapped layer. This is useful to avoid
     # representing the CheckpointGradient layer in the parameter tree.
     share_scope: bool = False
+    # An optional name for the layer.
     name: str | None = None
 
     def make(self) -> 'CheckpointGradient':
@@ -2523,6 +2530,7 @@ class Blockwise(WrapperMixin, types.SequenceLayer):
 
     child_layer: types.SequenceLayerConfig
     block_size: int
+    # An optional name for the layer.
     name: str | None = None
 
     def make(self) -> 'Blockwise':

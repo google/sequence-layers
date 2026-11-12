@@ -521,6 +521,7 @@ class MinPooling1D(Pooling1DMixin, BaseMinPooling):
     strides: int = 1
     dilation_rate: int = 1
     padding: types.PaddingModeString = types.PaddingMode.VALID.value
+    # An optional name for the layer.
     name: str | None = None
 
     def __post_init__(self):
@@ -543,6 +544,7 @@ class MaxPooling1D(Pooling1DMixin, BaseMaxPooling):
     strides: int = 1
     dilation_rate: int = 1
     padding: types.PaddingModeString = types.PaddingMode.VALID.value
+    # An optional name for the layer.
     name: str | None = None
 
     def __post_init__(self):
@@ -568,6 +570,7 @@ class AveragePooling1D(Pooling1DMixin, BaseAveragePooling):
     # If true, divide by the number of valid items (i.e., sum of the mask)
     # instead of the pool size.
     masked_average: bool = False
+    # An optional name for the layer.
     name: str | None = None
 
     def __post_init__(self):
@@ -598,6 +601,7 @@ class MinPooling2D(Pooling2DMixin, BaseMinPooling):
     spatial_padding: types.PaddingModeString | tuple[int, int] = (
         types.PaddingMode.SAME.value
     )
+    # An optional name for the layer.
     name: str | None = None
 
     def __post_init__(self):
@@ -651,6 +655,7 @@ class MaxPooling2D(Pooling2DMixin, BaseMaxPooling):
     spatial_padding: types.PaddingModeString | tuple[int, int] = (
         types.PaddingMode.SAME.value
     )
+    # An optional name for the layer.
     name: str | None = None
 
     def __post_init__(self):
@@ -708,6 +713,7 @@ class AveragePooling2D(Pooling2DMixin, BaseAveragePooling):
     # If true, divide by the number of valid items (i.e., sum of the expanded
     # mask), instead of the overall pool size.
     masked_average: bool = False
+    # An optional name for the layer.
     name: str | None = None
 
     def __post_init__(self):
@@ -762,6 +768,7 @@ class MinPooling3D(Pooling3DMixin, BaseMinPooling):
         types.PaddingModeString | tuple[int, int],
         types.PaddingModeString | tuple[int, int],
     ] = (types.PaddingMode.SAME.value, types.PaddingMode.SAME.value)
+    # An optional name for the layer.
     name: str | None = None
 
     def __post_init__(self):
@@ -817,6 +824,7 @@ class MaxPooling3D(Pooling3DMixin, BaseMaxPooling):
         types.PaddingModeString | tuple[int, int],
         types.PaddingModeString | tuple[int, int],
     ] = (types.PaddingMode.SAME.value, types.PaddingMode.SAME.value)
+    # An optional name for the layer.
     name: str | None = None
 
     def __post_init__(self):
@@ -876,6 +884,7 @@ class AveragePooling3D(Pooling3DMixin, BaseAveragePooling):
     # If true, divide by the number of valid items (i.e., sum of the expanded
     # mask), instead of the overall pool size.
     masked_average: bool = False
+    # An optional name for the layer.
     name: str | None = None
 
     def __post_init__(self):

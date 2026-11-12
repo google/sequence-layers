@@ -46,7 +46,7 @@ class GmmAttention(types.PreservesType, types.Emitting):
     # Whether to restrict the mean of each mixture component to
     # monotonically increase over time.
     monotonic: bool
-    # Precision config to use for einsums.
+    # Precision config to use for numerical operations.
     precision: nn.linear.PrecisionLike = None
     # Kernel initializer for the hidden layer.
     hidden_kernel_init: nn.initializers.Initializer = (
@@ -72,7 +72,7 @@ class GmmAttention(types.PreservesType, types.Emitting):
     init_scale_bias: float = 0.0
     # Maximum offset.
     max_offset: float = -1.0
-    # Name of the layer.
+    # An optional name for the layer.
     name: str | None = None
 
     # TODO(b/330395665): compute and param dtype.

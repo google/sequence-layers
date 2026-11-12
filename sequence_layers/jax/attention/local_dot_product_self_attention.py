@@ -89,12 +89,12 @@ class LocalDotProductSelfAttention(types.Emitting):
     # heads. At initialization (or if per_dim_key_scale is false), keys are
     # not scaled.
     per_dim_key_scale: bool = False
-    # Sharding configuration for the per_dim_scale factor.
+    # Optional sharding for the per_dim_scale factor.
     per_dim_scale_sharding: types.Sharding | None = None
     # A manual query scale to apply. If unset, queries are scaled by
     # 1/sqrt(units_per_head).
     query_scale: float | None = None
-    # Precision config to use for all operations.
+    # Precision config to use for numerical operations.
     precision: nn.linear.PrecisionLike = None
     # Outputs all-zeros context vectors for queries which have nothing to attend
     # to (i.e. all possible keys are masked).
@@ -110,6 +110,7 @@ class LocalDotProductSelfAttention(types.Emitting):
     sink_embeddings_init: nn.initializers.Initializer = (
         nn.linear.default_embed_init
     )
+    # Optional sharding for the sink embeddings.
     sink_embeddings_sharding: types.Sharding | None = None
     # If True, use a learned scalar per attention head as an extra "sink" logit
     # for softmax.

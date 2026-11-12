@@ -56,11 +56,11 @@ class StyleToken(sl.Stateless):
     )
     # Initializer for the style token keys.
     style_token_keys_init: nn.initializers.Initializer | None = None
-    # The dtype to use for layer compute.
+    # The dtype of the layer's computations.
     compute_dtype: sl.DType | None = None
-    # The dtype to use for layer parameters.
+    # The dtype of the layer's parameters.
     param_dtype: sl.DType = jnp.float32
-    # An optional precision to use for the einsum.
+    # Precision config to use for numerical operations.
     precision: nn.linear.PrecisionLike = None
     # An optional name for the layer.
     name: str | None = None

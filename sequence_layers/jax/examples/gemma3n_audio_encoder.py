@@ -90,9 +90,10 @@ class Gemma3nAudioEncoderConfig(sl.SequenceLayerConfig):
   # this network. It's used to insert appropriate delays in the strided
   # convolutions so that stepwise execution matches layerwise execution.
   input_latency: int = 0
-  # Default to regular dtype promotion rules based on inputs and parameters.
+  # The dtype of the layer's computations. Defaults to regular dtype
+  # promotion rules based on inputs and parameters.
   compute_dtype: sl.DType | None = None
-  # By default store all model weights as float32.
+  # The dtype of the layer's parameters.
   param_dtype: sl.DType = jnp.float32
 
   # Only available to be changed for testing.
@@ -101,6 +102,7 @@ class Gemma3nAudioEncoderConfig(sl.SequenceLayerConfig):
   ffn_residual_weight: float = 0.5
   atten_num_heads: int = 8
   atten_left_context: int = 13
+  # An optional name for the layer.
   name: str | None = None
 
   # Optional quantization

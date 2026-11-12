@@ -44,7 +44,9 @@ class T5RelativePositionEmbedding(common.RelativePositionEmbedding):
     max_distance: int = 128
     bias_matrix_init: nn.initializers.Initializer = nn.linear.default_embed_init
     bias_matrix_sharding: types.Sharding | None = None
+    # The dtype of the layer's parameters.
     param_dtype: types.DType = jnp.float32
+    # The dtype of the layer's computations.
     compute_dtype: types.DType | None = None
 
     def make(self) -> 'T5RelativePositionEmbedding':

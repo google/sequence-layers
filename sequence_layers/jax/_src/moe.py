@@ -1199,7 +1199,7 @@ class MixtureOfExperts(_MoEBase):
     # Optional SPMD mesh axis name along which the leading `num_experts`
     # dimension (axis 0) of partitioned expert parameters is sharded.
     expert_mesh_axis: str | None = None
-    # Optional name for the layer.
+    # An optional name for the layer.
     name: str | None = None
 
     def __post_init__(self):
@@ -1932,15 +1932,14 @@ class MixtureOfExpertsMLP(_MoEBase):
     # Whether to add per-expert learnable `'bias'` vectors under `dense1_name`
     # and `dense2_name`.
     use_bias: bool = False
-    # Optional floating-point dtype for routed MLP activations and `ragged_dot`
-    # preferred element type. If `None`, promotes input and `param_dtype`.
-    # Router softmax and final expert accumulation always run in at least
-    # `float32` before casting to the output dtype.
+    # The dtype of the layer's computations. Controls routed MLP activations
+    # and `ragged_dot` preferred element type; if `None`, promotes input and
+    # `param_dtype`. Router softmax and final expert accumulation always run in
+    # at least `float32` before casting to the output dtype.
     compute_dtype: types.DType | None = None
-    # Dtype in which stacked expert kernel and bias parameters are initialized
-    # and stored.
+    # The dtype of the layer's parameters.
     param_dtype: types.DType = jnp.float32
-    # Optional XLA matmul precision (`nn.linear.PrecisionLike`) forwarded to
+    # Precision config to use for numerical operations. Forwarded to
     # `jax.lax.ragged_dot` for both `dense1` and `dense2` matmuls.
     precision: nn.linear.PrecisionLike = None
     # 2D `nn.initializers.Initializer` for `params[dense1_name]['kernel']`,
@@ -1998,7 +1997,7 @@ class MixtureOfExpertsMLP(_MoEBase):
     # Parameter scope name for the second expert linear projection
     # (`{'kernel', 'bias'}`).
     dense2_name: str = 'dense2'
-    # Optional name for the layer.
+    # An optional name for the layer.
     name: str | None = None
 
     def __post_init__(self):
@@ -2332,7 +2331,7 @@ class DenseMixtureOfExperts(_MoEBase):
     # Name of the Flax RNG stream used to sample multiplicative router
     # `jitter_noise` when `training=True` and `jitter_noise > 0`.
     rng_collection: str = 'dropout'
-    # Optional name for the layer.
+    # An optional name for the layer.
     name: str | None = None
 
     def __post_init__(self):

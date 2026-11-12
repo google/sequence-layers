@@ -182,6 +182,7 @@ class QueryKeyValueProjectionConfig(dataclass_repr.DataclassReprMixin):
   # instead of jnp.einsum for the query, key and value projections.
   # For example, to enable quantization aware training.
   einsum_factory: types.EinsumFactoryT | None = None
+  # Optional quantization provider for quantization aware training.
   quantization_provider: types.QuantizationProviderT | None = None
 
   def make(
@@ -327,6 +328,7 @@ class CombinedQueryKeyValueProjection(QueryKeyValueProjectionConfig):
   # Bias initializer and sharding for the combined query/key/value projection.
   # The variable shape is [3, num_heads, units_per_head].
   bias_init: nn.initializers.Initializer = nn.initializers.zeros_init()
+  # Optional sharding for the bias.
   bias_sharding: types.Sharding | None = None
 
   # If true, share the key and value projection matrices.
@@ -478,6 +480,7 @@ class SeparateQueryKeyValueProjection(QueryKeyValueProjectionConfig):
   # Bias initializer and sharding for the separate query/key/value projections.
   # The variable shape is [num_heads or num_kv_heads, units_per_head].
   bias_init: nn.initializers.Initializer = nn.initializers.zeros_init()
+  # Optional sharding for the bias.
   bias_sharding: types.Sharding | None = None
 
   def make(

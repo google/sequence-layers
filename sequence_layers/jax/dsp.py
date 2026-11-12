@@ -715,6 +715,7 @@ class FFT(types.PreservesType, FFTBase):
     fft_length: int | None = None
     axis: int = -1
     padding: FFTPaddingString = _DEFAULT_FFT_PADDING
+    # An optional name for the layer.
     name: str | None = None
 
     def make(self) -> 'FFT':
@@ -757,6 +758,7 @@ class IFFT(types.PreservesType, FFTBase):
     frame_length: int | None = None
     axis: int = -1
     padding: FFTPaddingString = _DEFAULT_FFT_PADDING
+    # An optional name for the layer.
     name: str | None = None
 
     def make(self) -> 'IFFT':
@@ -798,6 +800,7 @@ class RFFT(FFTBase):
     fft_length: int | None = None
     axis: int = -1
     padding: FFTPaddingString = _DEFAULT_FFT_PADDING
+    # An optional name for the layer.
     name: str | None = None
 
     def make(self) -> 'RFFT':
@@ -918,7 +921,7 @@ class DFT(FFTBase):
     padding: FFTPaddingString = _DEFAULT_FFT_PADDING
     # If true, outputs the magnitude spectrum instead of complex values.
     output_magnitude: bool = False
-    # Numerical precision for the DFT matrix multiplication.
+    # Precision config to use for numerical operations.
     precision: nn.linear.PrecisionLike = None
     # An optional name for the layer.
     name: str | None = None
@@ -1028,7 +1031,7 @@ class RDFT(FFTBase):
     padding: FFTPaddingString = _DEFAULT_FFT_PADDING
     # If true, outputs the magnitude of the RDFT instead of complex values.
     output_magnitude: bool = False
-    # Numerical precision for the DFT matrix multiplication.
+    # Precision config to use for numerical operations.
     precision: nn.linear.PrecisionLike = None
     # An optional name for the layer.
     name: str | None = None
@@ -1110,6 +1113,7 @@ class IRFFT(FFTBase):
     frame_length: int | None = None
     axis: int = -1
     padding: FFTPaddingString = _DEFAULT_FFT_PADDING
+    # An optional name for the layer.
     name: str | None = None
 
     def make(self) -> 'IRFFT':
@@ -1936,7 +1940,7 @@ class Window(types.PreservesShape, types.PreservesType, types.Stateless):
     axis: int
     # The window function to use.
     window_fn: Callable[..., jax.Array | np.ndarray] | None = signal.hann_window
-    # Optional name for this layer.
+    # An optional name for the layer.
     name: str | None = None
 
     def make(self) -> 'Window':

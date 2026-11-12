@@ -827,14 +827,21 @@ class Conv1D(BaseConv):
 
     use_weight_norm: bool = False
     activation: Callable[[jax.Array], jax.Array] | None = None
+    # The dtype of the layer's computations.
     compute_dtype: types.DType | None = None
+    # The dtype of the layer's parameters.
     param_dtype: types.DType = jnp.float32
+    # Precision config to use for numerical operations.
     precision: nn.linear.PrecisionLike = None
     kernel_init: nn.initializers.Initializer = nn.linear.default_kernel_init
+    # Optional weight constraint to apply to the kernel.
     kernel_constraint: normalization.WeightNormalization.Config | None = None
+    # Optional sharding for the kernel.
     kernel_sharding: types.Sharding | None = None
     bias_init: nn.initializers.Initializer = nn.initializers.zeros_init()
+    # Optional sharding for the bias.
     bias_sharding: types.Sharding | None = None
+    # An optional name for the layer.
     name: str | None = None
 
     def __post_init__(self):
@@ -984,14 +991,21 @@ class DepthwiseConv1D(BaseConv):
 
     use_weight_norm: bool = False
     activation: Callable[[jax.Array], jax.Array] | None = None
+    # The dtype of the layer's computations.
     compute_dtype: types.DType | None = None
+    # The dtype of the layer's parameters.
     param_dtype: types.DType = jnp.float32
+    # Precision config to use for numerical operations.
     precision: nn.linear.PrecisionLike = None
     kernel_init: nn.initializers.Initializer = nn.linear.default_kernel_init
+    # Optional weight constraint to apply to the kernel.
     kernel_constraint: normalization.WeightNormalization.Config | None = None
+    # Optional sharding for the kernel.
     kernel_sharding: types.Sharding | None = None
     bias_init: nn.initializers.Initializer = nn.initializers.zeros_init()
+    # Optional sharding for the bias.
     bias_sharding: types.Sharding | None = None
+    # An optional name for the layer.
     name: str | None = None
     array_factory: ConvArrayConstraintFactory = ConvArrayConstraintFactory()
 
@@ -1153,8 +1167,11 @@ class SeparableConv1D(BaseConv):
 
     use_weight_norm: bool = False
     activation: Callable[[jax.Array], jax.Array] | None = None
+    # The dtype of the layer's computations.
     compute_dtype: types.DType | None = None
+    # The dtype of the layer's parameters.
     param_dtype: types.DType = jnp.float32
+    # Precision config to use for numerical operations.
     precision: nn.linear.PrecisionLike = None
     depthwise_kernel_init: nn.initializers.Initializer = (
         nn.linear.default_kernel_init
@@ -1165,8 +1182,11 @@ class SeparableConv1D(BaseConv):
     depthwise_kernel_sharding: types.Sharding | None = None
     pointwise_kernel_sharding: types.Sharding | None = None
     bias_init: nn.initializers.Initializer = nn.initializers.zeros_init()
+    # Optional sharding for the bias.
     bias_sharding: types.Sharding | None = None
+    # An optional name for the layer.
     name: str | None = None
+    # Optional weight constraint to apply to the kernel.
     kernel_constraint: normalization.WeightNormalization.Config | None = None
     array_factory: ConvArrayConstraintFactory = ConvArrayConstraintFactory()
 
@@ -1413,14 +1433,21 @@ class Conv2D(BaseConv):
 
     use_weight_norm: bool = False
     activation: Callable[[jax.Array], jax.Array] | None = None
+    # The dtype of the layer's computations.
     compute_dtype: types.DType | None = None
+    # The dtype of the layer's parameters.
     param_dtype: types.DType = jnp.float32
+    # Precision config to use for numerical operations.
     precision: nn.linear.PrecisionLike = None
     kernel_init: nn.initializers.Initializer = nn.linear.default_kernel_init
+    # Optional weight constraint to apply to the kernel.
     kernel_constraint: normalization.WeightNormalization.Config | None = None
+    # Optional sharding for the kernel.
     kernel_sharding: types.Sharding | None = None
     bias_init: nn.initializers.Initializer = nn.initializers.zeros_init()
+    # Optional sharding for the bias.
     bias_sharding: types.Sharding | None = None
+    # An optional name for the layer.
     name: str | None = None
     array_factory: ConvArrayConstraintFactory = ConvArrayConstraintFactory()
 
@@ -1665,14 +1692,21 @@ class Conv3D(BaseConv):
 
     use_weight_norm: bool = False
     activation: Callable[[jax.Array], jax.Array] | None = None
+    # The dtype of the layer's computations.
     compute_dtype: types.DType | None = None
+    # The dtype of the layer's parameters.
     param_dtype: types.DType = jnp.float32
+    # Precision config to use for numerical operations.
     precision: nn.linear.PrecisionLike = None
     kernel_init: nn.initializers.Initializer = nn.linear.default_kernel_init
+    # Optional weight constraint to apply to the kernel.
     kernel_constraint: normalization.WeightNormalization.Config | None = None
+    # Optional sharding for the kernel.
     kernel_sharding: types.Sharding | None = None
     bias_init: nn.initializers.Initializer = nn.initializers.zeros_init()
+    # Optional sharding for the bias.
     bias_sharding: types.Sharding | None = None
+    # An optional name for the layer.
     name: str | None = None
 
     def __post_init__(self):
@@ -1892,14 +1926,21 @@ class Conv1DTranspose(types.SequenceLayer):
 
     use_weight_norm: bool = False
     activation: Callable[[jax.Array], jax.Array] | None = None
+    # The dtype of the layer's computations.
     compute_dtype: types.DType | None = None
+    # The dtype of the layer's parameters.
     param_dtype: types.DType = jnp.float32
+    # Precision config to use for numerical operations.
     precision: nn.linear.PrecisionLike = None
     kernel_init: nn.initializers.Initializer = nn.linear.default_kernel_init
+    # Optional weight constraint to apply to the kernel.
     kernel_constraint: normalization.WeightNormalization.Config | None = None
+    # Optional sharding for the kernel.
     kernel_sharding: types.Sharding | None = None
     bias_init: nn.initializers.Initializer = nn.initializers.zeros_init()
+    # Optional sharding for the bias.
     bias_sharding: types.Sharding | None = None
+    # An optional name for the layer.
     name: str | None = None
 
     def __post_init__(self):
@@ -2189,14 +2230,21 @@ class Conv2DTranspose(types.SequenceLayer):
 
     use_weight_norm: bool = False
     activation: Callable[[jax.Array], jax.Array] | None = None
+    # The dtype of the layer's computations.
     compute_dtype: types.DType | None = None
+    # The dtype of the layer's parameters.
     param_dtype: types.DType = jnp.float32
+    # Precision config to use for numerical operations.
     precision: nn.linear.PrecisionLike = None
     kernel_init: nn.initializers.Initializer = nn.linear.default_kernel_init
+    # Optional weight constraint to apply to the kernel.
     kernel_constraint: normalization.WeightNormalization.Config | None = None
+    # Optional sharding for the kernel.
     kernel_sharding: types.Sharding | None = None
     bias_init: nn.initializers.Initializer = nn.initializers.zeros_init()
+    # Optional sharding for the bias.
     bias_sharding: types.Sharding | None = None
+    # An optional name for the layer.
     name: str | None = None
 
     def __post_init__(self):
@@ -2605,9 +2653,9 @@ class SincFilter1D(BaseConv):
     kaiser_beta: float = 6.0
     # Temporal padding mode.
     padding: types.PaddingModeString = types.PaddingMode.VALID.value
-    # The dtype to use for layer compute.
+    # The dtype of the layer's computations.
     compute_dtype: types.DType | None = None
-    # Numerical precision for the convolution.
+    # Precision config to use for numerical operations.
     precision: nn.linear.PrecisionLike = None
     # An optional name for the layer.
     name: str | None = None
@@ -2724,9 +2772,9 @@ class SincFilter1DTranspose(types.SequenceLayer):
     # The padding mode for the time dimension. Only 'valid', 'causal', or 'same'
     # is supported. Only streamable when using 'causal'.
     padding: types.PaddingModeString = types.PaddingMode.VALID.value
-    # The dtype to use for layer compute.
+    # The dtype of the layer's computations.
     compute_dtype: types.DType | None = None
-    # Numerical precision for the convolution.
+    # Precision config to use for numerical operations.
     precision: nn.linear.PrecisionLike = None
     # An optional name for the layer.
     name: str | None = None

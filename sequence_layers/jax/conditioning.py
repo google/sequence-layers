@@ -419,9 +419,9 @@ class Conditioning(BaseConditioning):
     # If true, the conditioning sequence is expected to be streamed at the same
     # block_size as the input sequence.
     streaming: bool = False
-    # The dtype to use for layer compute.
+    # The dtype of the layer's computations.
     compute_dtype: types.DType | None = None
-    # The dtype to use for layer parameters.
+    # The dtype of the layer's parameters.
     param_dtype: types.DType = jnp.float32
     # Initializer for the kernel.
     kernel_init: nn.initializers.Initializer = nn.linear.default_kernel_init

@@ -77,9 +77,9 @@ class SequenceEmbedding(types.SequenceLayer):
     num_embeddings_per_step: TypingSequence[int] | int
     # The number of valid timesteps for the SequenceEmbedding layer.
     num_steps: int
-    # The dtype of the embeddings output by the layer.
+    # The dtype of the layer's computations (i.e. the output embeddings).
     compute_dtype: types.DType | None = None
-    # The dtype to use for layer parameters.
+    # The dtype of the layer's parameters.
     param_dtype: types.DType = jnp.float32
     # By default, initialize embeddings to have a norm of 1.
     embedding_init: nn.initializers.Initializer = nn.linear.default_embed_init
@@ -88,7 +88,7 @@ class SequenceEmbedding(types.SequenceLayer):
     # Round up the number of embeddings to a multiple of this value. If 128 or
     # 256, this leads to more TPU friendly shapes. If None, does not round.
     round_num_embeddings_to_multiple_of: int | None = None
-    # Optional name for the layer.
+    # An optional name for the layer.
     name: str | None = None
     projectable: bool = True
 
@@ -293,11 +293,11 @@ class SequenceDense(types.SequenceLayer):
     use_bias: bool = True
     # An optional activation to apply after the dense layer.
     activation: Callable[[jax.Array], jax.Array] | None = None
-    # The dtype to use for layer compute.
+    # The dtype of the layer's computations.
     compute_dtype: types.DType | None = None
-    # The dtype to use for layer parameters.
+    # The dtype of the layer's parameters.
     param_dtype: types.DType = jnp.float32
-    # An optional precision to use for the einsum.
+    # Precision config to use for numerical operations.
     precision: nn.linear.PrecisionLike = None
     # Initializer for the kernel.
     kernel_init: nn.initializers.Initializer = (
@@ -310,7 +310,7 @@ class SequenceDense(types.SequenceLayer):
     bias_init: nn.initializers.Initializer = nn.initializers.zeros_init()
     # Optional sharding for the bias.
     bias_sharding: types.Sharding | None = None
-    # Optional name for the layer.
+    # An optional name for the layer.
     name: str | None = None
 
     def make(self) -> 'SequenceDense':
@@ -490,11 +490,11 @@ class MaskedDense(types.SequenceLayer):
     use_bias: bool = True
     # An optional activation to apply after the dense layer.
     activation: Callable[[jax.Array], jax.Array] | None = None
-    # The dtype to use for layer compute.
+    # The dtype of the layer's computations.
     compute_dtype: types.DType | None = None
-    # The dtype to use for layer parameters.
+    # The dtype of the layer's parameters.
     param_dtype: types.DType = jnp.float32
-    # An optional precision to use for the einsum.
+    # Precision config to use for numerical operations.
     precision: nn.linear.PrecisionLike = None
     # Initializer for the kernel.
     kernel_init: nn.initializers.Initializer = masked_dense_default_kernel_init
@@ -505,7 +505,7 @@ class MaskedDense(types.SequenceLayer):
     bias_init: nn.initializers.Initializer = nn.initializers.zeros_init()
     # Optional sharding for the bias.
     bias_sharding: types.Sharding | None = None
-    # Optional name for the layer.
+    # An optional name for the layer.
     name: str | None = None
 
     def make(self) -> 'MaskedDense':
@@ -728,11 +728,11 @@ class MaskedDenseV2(types.SequenceLayer):
     use_bias: bool = True
     # An optional activation to apply after the dense layer.
     activation: Callable[[jax.Array], jax.Array] | None = None
-    # The dtype to use for layer compute.
+    # The dtype of the layer's computations.
     compute_dtype: types.DType | None = None
-    # The dtype to use for layer parameters.
+    # The dtype of the layer's parameters.
     param_dtype: types.DType = jnp.float32
-    # An optional precision to use for the einsum.
+    # Precision config to use for numerical operations.
     precision: nn.linear.PrecisionLike = None
     # Initializer for the kernel.
     kernel_init: nn.initializers.Initializer = nn.linear.default_kernel_init
@@ -743,7 +743,7 @@ class MaskedDenseV2(types.SequenceLayer):
     bias_init: nn.initializers.Initializer = nn.initializers.zeros_init()
     # Optional sharding for the bias.
     bias_sharding: types.Sharding | None = None
-    # Optional name for the layer.
+    # An optional name for the layer.
     name: str | None = None
 
     def make(self) -> 'MaskedDenseV2':
@@ -1025,11 +1025,11 @@ class SequenceAffine(
     scale_init: nn.initializers.Initializer = nn.initializers.ones_init()
     # Initializer for bias parameters.
     bias_init: nn.initializers.Initializer = nn.initializers.zeros_init()
-    # Optional sharding for layer parameters (shared across scale and bias).
+    # Optional sharding for the layer's parameters.
     sharding: types.Sharding | None = None
-    # Dtype for layer parameters.
+    # The dtype of the layer's parameters.
     param_dtype: types.DType = jnp.float32
-    # Optional layer name.
+    # An optional name for the layer.
     name: str | None = None
 
     def make(self) -> 'SequenceAffine':

@@ -46,11 +46,14 @@ class AddTimingSignal(
     trainable_scale: bool = False
     # Channel axes over which the timing signal's entries should vary.
     axes: int | tuple[int, ...] | None = None
+    # Optional sharding for the layer's parameters.
     sharding: types.Sharding | None = None
+    # The dtype of the layer's parameters.
     param_dtype: types.DType = jnp.float32
     # If true, only advances position counter for valid timesteps. If false, the
     # position is determined by the physical length of the inputs.
     only_advance_position_for_valid_timesteps: bool = True
+    # An optional name for the layer.
     name: str | None = None
 
     def make(self) -> 'AddTimingSignal':
@@ -407,13 +410,16 @@ class AddPositionEmbedding(
     fill_value: complex = jnp.nan
     # Channel axes over which the position embedding's entries should vary.
     axes: int | tuple[int, ...] | None = None
+    # Optional sharding for the layer's parameters.
     sharding: types.Sharding | None = None
+    # The dtype of the layer's parameters.
     param_dtype: types.DType = jnp.float32
     # By default, initialize embeddings to have a norm of 1.
     embedding_init: nn.initializers.Initializer = nn.linear.default_embed_init
     # If true, only advances position counter for valid timesteps. If false, the
     # position is determined by the physical length of the inputs.
     only_advance_position_for_valid_timesteps: bool = True
+    # An optional name for the layer.
     name: str | None = None
 
     def make(self) -> 'AddPositionEmbedding':
