@@ -2645,7 +2645,14 @@ class AddNoise(types.PreservesType, types.StatelessPointwise):
 
 
 class Downsample1D(types.PreservesType, types.PreservesShape, types.Stateless):
-  """A 1D downsampling layer."""
+  """A 1D downsampling layer.
+
+  Uses causal ``same``-like strided padding/decimation (``x[:, ::rate]``, output
+  length ``ceil(T / rate)``), taking the first timestep and mask of each
+  ``rate``-timestep block in both ``layer()`` and ``step()`` with
+  ``input_latency == 0`` (matching
+  ``Conv1D(kernel_size=1, strides=rate, padding='causal')``).
+  """
 
   @dataclasses.dataclass(frozen=True)
   class Config(types.SequenceLayerConfig):
@@ -2666,10 +2673,6 @@ class Downsample1D(types.PreservesType, types.PreservesShape, types.Stateless):
   @property
   def output_ratio(self) -> fractions.Fraction:
     return fractions.Fraction(1, self.config.rate)
-
-  @property
-  def input_latency(self) -> int:
-    return self.config.rate - 1
 
   @types.check_layer
   def layer(

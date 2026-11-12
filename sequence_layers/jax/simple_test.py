@@ -30,9 +30,11 @@ import jax._src.ad_checkpoint
 import jax.experimental.mesh_utils  # Required for OSS.
 import jax.numpy as jnp
 import numpy as np
+from sequence_layers.jax import combinators
 from sequence_layers.jax import sharding as sharding_lib
 from sequence_layers.jax import simple
 from sequence_layers.jax import test_utils
+from sequence_layers.jax import utils
 from sequence_layers.jax._src import types
 
 
@@ -2306,6 +2308,8 @@ class Downsample1DTest(test_utils.SequenceLayerTest):
 
     self.assertEqual(l.block_size, rate)
     self.assertEqual(1 / l.output_ratio, rate)
+    self.assertEqual(l.input_latency, 0)
+    self.assertEqual(l.output_latency, 0)
     self.assertTrue(l.supports_step)
     self.assertEqual(l.name, 'downsample_1d')
     self.assertEmpty(l.variables)
@@ -2315,6 +2319,56 @@ class Downsample1DTest(test_utils.SequenceLayerTest):
     y = self.verify_contract(l, x, training=False)
     self.assertAllEqual(x.values[:, ::rate], y.values)
     self.assertAllEqual(x.mask[:, ::rate], y.mask)
+
+  @parameterized.parameters(2, 3, 4)
+  def test_partially_valid_blocks_and_upsample_serial_latency(self, rate: int):
+    l = simple.Downsample1D.Config(rate, name='downsample_1d').make().bind({})
+    self.assertEqual(l.input_latency, 0)
+    self.assertEqual(l.output_latency, 0)
+
+    # First block starts valid ([True, False, ...]); second block starts invalid
+    # ([False, True, ...]); third block is partial length 1 ([True]).
+    values = jnp.arange(2 * rate + 1, dtype=jnp.float32)[
+        jnp.newaxis, :, jnp.newaxis
+    ]
+    block0_mask = [True] + [False] * (rate - 1)
+    block1_mask = [False] + [True] * (rate - 1)
+    mask = jnp.array([block0_mask + block1_mask + [True]], dtype=jnp.bool_)
+    x = types.Sequence(values, mask)
+
+    y_layer = l.layer(x, training=False)
+    y_step, _, _ = utils.step_by_step_static(l, x, training=False)
+    self.assertAllEqual(y_layer.mask, jnp.array([[True, False, True]]))
+    self.assertAllEqual(y_step.mask, jnp.array([[True, False, True]]))
+    self.assertAllEqual(
+        y_layer.values,
+        jnp.array([[[0.0], [float(rate)], [float(2 * rate)]]]),
+    )
+    self.assertAllEqual(y_step.values, y_layer.values)
+
+    state = l.get_initial_state(1, x.channel_spec, training=False)
+    y_b0, state = l.step(x[:, :rate], state, training=False)
+    y_b1, state = l.step(x[:, rate : 2 * rate], state, training=False)
+    self.assertAllEqual(y_b0.mask, jnp.array([[True]]))
+    self.assertAllEqual(y_b1.mask, jnp.array([[False]]))
+    self.assertAllEqual(y_b0.values, jnp.array([[[0.0]]]))
+    self.assertAllEqual(y_b1.values, jnp.array([[[float(rate)]]]))
+
+    serial = (
+        combinators.Serial.Config([
+            simple.Upsample1D.Config(rate),
+            simple.Downsample1D.Config(rate),
+        ])
+        .make()
+        .bind({})
+    )
+    self.assertEqual(serial.block_size, 1)
+    self.assertEqual(serial.output_ratio, 1)
+    self.assertEqual(serial.input_latency, 0)
+    self.assertEqual(serial.output_latency, 0)
+    x_serial = test_utils.random_sequence(2, 5, 4, random_mask=True)
+    y_serial = self.verify_contract(serial, x_serial, training=False)
+    self.assertSequencesEqual(y_serial, x_serial)
 
 
 class Upsample1DTest(test_utils.SequenceLayerTest):
