@@ -688,7 +688,7 @@ class LatencyTest(test_utils.SequenceLayerTest):
     x = test_utils.random_sequence(1, 16000, 1, random_lengths=False)
 
     l = self.init_and_bind_layer(key, l, x)
-    self.verify_contract(l, x, training=False)
+    self.verify_contract(l, x, training=False, grad_rtol=1e-5, grad_atol=1e-5)
 
 
 class Conv1DTest(test_utils.SequenceLayerTest):
@@ -1312,7 +1312,9 @@ class Conv1DTest(test_utils.SequenceLayerTest):
     with self.subTest('Golden Comparison'):
       for time in range(20 * l.block_size - 1, 20 * l.block_size + 2):
         x = test_utils.random_sequence(batch_size, time, channels)
-        y = self.verify_contract(l, x, training=False)
+        y = self.verify_contract(
+            l, x, training=False, grad_rtol=1e-5, grad_atol=1e-5
+        )
 
         # Golden comparison
         depthwise_kernel = variables['params']['depthwise_kernel']

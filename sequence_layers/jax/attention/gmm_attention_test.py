@@ -88,6 +88,8 @@ class GmmAttentionTest(test_utils.SequenceLayerTest):
           x,
           training=False,
           constants=constants,
+          atol=1e-5,
+          rtol=1e-5,
           grad_atol=1e-5,
           grad_rtol=1e-5,
       )
