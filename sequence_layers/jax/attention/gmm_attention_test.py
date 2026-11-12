@@ -22,13 +22,7 @@ from sequence_layers.jax.attention import gmm_attention
 
 class GmmAttentionTest(test_utils.SequenceLayerTest):
 
-  @parameterized.parameters(
-      (1, 2, True),
-      (1, 2, False),
-      (3, 5, True),
-      (3, 5, False),
-  )
-  def test_gmm_attention(self, num_heads, units_per_head, monotonic):
+  def _verify_gmm_attention(self, num_heads, units_per_head, monotonic):
     key = jax.random.PRNGKey(1234)
     batch_size, source_time, source_channels = 2, 11, 5
     channels = 3
@@ -93,6 +87,20 @@ class GmmAttentionTest(test_utils.SequenceLayerTest):
           grad_atol=1e-5,
           grad_rtol=1e-5,
       )
+
+  @parameterized.parameters(
+      (1, 2),
+      (3, 5),
+  )
+  def test_gmm_attention_monotonic(self, num_heads, units_per_head):
+    self._verify_gmm_attention(num_heads, units_per_head, monotonic=True)
+
+  @parameterized.parameters(
+      (1, 2),
+      (3, 5),
+  )
+  def test_gmm_attention_non_monotonic(self, num_heads, units_per_head):
+    self._verify_gmm_attention(num_heads, units_per_head, monotonic=False)
 
   def test_emit_outputs(self):
     """Run a separate test since verify_contract() can't return emits."""
