@@ -15,7 +15,6 @@
 
 import dataclasses
 from flax import linen as nn
-import jax
 import jax.numpy as jnp
 import numpy as np
 from sequence_layers.jax import simple
@@ -393,23 +392,14 @@ class LocalDotProductSelfAttention(types.Emitting):
     max_past_horizon = max(0, self.config.max_past_horizon)
     max_future_horizon = max(0, self.config.max_future_horizon)
     kv_buffer_size = max_past_horizon + max_future_horizon
-    kv_zero_values = jnp.zeros(
-        (
-            batch_size,
-            kv_buffer_size,
-            self.config.num_heads,
-            self.config.units_per_head,
-        ),
-        dtype=compute_dtype,
+    kv_cache = common.KVCacheState.zeros(
+        batch_size,
+        kv_buffer_size,
+        self.config.num_heads,
+        self.config.units_per_head,
+        compute_dtype,
+        use_ringbuffer=self.config.use_kv_cache_ringbuffer,
     )
-    kv_zero_mask = jnp.zeros(
-        [batch_size, kv_buffer_size], dtype=types.MASK_DTYPE
-    )
-
-    # Store these two sequences "unpacked" since they share a mask.
-    kv_buffer_keys = kv_zero_values
-    kv_buffer_values = kv_zero_values
-    kv_buffer_mask = kv_zero_mask
 
     # If we have a finite future horizon, we cannot produce outputs for timestep
     # t until the max_future_horizon KV timesteps have arrived. Store incoming
@@ -430,12 +420,6 @@ class LocalDotProductSelfAttention(types.Emitting):
       )
     else:
       query_delay_buffer = ()
-
-    if self.config.use_kv_cache_ringbuffer:
-      # We only need timestep tracking for KV cache insertions.
-      time_step = jnp.zeros([batch_size], dtype=jnp.int32)
-    else:
-      time_step = ()
 
     query_key_input_spec = types.ShapeDType(
         (self.config.num_heads, self.config.units_per_head), compute_dtype
@@ -470,10 +454,7 @@ class LocalDotProductSelfAttention(types.Emitting):
       value_network_state = ()
 
     return (
-        kv_buffer_keys,
-        kv_buffer_values,
-        kv_buffer_mask,
-        time_step,
+        kv_cache,
         query_network_state,
         key_network_state,
         value_network_state,
@@ -527,16 +508,12 @@ class LocalDotProductSelfAttention(types.Emitting):
     compute_dtype = x_queries.dtype
 
     (
-        kv_buffer_keys,
-        kv_buffer_values,
-        kv_buffer_mask,
-        time_step,
+        kv_cache,
         query_network_state,
         key_network_state,
         value_network_state,
         query_delay_buffer,
     ) = state
-    kv_buffer_size = kv_buffer_keys.shape[1]
 
     if self.query_network:
       x_queries, query_network_state = self.query_network.step(
@@ -568,25 +545,10 @@ class LocalDotProductSelfAttention(types.Emitting):
     # keys and values mask. This is inexpensive but would be nice to skip.
     combined_mask = utils.combine_mask(x_keys.mask, x_values.mask)
 
-    if self.config.use_kv_cache_ringbuffer:
-      if x_queries.shape[1] != 1:
-        raise ValueError(
-            'use_kv_cache_ringbuffer requires a step size of 1. Got:'
-            f' {x_queries.shape=}'
-        )
-      # Leave the input key/values and KV cache separate for multi key/value dot
-      # product attention.
-      kv_buffer_time = kv_buffer_size
-    else:
-      # To process a step, concatenate our kv_buffer_size KV buffer with the
-      # input x_values_time timesteps.
-      kv_buffer_keys = jnp.concatenate([kv_buffer_keys, x_keys.values], axis=1)
-      kv_buffer_values = jnp.concatenate(
-          [kv_buffer_values, x_values.values], axis=1
-      )
-      # The mask could differ based on key_network / value_network.
-      kv_buffer_mask = jnp.concatenate([kv_buffer_mask, combined_mask], axis=1)
-      kv_buffer_time = x_values_time + kv_buffer_size
+    attn_kv = kv_cache.prepare_step(
+        x_keys.values, x_values.values, combined_mask
+    )
+    kv_buffer_time = attn_kv.capacity
 
     # If we have a query delay buffer, we need to insert the current block of
     # queries into it, and pop the oldest x_values_time queries off. If no query
@@ -603,7 +565,7 @@ class LocalDotProductSelfAttention(types.Emitting):
 
       # Use the oldest x_values_time queries as the current step's queries. They
       # each have max_future_horizon context available in
-      # kv_buffer_keys/kv_buffer_values so we can produce valid output for them.
+      # kv_cache so we can produce valid output for them.
       x_queries = query_delay_buffer[:, :x_values_time]
 
       # Preserve the last max_future_horizon queries for the next step.
@@ -624,7 +586,7 @@ class LocalDotProductSelfAttention(types.Emitting):
     else:
       sink_key_logits = None
 
-    valid_mask = kv_buffer_mask[:, jnp.newaxis, jnp.newaxis, :]
+    valid_mask = attn_kv.mask[:, jnp.newaxis, jnp.newaxis, :]
     if (
         visibility_mask := common.self_attention_step_visibility_mask(
             self.config.max_past_horizon,
@@ -649,7 +611,7 @@ class LocalDotProductSelfAttention(types.Emitting):
       get_logits_fn = self.relative_position_embedding.get_logits_streaming
 
     # Compute context vectors:
-    if self.config.use_kv_cache_ringbuffer:
+    if kv_cache.use_ringbuffer:
       assert not self.relative_position_embedding
       assert not self.config.num_sink_embeddings
       assert not self.config.use_sink_scalars
@@ -658,7 +620,7 @@ class LocalDotProductSelfAttention(types.Emitting):
           common.multi_key_value_dot_product_attention(
               queries=x_queries.values,
               kv_buffers=(
-                  (kv_buffer_keys, kv_buffer_values, valid_mask),
+                  (attn_kv.keys, attn_kv.values, valid_mask),
                   (
                       x_keys.values,
                       x_values.values,
@@ -683,8 +645,8 @@ class LocalDotProductSelfAttention(types.Emitting):
     else:
       context_vectors, probabilities = common.dot_product_attention(
           queries=x_queries.values,
-          keys=kv_buffer_keys,
-          values=kv_buffer_values,
+          keys=attn_kv.keys,
+          values=attn_kv.values,
           logit_visibility_mask=valid_mask,
           logit_bias=None,
           training=training,
@@ -704,31 +666,12 @@ class LocalDotProductSelfAttention(types.Emitting):
           experimental_accumulate_logits_in_float32=self.config.experimental_accumulate_logits_in_float32,
       )
 
-    # Update KV caches and state.
-    if self.config.use_kv_cache_ringbuffer:
-      # Write latest keys, values and masks to the appropriate position in the
-      # KV cache ring buffers.
-      i = time_step % kv_buffer_size
-      assert combined_mask.shape[1] == x_keys.shape[1]
-      assert x_values.shape[1] == x_keys.shape[1]
-
-      time_step += x_values_time
-
-      update_fn = jax.vmap(lambda x, u, i: x.at[i].set(u.squeeze(0)))
-      kv_buffer_keys = update_fn(kv_buffer_keys, x_keys.values, i)
-      kv_buffer_values = update_fn(kv_buffer_values, x_values.values, i)
-      kv_buffer_mask = update_fn(kv_buffer_mask, combined_mask, i)
-    else:
-      # Preserve last max_past_horizon as state for next step.
-      kv_buffer_keys = kv_buffer_keys[:, -kv_buffer_size:]
-      kv_buffer_values = kv_buffer_values[:, -kv_buffer_size:]
-      kv_buffer_mask = kv_buffer_mask[:, -kv_buffer_size:]
+    kv_cache = kv_cache.finalize_step(
+        attn_kv, x_keys.values, x_values.values, combined_mask
+    )
 
     state = (
-        kv_buffer_keys,
-        kv_buffer_values,
-        kv_buffer_mask,
-        time_step,
+        kv_cache,
         query_network_state,
         key_network_state,
         value_network_state,

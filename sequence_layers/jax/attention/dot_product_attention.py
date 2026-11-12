@@ -409,12 +409,9 @@ class DotProductAttention(types.Emitting):
       return (query_state, time_step)
 
     keys, values = self._project_kv(training=training, constants=constants)
-    # Mask before storing in state:
-    keys = keys.mask_invalid()
-    values = values.mask_invalid()
-    mask = utils.combine_mask(keys.mask, values.mask)
+    kv_cache = common.KVCacheState.from_sequences(keys, values)
 
-    return (keys.values, values.values, mask, query_state, time_step)
+    return (kv_cache, query_state, time_step)
 
   @nn.nowrap
   def get_output_dtype(
@@ -453,12 +450,13 @@ class DotProductAttention(types.Emitting):
     if self.config.recompute_kv_per_step:
       query_state, time_step = state
       keys, values = self._project_kv(training=training, constants=constants)
-      keys = keys.mask_invalid()
-      values = values.mask_invalid()
-      mask = utils.combine_mask(keys.mask, values.mask)
-      keys, values = keys.values, values.values
+      kv_cache = None
+      masked_keys, masked_values = common.KVCacheState.from_sequences(
+          keys, values
+      ).to_masked_sequences()
     else:
-      keys, values, mask, query_state, time_step = state
+      kv_cache, query_state, time_step = state
+      masked_keys, masked_values = kv_cache.to_masked_sequences()
 
     x_num_timesteps = x.shape[1]
 
@@ -474,8 +472,8 @@ class DotProductAttention(types.Emitting):
         queries,
         # Keys and values are already masked (either from cached state
         # or freshly computed above).
-        types.MaskedSequence(keys, mask),
-        types.MaskedSequence(values, mask),
+        masked_keys,
+        masked_values,
         training=training,
         constants=constants,
         time_step=time_step,
@@ -484,7 +482,7 @@ class DotProductAttention(types.Emitting):
     if self.config.recompute_kv_per_step:
       state = (query_state, time_step)
     else:
-      state = (keys, values, mask, query_state, time_step)
+      state = (kv_cache, query_state, time_step)
     return y, state, emits
 
   @types.check_layer_with_emits

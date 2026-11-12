@@ -12,9 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from absl.testing import parameterized
+import chex
 import jax
 import jax.numpy as jnp
 import numpy as np
+import sequence_layers.jax as sl
+from sequence_layers.jax import attention
 from sequence_layers.jax import test_utils
 from sequence_layers.jax import utils
 from sequence_layers.jax._src import types
@@ -2044,6 +2047,632 @@ class LocalDotProductAttentionHelperTest(test_utils.SequenceLayerTest):
         'block_size=8, max_past_horizon_blocks=2,'
         ' max_future_horizon_blocks=None)',
     )
+
+
+class KVCacheStateTest(test_utils.SequenceLayerTest):
+
+  def test_not_publicly_exported(self):
+    self.assertNotIn('KVCacheState', dir(sl))
+    self.assertNotIn('KVCacheState', attention.__all__)
+    self.assertFalse(hasattr(sl, 'KVCacheState'))
+    self.assertFalse(hasattr(attention, 'KVCacheState'))
+
+  @parameterized.product(
+      capacity=(0, 3),
+      dtype=(jnp.bfloat16, jnp.float32),
+      track_metadata=(False, True),
+  )
+  def test_concat_and_slice_updates(
+      self,
+      capacity: int,
+      dtype: types.DType,
+      track_metadata: bool,
+  ):
+    batch_size, num_kv_heads, units_per_head = 2, 2, 4
+    initial_cache = common.KVCacheState.zeros(
+        batch_size,
+        capacity,
+        num_kv_heads,
+        units_per_head,
+        dtype,
+        use_ringbuffer=False,
+        track_position=track_metadata,
+        track_segment_ids=track_metadata,
+    )
+    self.assertEqual(initial_cache.capacity, capacity)
+    self.assertEqual(initial_cache.keys.dtype, dtype)
+    self.assertEqual(initial_cache.values.dtype, dtype)
+    self.assertFalse(initial_cache.use_ringbuffer)
+    self.assertFalse(initial_cache.allow_multi_step_ringbuffer)
+    self.assertIsNone(initial_cache.cache_index)
+
+    cache = initial_cache
+    history_keys = [initial_cache.keys]
+    history_values = [initial_cache.values]
+    history_mask = [initial_cache.mask]
+    history_positions = [initial_cache.position] if track_metadata else []
+    history_segments = [initial_cache.segment_ids] if track_metadata else []
+
+    batch_key_offset = (
+        jnp.arange(batch_size, dtype=dtype)[
+            :, jnp.newaxis, jnp.newaxis, jnp.newaxis
+        ]
+        * 32
+    )
+    channel_key_offset = (
+        jnp.arange(num_kv_heads * units_per_head, dtype=dtype).reshape(
+            1, 1, num_kv_heads, units_per_head
+        )
+        + 1
+    )
+    batch_position_offset = (
+        jnp.arange(batch_size, dtype=jnp.int32)[:, jnp.newaxis] * 50
+    )
+
+    cursor = 0
+    for step_idx, step_time in enumerate((1, 0, 2, 4)):
+      step_arange = jnp.arange(cursor, cursor + step_time, dtype=dtype)[
+          jnp.newaxis, :, jnp.newaxis, jnp.newaxis
+      ]
+      step_keys = batch_key_offset + step_arange + channel_key_offset
+      step_values = -step_keys
+      if step_idx == 2:
+        # Exercise all-zero validity mask boundary step.
+        step_mask = jnp.zeros((batch_size, step_time), dtype=jnp.bool_)
+      else:
+        step_mask = (
+            (
+                jnp.arange(batch_size)[:, jnp.newaxis]
+                + jnp.arange(step_time)[jnp.newaxis, :]
+                + step_idx
+            )
+            % 3
+        ) != 0
+      if track_metadata:
+        step_position = (
+            batch_position_offset
+            + jnp.arange(cursor, cursor + step_time, dtype=jnp.int32)[
+                jnp.newaxis, :
+            ]
+        )
+        if step_idx == 0:
+          # Exercise broadcastable [1, step_time] metadata normalization.
+          step_segment_ids = jnp.full((1, step_time), step_idx, dtype=jnp.int32)
+        else:
+          step_segment_ids = (
+              jnp.arange(batch_size, dtype=jnp.int32)[:, jnp.newaxis] * 10
+              + jnp.arange(step_time, dtype=jnp.int32)[jnp.newaxis, :]
+              + step_idx
+          )
+      else:
+        step_position = None
+        step_segment_ids = None
+      cursor += step_time
+
+      prepared = cache.prepare_step(
+          step_keys,
+          step_values,
+          step_mask,
+          position=step_position,
+          segment_ids=step_segment_ids,
+      )
+      self.assertEqual(prepared.capacity, capacity + step_time)
+      self.assertEqual(prepared.keys.dtype, dtype)
+      self.assertEqual(prepared.values.dtype, dtype)
+      cache = cache.finalize_step(
+          prepared,
+          step_keys,
+          step_values,
+          step_mask,
+          position=step_position,
+          segment_ids=step_segment_ids,
+      )
+      chex.assert_trees_all_equal_shapes_and_dtypes(cache, initial_cache)
+
+      history_keys.append(step_keys)
+      history_values.append(step_values)
+      history_mask.append(step_mask)
+      if track_metadata:
+        self.assertIsNotNone(step_position)
+        self.assertIsNotNone(step_segment_ids)
+        history_positions.append(step_position)
+        history_segments.append(
+            jnp.broadcast_to(step_segment_ids, (batch_size, step_time))
+        )
+
+      all_keys = jnp.concatenate(history_keys, axis=1)
+      all_values = jnp.concatenate(history_values, axis=1)
+      all_mask = jnp.concatenate(history_mask, axis=1)
+      start = all_keys.shape[1] - capacity
+      self.assertAllEqual(cache.keys, all_keys[:, start:])
+      self.assertAllEqual(cache.values, all_values[:, start:])
+      self.assertAllEqual(cache.mask, all_mask[:, start:])
+      if track_metadata:
+        all_positions = jnp.concatenate(history_positions, axis=1)
+        all_segments = jnp.concatenate(history_segments, axis=1)
+        self.assertAllEqual(cache.position, all_positions[:, start:])
+        self.assertAllEqual(cache.segment_ids, all_segments[:, start:])
+
+  @parameterized.product(
+      capacity=(0, 1, 3, 4),
+      dtype=(jnp.bfloat16, jnp.float32),
+      allow_multi_step_ringbuffer=(False, True),
+  )
+  def test_ringbuffer_updates_match_sliding_window(
+      self,
+      capacity: int,
+      dtype: types.DType,
+      allow_multi_step_ringbuffer: bool,
+  ):
+    batch_size, num_kv_heads, units_per_head = 2, 2, 3
+    ringbuffer_init = common.KVCacheState.zeros(
+        batch_size,
+        capacity,
+        num_kv_heads,
+        units_per_head,
+        dtype,
+        use_ringbuffer=True,
+        allow_multi_step_ringbuffer=allow_multi_step_ringbuffer,
+        track_position=True,
+        track_segment_ids=True,
+    )
+    if capacity > 0:
+      # Start batch elements at distinct ringbuffer cursors (sample 0 at 0,
+      # sample 1 offset) to exercise per-batch cursor independence.
+      ringbuffer_init = ringbuffer_init.replace(
+          cache_index=jnp.arange(batch_size, dtype=jnp.int32) % capacity
+      )
+    single_ringbuffer_cache = common.KVCacheState.zeros(
+        1,
+        capacity,
+        num_kv_heads,
+        units_per_head,
+        dtype,
+        use_ringbuffer=True,
+        allow_multi_step_ringbuffer=allow_multi_step_ringbuffer,
+        track_position=True,
+        track_segment_ids=True,
+    )
+    sliding_init = common.KVCacheState.zeros(
+        batch_size,
+        capacity,
+        num_kv_heads,
+        units_per_head,
+        dtype,
+        use_ringbuffer=False,
+        track_position=True,
+        track_segment_ids=True,
+    )
+    self.assertEqual(ringbuffer_init.keys.dtype, dtype)
+    self.assertEqual(ringbuffer_init.values.dtype, dtype)
+    self.assertEqual(
+        ringbuffer_init.allow_multi_step_ringbuffer,
+        allow_multi_step_ringbuffer,
+    )
+
+    ringbuffer_cache = ringbuffer_init
+    sliding_cache = sliding_init
+    cursor = 10
+    if allow_multi_step_ringbuffer:
+      # Exercise single-step, zero-length, multi-step <= capacity, and
+      # multi-step > capacity ringbuffer updates.
+      step_times = (1, 1, 0, 2, 5, 1)
+    else:
+      # Exercise repeated single-step updates past capacity wrap-around.
+      step_times = (1, 1, 1, 1, 1, 1)
+
+    batch_key_offset = (
+        jnp.arange(batch_size, dtype=dtype)[
+            :, jnp.newaxis, jnp.newaxis, jnp.newaxis
+        ]
+        * 32
+    )
+    channel_key_offset = (
+        jnp.arange(num_kv_heads * units_per_head, dtype=dtype).reshape(
+            1, 1, num_kv_heads, units_per_head
+        )
+        + 1
+    )
+    batch_position_offset = (
+        jnp.arange(batch_size, dtype=jnp.int32)[:, jnp.newaxis] * 100
+    )
+    batch_segment_scale = (
+        jnp.arange(batch_size, dtype=jnp.int32)[:, jnp.newaxis] * 9 + 1
+    )
+
+    for step_idx, step_time in enumerate(step_times):
+      step_arange = jnp.arange(cursor, cursor + step_time, dtype=dtype)[
+          jnp.newaxis, :, jnp.newaxis, jnp.newaxis
+      ]
+      step_keys = batch_key_offset + step_arange + channel_key_offset
+      step_values = step_keys * 2
+      if step_idx == 1:
+        # Exercise all-zero validity mask boundary step.
+        step_mask = jnp.zeros((batch_size, step_time), dtype=jnp.bool_)
+      else:
+        step_mask = (
+            (
+                jnp.arange(batch_size)[:, jnp.newaxis]
+                + jnp.arange(step_time)[jnp.newaxis, :]
+                + step_idx
+            )
+            % 3
+        ) != 0
+      step_position = (
+          batch_position_offset
+          + jnp.arange(cursor, cursor + step_time, dtype=jnp.int32)[
+              jnp.newaxis, :
+          ]
+      )
+      step_segment_ids = jnp.broadcast_to(
+          batch_segment_scale * jnp.int32(step_idx + 1),
+          (batch_size, step_time),
+      )
+      cursor += step_time
+
+      ringbuffer_cache = ringbuffer_cache.update(
+          step_keys,
+          step_values,
+          step_mask,
+          position=step_position,
+          segment_ids=step_segment_ids,
+      )
+      sliding_cache = sliding_cache.update(
+          step_keys,
+          step_values,
+          step_mask,
+          position=step_position,
+          segment_ids=step_segment_ids,
+      )
+      single_ringbuffer_cache = single_ringbuffer_cache.update(
+          step_keys[:1],
+          step_values[:1],
+          step_mask[:1],
+          position=step_position[:1],
+          segment_ids=step_segment_ids[:1],
+      )
+      chex.assert_trees_all_equal_shapes_and_dtypes(
+          ringbuffer_cache, ringbuffer_init
+      )
+      # Verify sample 0 in the batch is bitwise identical to batch_size=1.
+      jax.tree.map(
+          self.assertAllEqual,
+          jax.tree.map(lambda leaf: leaf[:1], ringbuffer_cache),
+          single_ringbuffer_cache,
+      )
+
+      # Sort ringbuffer entries by (mask, position) per batch element and verify
+      # they contain the exact same active window as concat-and-slice.
+      if capacity > 0:
+        for batch_idx in range(batch_size):
+          ringbuffer_order = jnp.lexsort((
+              ringbuffer_cache.position[batch_idx],
+              ringbuffer_cache.mask[batch_idx],
+          ))
+          sliding_order = jnp.lexsort((
+              sliding_cache.position[batch_idx],
+              sliding_cache.mask[batch_idx],
+          ))
+          self.assertAllEqual(
+              ringbuffer_cache.keys[batch_idx, ringbuffer_order],
+              sliding_cache.keys[batch_idx, sliding_order],
+          )
+          self.assertAllEqual(
+              ringbuffer_cache.values[batch_idx, ringbuffer_order],
+              sliding_cache.values[batch_idx, sliding_order],
+          )
+          self.assertAllEqual(
+              ringbuffer_cache.mask[batch_idx, ringbuffer_order],
+              sliding_cache.mask[batch_idx, sliding_order],
+          )
+          self.assertAllEqual(
+              ringbuffer_cache.position[batch_idx, ringbuffer_order],
+              sliding_cache.position[batch_idx, sliding_order],
+          )
+          self.assertAllEqual(
+              ringbuffer_cache.segment_ids[batch_idx, ringbuffer_order],
+              sliding_cache.segment_ids[batch_idx, sliding_order],
+          )
+
+    if not allow_multi_step_ringbuffer:
+      for invalid_step_time in (0, 2):
+        invalid_keys = jnp.zeros(
+            (batch_size, invalid_step_time, num_kv_heads, units_per_head),
+            dtype=dtype,
+        )
+        invalid_mask = jnp.ones(
+            (batch_size, invalid_step_time), dtype=jnp.bool_
+        )
+        invalid_meta = jnp.zeros(
+            (batch_size, invalid_step_time), dtype=jnp.int32
+        )
+        with self.assertRaisesRegex(
+            ValueError, 'use_kv_cache_ringbuffer requires a step size of 1'
+        ):
+          ringbuffer_cache.update(
+              invalid_keys,
+              invalid_keys,
+              invalid_mask,
+              position=invalid_meta,
+              segment_ids=invalid_meta,
+          )
+
+  def test_from_sequences_masks_invalid_and_combines_masks(self):
+    keys = types.Sequence(
+        jnp.array([[[1.0, jnp.nan]], [[2.0, 3.0]]], dtype=jnp.float32).reshape(
+            1, 2, 1, 2
+        ),
+        jnp.array([[False, True]]),
+    )
+    values = types.Sequence(
+        jnp.array([[[4.0, 5.0]], [[jnp.inf, 6.0]]], dtype=jnp.float32).reshape(
+            1, 2, 1, 2
+        ),
+        jnp.array([[True, False]]),
+    )
+    cache = common.KVCacheState.from_sequences(keys, values)
+    self.assertFalse(jnp.any(jnp.isnan(cache.keys)))
+    self.assertFalse(jnp.any(jnp.isinf(cache.values)))
+    self.assertAllEqual(cache.mask, jnp.array([[False, False]]))
+    masked_k, masked_v = cache.to_masked_sequences()
+    self.assertIsInstance(masked_k, types.MaskedSequence)
+    self.assertIsInstance(masked_v, types.MaskedSequence)
+
+  @parameterized.named_parameters(
+      ('concat_and_slice', False),
+      ('ringbuffer', True),
+  )
+  def test_repeat_combinator_with_kv_cache_state(self, use_ringbuffer: bool):
+    key = jax.random.PRNGKey(7)
+    layer = sl.Repeat.Config(
+        layer=sl.Serial.Config([
+            attention.DotProductSelfAttention.Config(
+                num_heads=2,
+                units_per_head=4,
+                max_past_horizon=3,
+                max_future_horizon=1,
+                use_kv_cache_ringbuffer=use_ringbuffer,
+                precision=jax.lax.Precision.HIGHEST,
+            ),
+            sl.Flatten.Config(),
+        ]),
+        num_repeats=2,
+    ).make()
+    x = test_utils.random_sequence(2, 6, 8, random_mask=True)
+    bound = self.init_and_bind_layer(key, layer, x)
+    self.verify_contract(
+        bound,
+        x,
+        training=False,
+        test_2x_step=not use_ringbuffer,
+        grad_atol=1e-5,
+        grad_rtol=1e-5,
+    )
+
+    # Calling KVCacheState methods directly on Repeat-stacked state must fail.
+    stacked_state = bound.get_initial_state(2, x.channel_spec, training=False)
+    stacked_cache = stacked_state[0][0]
+    self.assertIsInstance(stacked_cache, common.KVCacheState)
+    self.assertEqual(stacked_cache.keys.ndim, 5)
+    step_keys = jnp.zeros((2, 1, 2, 4), dtype=jnp.float32)
+    step_mask = jnp.ones((2, 1), dtype=jnp.bool_)
+    step_bundle = common.KVBundle(
+        keys=step_keys,
+        values=step_keys,
+        segment_ids=None,
+        position=None,
+        mask=step_mask,
+    )
+    with self.assertRaisesRegex(ValueError, 'stacked caches'):
+      _ = stacked_cache.capacity
+    with self.assertRaisesRegex(ValueError, 'stacked caches'):
+      stacked_cache.to_kv_bundle()
+    with self.assertRaisesRegex(ValueError, 'stacked caches'):
+      stacked_cache.to_masked_sequences()
+    with self.assertRaisesRegex(ValueError, 'stacked caches'):
+      stacked_cache.prepare_step(step_keys, step_keys, step_mask)
+    with self.assertRaisesRegex(ValueError, 'stacked caches'):
+      stacked_cache.finalize_step(
+          stacked_cache, step_keys, step_keys, step_mask
+      )
+    with self.assertRaisesRegex(ValueError, 'stacked caches'):
+      stacked_cache.prepare_bundle_step(step_bundle)
+    with self.assertRaisesRegex(ValueError, 'stacked caches'):
+      stacked_cache.finalize_bundle_step(stacked_cache, step_bundle)
+    with self.assertRaisesRegex(ValueError, 'stacked caches'):
+      stacked_cache.update(step_keys, step_keys, step_mask)
+
+  def test_shape_compatibility_and_broadcasting(self):
+    batch_size, capacity, num_kv_heads, units_per_head = 2, 3, 2, 4
+    cache = common.KVCacheState.zeros(
+        batch_size,
+        capacity,
+        num_kv_heads,
+        units_per_head,
+        jnp.float32,
+        track_position=True,
+        track_segment_ids=True,
+    )
+    step_keys = jnp.ones(
+        (batch_size, 2, num_kv_heads, units_per_head), dtype=jnp.float32
+    )
+    # Broadcastable mask [1, step_time], position [1, step_time], and
+    # segment_ids [1, 1] are accepted and expanded to [batch_size, step_time].
+    broadcast_mask = jnp.array([[True, False]])
+    broadcast_position = jnp.array([[10, 11]], dtype=jnp.int32)
+    broadcast_segment = jnp.array([[7]], dtype=jnp.int32)
+    updated = cache.update(
+        step_keys,
+        step_keys,
+        broadcast_mask,
+        position=broadcast_position,
+        segment_ids=broadcast_segment,
+    )
+    self.assertEqual(updated.mask.shape, (batch_size, capacity))
+    self.assertAllEqual(
+        updated.mask[:, -2:], jnp.array([[True, False], [True, False]])
+    )
+    self.assertAllEqual(
+        updated.position[:, -2:], jnp.array([[10, 11], [10, 11]])
+    )
+    self.assertAllEqual(
+        updated.segment_ids[:, -2:], jnp.array([[7, 7], [7, 7]])
+    )
+
+    # Broadcastable metadata is also supported in from_sequences.
+    source_sequence = types.Sequence(
+        jnp.ones((batch_size, capacity, num_kv_heads, units_per_head)),
+        jnp.ones((batch_size, capacity), dtype=jnp.bool_),
+    )
+    static_cache = common.KVCacheState.from_sequences(
+        source_sequence,
+        source_sequence,
+        position=jnp.arange(capacity, dtype=jnp.int32)[jnp.newaxis, :],
+        segment_ids=jnp.ones((1, 1), dtype=jnp.int32),
+    )
+    self.assertEqual(static_cache.position.shape, (batch_size, capacity))
+    self.assertEqual(static_cache.segment_ids.shape, (batch_size, capacity))
+
+    # Malformed internal KVCacheState fields are rejected across methods.
+    bad_caches = [
+        cache.replace(values=jnp.zeros((batch_size, capacity, 1, 4))),
+        cache.replace(values=jnp.zeros((batch_size, capacity + 1, 2, 4))),
+        cache.replace(mask=jnp.zeros((1, capacity), dtype=jnp.bool_)),
+        cache.replace(mask=jnp.zeros((2, batch_size, capacity), dtype=bool)),
+        cache.replace(position=jnp.zeros((1, capacity), dtype=jnp.int32)),
+        cache.replace(segment_ids=jnp.zeros((batch_size, 1), dtype=jnp.int32)),
+        cache.replace(cache_index=jnp.zeros((batch_size,), dtype=jnp.int32)),
+        common.KVCacheState(
+            keys=cache.keys,
+            values=cache.values,
+            mask=cache.mask,
+            cache_index=None,
+            use_ringbuffer=True,
+        ),
+        common.KVCacheState(
+            keys=cache.keys,
+            values=cache.values,
+            mask=cache.mask,
+            cache_index=jnp.zeros((batch_size + 1,), dtype=jnp.int32),
+            use_ringbuffer=True,
+        ),
+    ]
+    for bad_cache in bad_caches:
+      with self.assertRaisesRegex(ValueError, 'KVCacheState'):
+        _ = bad_cache.capacity
+      with self.assertRaisesRegex(ValueError, 'KVCacheState'):
+        bad_cache.to_kv_bundle()
+      with self.assertRaisesRegex(ValueError, 'KVCacheState'):
+        bad_cache.to_masked_sequences()
+
+    # Incompatible step shapes and prepared_cache mismatches are rejected.
+    valid_mask = jnp.ones((batch_size, 2), dtype=jnp.bool_)
+    valid_meta = jnp.zeros((batch_size, 2), dtype=jnp.int32)
+    for bad_keys in (
+        jnp.zeros((batch_size + 1, 2, num_kv_heads, units_per_head)),
+        jnp.zeros((batch_size, 2, num_kv_heads + 1, units_per_head)),
+        jnp.zeros((batch_size, 2, num_kv_heads, units_per_head + 1)),
+        jnp.zeros((1, batch_size, 2, num_kv_heads, units_per_head)),
+    ):
+      with self.assertRaisesRegex(ValueError, 'step keys'):
+        cache.prepare_step(
+            bad_keys,
+            step_keys,
+            valid_mask,
+            position=valid_meta,
+            segment_ids=valid_meta,
+        )
+    with self.assertRaisesRegex(ValueError, 'step values'):
+      cache.prepare_step(
+          step_keys,
+          jnp.zeros((batch_size, 2, num_kv_heads, units_per_head + 1)),
+          valid_mask,
+          position=valid_meta,
+          segment_ids=valid_meta,
+      )
+    with self.assertRaisesRegex(ValueError, 'step mask'):
+      cache.prepare_step(
+          step_keys,
+          step_keys,
+          jnp.ones((batch_size + 1, 2), dtype=jnp.bool_),
+          position=valid_meta,
+          segment_ids=valid_meta,
+      )
+    with self.assertRaisesRegex(ValueError, 'broadcastable'):
+      cache.prepare_step(
+          step_keys,
+          step_keys,
+          valid_mask,
+          position=jnp.zeros((batch_size + 1, 2), dtype=jnp.int32),
+          segment_ids=valid_meta,
+      )
+    with self.assertRaisesRegex(ValueError, 'prepared_cache'):
+      # Wrong prepared_cache capacity for concat-and-slice finalize_step.
+      cache.finalize_step(
+          cache,
+          step_keys,
+          step_keys,
+          valid_mask,
+          position=valid_meta,
+          segment_ids=valid_meta,
+      )
+    stacked_sequence = types.Sequence(
+        jnp.zeros((2, batch_size, capacity, num_kv_heads, units_per_head)),
+        jnp.ones((2, batch_size, capacity), dtype=jnp.bool_),
+    )
+    with self.assertRaisesRegex(ValueError, 'Expected 4D'):
+      common.KVCacheState.from_sequences(stacked_sequence, stacked_sequence)
+    mismatched_values = types.Sequence(
+        jnp.zeros((batch_size, capacity, num_kv_heads, units_per_head + 1)),
+        jnp.ones((batch_size, capacity), dtype=jnp.bool_),
+    )
+    with self.assertRaisesRegex(ValueError, 'values sequence shape'):
+      common.KVCacheState.from_sequences(source_sequence, mismatched_values)
+
+  def test_validation_errors(self):
+    with self.assertRaisesRegex(ValueError, 'capacity must be >= 0'):
+      common.KVCacheState.zeros(2, -1, 2, 4, jnp.float32)
+
+    ringbuffer_cache = common.KVCacheState.zeros(
+        2, 3, 2, 4, jnp.float32, use_ringbuffer=True
+    )
+    keys_two_steps = jnp.zeros((2, 2, 2, 4), dtype=jnp.float32)
+    mask_two_steps = jnp.ones((2, 2), dtype=jnp.bool_)
+    with self.assertRaisesRegex(
+        ValueError, 'use_kv_cache_ringbuffer requires a step size of 1'
+    ):
+      ringbuffer_cache.prepare_step(
+          keys_two_steps, keys_two_steps, mask_two_steps
+      )
+    with self.assertRaisesRegex(
+        ValueError, 'use_kv_cache_ringbuffer requires a step size of 1'
+    ):
+      ringbuffer_cache.finalize_step(
+          ringbuffer_cache, keys_two_steps, keys_two_steps, mask_two_steps
+      )
+
+    with self.assertRaisesRegex(ValueError, 'matching time dimension'):
+      ringbuffer_cache.prepare_step(
+          keys_two_steps, keys_two_steps, jnp.ones((2, 1), dtype=jnp.bool_)
+      )
+
+    with self.assertRaisesRegex(ValueError, 'position presence'):
+      ringbuffer_cache.prepare_step(
+          keys_two_steps[:, :1],
+          keys_two_steps[:, :1],
+          mask_two_steps[:, :1],
+          position=jnp.zeros((2, 1), dtype=jnp.int32),
+      )
+
+    bad_bundle = common.KVBundle(
+        keys=keys_two_steps[:, :1],
+        values=keys_two_steps[:, :1],
+        segment_ids=None,
+        position=None,
+        mask=None,
+    )
+    with self.assertRaisesRegex(ValueError, 'non-None mask'):
+      ringbuffer_cache.prepare_bundle_step(bad_bundle)
 
 
 if __name__ == '__main__':

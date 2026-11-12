@@ -519,29 +519,15 @@ class DotProductSelfAttentionV2(types.Emitting):
     kv_buffer_size = max_past_horizon + max_future_horizon
 
     num_kv_heads = self.config.num_kv_heads or self.config.num_heads
-    kv_zero_values = jnp.zeros(
-        (
-            batch_size,
-            kv_buffer_size,
-            num_kv_heads,
-            self.config.units_per_head,
-        ),
-        dtype=compute_dtype,
-    )
-    kv_zero_mask = jnp.zeros(
-        [batch_size, kv_buffer_size], dtype=types.MASK_DTYPE
-    )
-    kv_zero_ids = jnp.zeros(
-        [batch_size, kv_buffer_size],
-        dtype=jnp.int32,
-    )
-
-    kv_bundle = common.KVBundle(
-        keys=kv_zero_values,
-        values=kv_zero_values,
-        segment_ids=kv_zero_ids if self.config.segment_ids_name else None,
-        position=kv_zero_ids,
-        mask=kv_zero_mask,
+    kv_cache = common.KVCacheState.zeros(
+        batch_size,
+        kv_buffer_size,
+        num_kv_heads,
+        self.config.units_per_head,
+        compute_dtype,
+        use_ringbuffer=self.config.use_kv_cache_ringbuffer,
+        track_position=True,
+        track_segment_ids=bool(self.config.segment_ids_name),
     )
 
     # If we have a finite future horizon, we cannot produce outputs for timestep
@@ -572,7 +558,7 @@ class DotProductSelfAttentionV2(types.Emitting):
     else:
       query_delay_buffer = ()
 
-    if self.config.use_kv_cache_ringbuffer or not self.config.position_name:
+    if not self.config.position_name:
       time_step = jnp.zeros((batch_size,), dtype=jnp.int32)
     else:
       time_step = None
@@ -580,7 +566,6 @@ class DotProductSelfAttentionV2(types.Emitting):
     query_input_spec = types.ShapeDType(
         (self.config.num_heads, self.config.units_per_head), compute_dtype
     )
-    num_kv_heads = self.config.num_kv_heads or self.config.num_heads
     key_value_input_spec = types.ShapeDType(
         (num_kv_heads, self.config.units_per_head), compute_dtype
     )
@@ -618,7 +603,7 @@ class DotProductSelfAttentionV2(types.Emitting):
     )
 
     return (
-        kv_bundle,
+        kv_cache,
         time_step,
         query_network_state,
         key_network_state,
@@ -673,7 +658,7 @@ class DotProductSelfAttentionV2(types.Emitting):
     compute_dtype = x_queries.dtype
 
     (
-        kv_bundle,
+        kv_cache,
         time_step,
         query_network_state,
         key_network_state,
@@ -707,8 +692,6 @@ class DotProductSelfAttentionV2(types.Emitting):
       )
     else:
       x_segment_ids = None
-
-    kv_buffer_size = kv_bundle.keys.shape[1]
 
     if self.query_network:
       x_queries, query_network_state = self.query_network.step(
@@ -754,18 +737,7 @@ class DotProductSelfAttentionV2(types.Emitting):
         mask=combined_mask,
     )
 
-    if self.config.use_kv_cache_ringbuffer:
-      if x_queries.shape[1] != 1:
-        raise ValueError(
-            'use_kv_cache_ringbuffer requires a step size of 1. Got:'
-            f' {x_queries.shape=}'
-        )
-    else:
-      # To process a step, concatenate our kv_buffer_size KV buffer with the
-      # input source.shape[1] timesteps.
-      kv_bundle = jax.tree.map(
-          lambda a, b: jnp.concatenate([a, b], axis=1), kv_bundle, new_kv_bundle
-      )
+    kv_buffers, attn_kv = kv_cache.prepare_bundle_step(new_kv_bundle)
 
     # If we have a query delay buffer, we need to insert the current block of
     # queries into it, and pop the oldest x_values_time queries off. If no query
@@ -785,7 +757,7 @@ class DotProductSelfAttentionV2(types.Emitting):
 
       # Use the oldest x_values_time queries as the current step's queries. They
       # each have max_future_horizon context available in
-      # kv_buffer_keys/kv_buffer_values so we can produce valid output for them.
+      # kv_cache so we can produce valid output for them.
       new_query_bundle = jax.tree.map(
           lambda a: a[:, :x_values_time], query_delay_buffer
       )
@@ -796,17 +768,14 @@ class DotProductSelfAttentionV2(types.Emitting):
       )
 
     # Compute context vectors:
-    if self.config.use_kv_cache_ringbuffer:
-      kv_buffers = (kv_bundle, new_kv_bundle)
+    if kv_cache.use_ringbuffer:
       key_block_sizes = (
           self.config.flash_attention_key_block_size,
           x_keys.shape[1],
       )
-      num_self_kv_bundles = 2
     else:
-      kv_buffers = (kv_bundle,)
       key_block_sizes = (self.config.flash_attention_key_block_size,)
-      num_self_kv_bundles = 1
+    num_self_kv_bundles = len(kv_buffers)
 
     attention_mask_fns = self._get_attention_mask_fns(
         num_self_kv_bundles=num_self_kv_bundles
@@ -842,28 +811,13 @@ class DotProductSelfAttentionV2(types.Emitting):
         dataclasses.replace(new_query_bundle, mask=None), kv_buffers
     )
 
-    # Update KV caches and state.
-    if self.config.use_kv_cache_ringbuffer:
-      # Write latest keys, values and masks to the appropriate position in the
-      # KV cache ring buffers.
-      i = time_step % kv_buffer_size
-      assert combined_mask.shape[1] == x_keys.shape[1]
-      assert x_values.shape[1] == x_keys.shape[1]
-
-      update_fn = jax.vmap(lambda x, u, i: x.at[i].set(u.squeeze(0)))
-
-      kv_bundle = jax.tree.map(
-          lambda a, b: update_fn(a, b, i), kv_bundle, new_kv_bundle
-      )
-    else:
-      # Preserve last kv_buffer_size timesteps as state for next step.
-      kv_bundle = jax.tree.map(lambda a: a[:, -kv_buffer_size:], kv_bundle)
+    kv_cache = kv_cache.finalize_bundle_step(attn_kv, new_kv_bundle)
 
     if time_step is not None:
       time_step = time_step + x_values_time
 
     state = (
-        kv_bundle,
+        kv_cache,
         time_step,
         query_network_state,
         key_network_state,

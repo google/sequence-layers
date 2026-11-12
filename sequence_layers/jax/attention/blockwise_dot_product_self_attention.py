@@ -294,29 +294,16 @@ class BlockwiseDotProductSelfAttention(types.Emitting):
     kv_buffer_size = max_past_horizon + max_future_horizon
 
     num_kv_heads = self.config.num_kv_heads or self.config.num_heads
-    kv_zero_values = jnp.zeros(
-        (
-            batch_size,
-            kv_buffer_size,
-            num_kv_heads,
-            self.config.units_per_head,
-        ),
-        dtype=compute_dtype,
-    )
-    kv_zero_mask = jnp.zeros(
-        [batch_size, kv_buffer_size], dtype=types.MASK_DTYPE
-    )
-    kv_zero_ids = jnp.zeros(
-        [batch_size, kv_buffer_size],
-        dtype=jnp.int32,
-    )
-
-    kv_bundle = common.KVBundle(
-        keys=kv_zero_values,
-        values=kv_zero_values,
-        segment_ids=kv_zero_ids if self.config.segment_ids_name else None,
-        position=kv_zero_ids,
-        mask=kv_zero_mask,
+    kv_cache = common.KVCacheState.zeros(
+        batch_size,
+        kv_buffer_size,
+        num_kv_heads,
+        self.config.units_per_head,
+        compute_dtype,
+        use_ringbuffer=self.config.use_kv_cache_ringbuffer,
+        allow_multi_step_ringbuffer=True,
+        track_position=True,
+        track_segment_ids=bool(self.config.segment_ids_name),
     )
 
     # If we have a finite future horizon, we cannot produce outputs for timestep
@@ -347,7 +334,7 @@ class BlockwiseDotProductSelfAttention(types.Emitting):
     else:
       query_delay_buffer = ()
 
-    if self.config.use_kv_cache_ringbuffer or not self.config.position_name:
+    if not self.config.position_name:
       time_step = jnp.zeros((batch_size,), dtype=jnp.int32)
     else:
       time_step = None
@@ -355,7 +342,6 @@ class BlockwiseDotProductSelfAttention(types.Emitting):
     query_input_spec = types.ShapeDType(
         (self.config.num_heads, self.config.units_per_head), compute_dtype
     )
-    num_kv_heads = self.config.num_kv_heads or self.config.num_heads
     key_value_input_spec = types.ShapeDType(
         (num_kv_heads, self.config.units_per_head), compute_dtype
     )
@@ -389,7 +375,7 @@ class BlockwiseDotProductSelfAttention(types.Emitting):
       value_network_state = ()
 
     return (
-        kv_bundle,
+        kv_cache,
         time_step,
         query_network_state,
         key_network_state,
@@ -443,7 +429,7 @@ class BlockwiseDotProductSelfAttention(types.Emitting):
     compute_dtype = x_queries.dtype
 
     (
-        kv_bundle,
+        kv_cache,
         time_step,
         query_network_state,
         key_network_state,
@@ -476,8 +462,6 @@ class BlockwiseDotProductSelfAttention(types.Emitting):
       )
     else:
       x_segment_ids = None
-
-    kv_buffer_size = kv_bundle.keys.shape[1]
 
     if self.query_network:
       x_queries, query_network_state = self.query_network.step(
@@ -523,12 +507,7 @@ class BlockwiseDotProductSelfAttention(types.Emitting):
         mask=combined_mask,
     )
 
-    # To process a step, concatenate our kv_buffer_size KV buffer with the
-    # input source.shape[1] timesteps if not using ringbuffer.
-    if not self.config.use_kv_cache_ringbuffer:
-      kv_bundle = jax.tree.map(
-          lambda a, b: jnp.concatenate([a, b], axis=1), kv_bundle, new_kv_bundle
-      )
+    kv_buffers, attn_kv = kv_cache.prepare_bundle_step(new_kv_bundle)
 
     # If we have a query delay buffer, we need to insert the current block of
     # queries into it, and pop the oldest x_values_time queries off. If no query
@@ -552,7 +531,7 @@ class BlockwiseDotProductSelfAttention(types.Emitting):
 
       # Use the oldest x_values_time queries as the current step's queries. They
       # each have max_future_horizon context available in
-      # kv_buffer_keys/kv_buffer_values so we can produce valid output for them.
+      # kv_cache so we can produce valid output for them.
       new_query_bundle = jax.tree.map(
           lambda a: a[:, :x_values_time], query_delay_buffer
       )
@@ -563,10 +542,6 @@ class BlockwiseDotProductSelfAttention(types.Emitting):
       )
 
     # Compute context vectors:
-    if self.config.use_kv_cache_ringbuffer:
-      kv_buffers = (kv_bundle, new_kv_bundle)
-    else:
-      kv_buffers = (kv_bundle,)
     key_block_sizes = self.config.flash_attention_key_block_size
 
     attention_mask_fns = []
@@ -602,46 +577,13 @@ class BlockwiseDotProductSelfAttention(types.Emitting):
         experimental_accumulate_logits_in_float32=self.config.experimental_accumulate_logits_in_float32,
     )
 
-    # Update KV caches and state.
-    if self.config.use_kv_cache_ringbuffer:
-      if kv_buffer_size > 0:
-        i = time_step % kv_buffer_size
-
-        def update_ringbuffer(x, u, idx):
-          indices = (idx + jnp.arange(x_values_time)) % kv_buffer_size
-          return x.at[indices].set(u)
-
-        update_fn = jax.vmap(update_ringbuffer)
-
-        kv_bundle_keys = update_fn(kv_bundle.keys, new_kv_bundle.keys, i)
-        kv_bundle_values = update_fn(kv_bundle.values, new_kv_bundle.values, i)
-        kv_bundle_mask = update_fn(kv_bundle.mask, new_kv_bundle.mask, i)
-        kv_bundle_position = update_fn(
-            kv_bundle.position, new_kv_bundle.position, i
-        )
-
-        kv_bundle_segment_ids = None
-        if self.config.segment_ids_name:
-          kv_bundle_segment_ids = update_fn(
-              kv_bundle.segment_ids, new_kv_bundle.segment_ids, i
-          )
-
-        kv_bundle = common.KVBundle(
-            keys=kv_bundle_keys,
-            values=kv_bundle_values,
-            segment_ids=kv_bundle_segment_ids,
-            position=kv_bundle_position,
-            mask=kv_bundle_mask,
-        )
-    else:
-      # Preserve last kv_buffer_size timesteps as state for next step.
-      kv_bundle = jax.tree.map(lambda a: a[:, -kv_buffer_size:], kv_bundle)
+    kv_cache = kv_cache.finalize_bundle_step(attn_kv, new_kv_bundle)
 
     if time_step is not None:
       time_step = time_step + x_values_time
 
     state = (
-        kv_bundle,
+        kv_cache,
         time_step,
         query_network_state,
         key_network_state,

@@ -33,6 +33,20 @@ from sequence_layers.jax import utils
 from sequence_layers.jax._src import dataclass_repr
 from sequence_layers.jax._src import types
 
+__all__ = (
+    # go/keep-sorted start
+    'CombinedQueryKeyValueProjection',
+    'CrossAttentionEmits',
+    'InputProjectionModule',
+    'QueryAndKeyValueProjection',
+    'QueryAndSharedKeyValueProjection',
+    'QueryKeyValueProjectionConfig',
+    'RelativePositionEmbedding',
+    'SelfAttentionEmits',
+    'SeparateQueryKeyValueProjection',
+    # go/keep-sorted end
+)
+
 # A negative enough value such that it underflows to a hard zero in softmax.
 _INVALID_LOGIT_VALUE = -1e9
 
@@ -1508,6 +1522,605 @@ class KVBundle:
   # The validity mask of the keys / values. Can be None for key/values that
   # don't need masking.
   mask: jt.Float[jt.ArrayT, '#b t'] | None
+
+
+def _broadcast_metadata(
+    name: str,
+    value: jax.Array | None,
+    expected_shape: tuple[int, int],
+) -> jax.Array | None:
+  """Broadcasts optional metadata (`position` or `segment_ids`) to 2D shape."""
+  if value is None or value.shape == expected_shape:
+    return value
+  try:
+    return jnp.broadcast_to(value, expected_shape)
+  except ValueError as exc:
+    raise ValueError(
+        f'Expected {name} to be broadcastable to {expected_shape}, got'
+        f' {value.shape=}.'
+    ) from exc
+
+
+def _validate_kv_cache_state(
+    cache: 'KVCacheState',
+) -> tuple[int, int, int, int]:
+  """Validates unstacked KVCacheState shapes and returns `(b, t, n, h)`."""
+  if cache.keys.ndim != 4:
+    raise ValueError(
+        'Expected 4D [batch_size, capacity, num_kv_heads, units_per_head] keys'
+        ' on KVCacheState (methods cannot be called on stacked caches), got'
+        f' {cache.keys.shape=}.'
+    )
+  batch_size, capacity, num_kv_heads, units_per_head = cache.keys.shape
+  if cache.values.shape != cache.keys.shape:
+    raise ValueError(
+        'Expected KVCacheState values shape to match keys shape'
+        f' {cache.keys.shape}, got {cache.values.shape=}.'
+    )
+  expected_mask_shape = (batch_size, capacity)
+  if cache.mask.shape != expected_mask_shape:
+    raise ValueError(
+        f'Expected KVCacheState mask shape {expected_mask_shape}, got'
+        f' {cache.mask.shape=}.'
+    )
+  if cache.position is not None and cache.position.shape != expected_mask_shape:
+    raise ValueError(
+        f'Expected KVCacheState position shape {expected_mask_shape}, got'
+        f' {cache.position.shape=}.'
+    )
+  if (
+      cache.segment_ids is not None
+      and cache.segment_ids.shape != expected_mask_shape
+  ):
+    raise ValueError(
+        f'Expected KVCacheState segment_ids shape {expected_mask_shape}, got'
+        f' {cache.segment_ids.shape=}.'
+    )
+  if cache.use_ringbuffer:
+    if cache.cache_index is None:
+      raise ValueError('Ringbuffer KVCacheState requires cache_index.')
+    if cache.cache_index.shape != (batch_size,):
+      raise ValueError(
+          f'Expected KVCacheState cache_index shape {(batch_size,)}, got'
+          f' {cache.cache_index.shape=}.'
+      )
+  elif cache.cache_index is not None:
+    raise ValueError(
+        'Non-ringbuffer KVCacheState expected cache_index=None, got'
+        f' {cache.cache_index.shape=}.'
+    )
+  return batch_size, capacity, num_kv_heads, units_per_head
+
+
+def _validate_kv_cache_step_inputs(
+    cache: 'KVCacheState',
+    keys: jax.Array,
+    values: jax.Array,
+    mask: jax.Array,
+    position: jax.Array | None,
+    segment_ids: jax.Array | None,
+) -> tuple[int, jax.Array, jax.Array | None, jax.Array | None]:
+  """Validates step array shapes against `cache` and broadcasts metadata."""
+  batch_size, _, num_kv_heads, units_per_head = _validate_kv_cache_state(cache)
+  if keys.ndim != 4:
+    raise ValueError(
+        'Expected 4D [batch_size, step_time, num_kv_heads, units_per_head] step'
+        f' keys, got {keys.shape=}.'
+    )
+  step_time = keys.shape[1]
+  expected_kv_shape = (batch_size, step_time, num_kv_heads, units_per_head)
+  if keys.shape != expected_kv_shape:
+    raise ValueError(
+        f'Expected step keys shape {expected_kv_shape} compatible with'
+        f' KVCacheState keys shape {cache.keys.shape}, got {keys.shape=}.'
+    )
+  if values.shape != expected_kv_shape:
+    raise ValueError(
+        f'Expected step values shape {expected_kv_shape} (matching time'
+        f' dimension and KVCacheState keys shape {cache.keys.shape}), got'
+        f' {values.shape=}.'
+    )
+  expected_mask_shape = (batch_size, step_time)
+  if (
+      mask.ndim != 2
+      or mask.shape[1] != step_time
+      or mask.shape[0] not in (1, batch_size)
+  ):
+    raise ValueError(
+        f'Expected 2D step mask with batch size {batch_size} (or 1) and'
+        f' matching time dimension {step_time}, got {mask.shape=}.'
+    )
+  if mask.shape != expected_mask_shape:
+    mask = jnp.broadcast_to(mask, expected_mask_shape)
+  if (cache.position is None) != (position is None):
+    raise ValueError(
+        'Expected position presence to match KVCacheState:'
+        f' cache has {cache.position is not None}, got {position is not None}.'
+    )
+  if (cache.segment_ids is None) != (segment_ids is None):
+    raise ValueError(
+        'Expected segment_ids presence to match KVCacheState:'
+        f' cache has {cache.segment_ids is not None}, got'
+        f' {segment_ids is not None}.'
+    )
+  position = _broadcast_metadata('position', position, expected_mask_shape)
+  segment_ids = _broadcast_metadata(
+      'segment_ids', segment_ids, expected_mask_shape
+  )
+  if (
+      cache.use_ringbuffer
+      and not cache.allow_multi_step_ringbuffer
+      and step_time != 1
+  ):
+    raise ValueError(
+        f'use_kv_cache_ringbuffer requires a step size of 1. Got: {keys.shape=}'
+    )
+  return step_time, mask, position, segment_ids
+
+
+class KVCacheState(struct.PyTreeNode):
+  """State for a key-value cache in attention layers.
+
+  Stores projected keys, values, and their shared validity mask (plus optional
+  token positions and segment IDs), supporting both concat-and-slice sliding
+  windows and ringbuffer updates.
+  """
+
+  # [batch_size, capacity, num_kv_heads, units_per_head]
+  keys: jax.Array
+  # [batch_size, capacity, num_kv_heads, units_per_head]
+  values: jax.Array
+  # [batch_size, capacity]
+  mask: jax.Array
+  # Optional [batch_size, capacity] int32 positions.
+  position: jax.Array | None = None
+  # Optional [batch_size, capacity] int32 segment IDs.
+  segment_ids: jax.Array | None = None
+  # Optional [batch_size] int32 write cursor when use_ringbuffer is True.
+  cache_index: jax.Array | None = None
+  # Whether updates write into a ringbuffer instead of concat-and-slice.
+  use_ringbuffer: bool = struct.field(pytree_node=False, default=False)
+  # Whether ringbuffer updates allow step sizes other than 1.
+  allow_multi_step_ringbuffer: bool = struct.field(
+      pytree_node=False, default=False
+  )
+
+  @classmethod
+  def zeros(
+      cls,
+      batch_size: int,
+      capacity: int,
+      num_kv_heads: int,
+      units_per_head: int,
+      dtype: types.DType,
+      *,
+      use_ringbuffer: bool = False,
+      allow_multi_step_ringbuffer: bool = False,
+      track_position: bool = False,
+      track_segment_ids: bool = False,
+  ) -> 'KVCacheState':
+    """Creates an empty (all-invalid) KV cache state of the given capacity.
+
+    Args:
+      batch_size: Leading batch size of the cache buffers.
+      capacity: Maximum number of cached timesteps along axis 1.
+      num_kv_heads: Number of key/value attention heads.
+      units_per_head: Channel dimension per attention head.
+      dtype: Data type for cached keys and values.
+      use_ringbuffer: Whether updates write into a circular buffer instead of
+        concat-and-slice sliding windows.
+      allow_multi_step_ringbuffer: Whether ringbuffer updates allow step sizes
+        other than 1.
+      track_position: Whether to allocate and track int32 token positions.
+      track_segment_ids: Whether to allocate and track int32 segment IDs.
+
+    Returns:
+      An all-invalid `KVCacheState` initialized to zeros.
+
+    Raises:
+      ValueError: If `capacity` is negative.
+    """
+    if capacity < 0:
+      raise ValueError(f'KV cache capacity must be >= 0, got {capacity}.')
+    kv_zeros = jnp.zeros(
+        (batch_size, capacity, num_kv_heads, units_per_head),
+        dtype=dtype,
+    )
+    mask_zeros = jnp.zeros((batch_size, capacity), dtype=types.MASK_DTYPE)
+    id_zeros = (
+        jnp.zeros((batch_size, capacity), dtype=jnp.int32)
+        if (track_position or track_segment_ids)
+        else None
+    )
+    cache = cls(
+        keys=kv_zeros,
+        values=kv_zeros,
+        mask=mask_zeros,
+        position=id_zeros if track_position else None,
+        segment_ids=id_zeros if track_segment_ids else None,
+        cache_index=(
+            jnp.zeros((batch_size,), dtype=jnp.int32)
+            if use_ringbuffer
+            else None
+        ),
+        use_ringbuffer=use_ringbuffer,
+        allow_multi_step_ringbuffer=allow_multi_step_ringbuffer,
+    )
+    _validate_kv_cache_state(cache)
+    return cache
+
+  @classmethod
+  def from_sequences(
+      cls,
+      keys: types.Sequence,
+      values: types.Sequence,
+      *,
+      position: jax.Array | None = None,
+      segment_ids: jax.Array | None = None,
+  ) -> 'KVCacheState':
+    """Creates a static KV cache state from key and value sequences.
+
+    Args:
+      keys: Key sequence whose invalid timesteps will be zero-masked.
+      values: Value sequence whose invalid timesteps will be zero-masked.
+      position: Optional token positions broadcastable to `[batch_size,
+        capacity]`.
+      segment_ids: Optional segment IDs broadcastable to `[batch_size,
+        capacity]`.
+
+    Returns:
+      A static `KVCacheState` combining the validity masks of `keys` and
+      `values`.
+
+    Raises:
+      ValueError: If `keys` or `values` are not 4D, differ in shape, or have
+        incompatible metadata shapes.
+    """
+    if keys.values.ndim != 4:
+      raise ValueError(
+          'Expected 4D [batch_size, capacity, num_kv_heads, units_per_head]'
+          f' keys sequence for KVCacheState, got {keys.values.shape=}.'
+      )
+    if values.values.shape != keys.values.shape:
+      raise ValueError(
+          'Expected values sequence shape to match keys sequence shape'
+          f' {keys.values.shape}, got {values.values.shape=}.'
+      )
+    keys = keys.mask_invalid()
+    values = values.mask_invalid()
+    mask = utils.combine_mask(keys.mask, values.mask)
+    expected_meta_shape = (keys.values.shape[0], keys.values.shape[1])
+    cache = cls(
+        keys=keys.values,
+        values=values.values,
+        mask=mask,
+        position=_broadcast_metadata('position', position, expected_meta_shape),
+        segment_ids=_broadcast_metadata(
+            'segment_ids', segment_ids, expected_meta_shape
+        ),
+    )
+    _validate_kv_cache_state(cache)
+    return cache
+
+  @property
+  def capacity(self) -> int:
+    """Maximum number of cached timesteps stored in this KV cache."""
+    _, capacity, _, _ = _validate_kv_cache_state(self)
+    return capacity
+
+  def to_kv_bundle(self) -> KVBundle:
+    """Converts this KV cache state into a KVBundle."""
+    _validate_kv_cache_state(self)
+    return KVBundle(
+        keys=self.keys,
+        values=self.values,
+        segment_ids=self.segment_ids,
+        position=self.position,
+        mask=self.mask,
+    )
+
+  def to_masked_sequences(
+      self,
+  ) -> tuple[types.MaskedSequence, types.MaskedSequence]:
+    """Unpacks cached keys and values as MaskedSequence objects."""
+    _validate_kv_cache_state(self)
+    return (
+        types.MaskedSequence(self.keys, self.mask),
+        types.MaskedSequence(self.values, self.mask),
+    )
+
+  def prepare_step(
+      self,
+      keys: jax.Array,
+      values: jax.Array,
+      mask: jax.Array,
+      *,
+      position: jax.Array | None = None,
+      segment_ids: jax.Array | None = None,
+  ) -> 'KVCacheState':
+    """Returns the KV view to attend to for the current step.
+
+    For concat-and-slice caches, concatenates the cached history with the
+    current step's keys, values, and mask along the time axis. For ringbuffer
+    caches, validates the step size against `self.allow_multi_step_ringbuffer`
+    and returns `self` unchanged so attention can attend over the cached buffer
+    and current step separately without concatenation.
+
+    Args:
+      keys: Step keys of shape `[batch_size, step_time, num_kv_heads, units]`.
+      values: Step values of shape `[batch_size, step_time, num_kv_heads,
+        units]`.
+      mask: Step validity mask of shape `[#batch_size, step_time]`.
+      position: Optional step positions broadcastable to `[batch_size,
+        step_time]`.
+      segment_ids: Optional step segment IDs broadcastable to `[batch_size,
+        step_time]`.
+
+    Returns:
+      The `KVCacheState` view to attend to during the current step.
+
+    Raises:
+      ValueError: If `self` is stacked or malformed, `keys`/`values`/`mask`
+        shapes are incompatible, step metadata presence or shapes are invalid,
+        `cache_index` is missing in ringbuffer mode, or `step_time != 1` when
+        multi-step ringbuffer updates are disallowed.
+    """
+    _, mask, position, segment_ids = _validate_kv_cache_step_inputs(
+        self, keys, values, mask, position, segment_ids
+    )
+    if self.use_ringbuffer:
+      return self
+    return self.replace(
+        keys=jnp.concatenate([self.keys, keys], axis=1),
+        values=jnp.concatenate([self.values, values], axis=1),
+        mask=jnp.concatenate([self.mask, mask], axis=1),
+        position=(
+            jnp.concatenate([self.position, position], axis=1)
+            if self.position is not None and position is not None
+            else None
+        ),
+        segment_ids=(
+            jnp.concatenate([self.segment_ids, segment_ids], axis=1)
+            if self.segment_ids is not None and segment_ids is not None
+            else None
+        ),
+    )
+
+  def finalize_step(
+      self,
+      prepared_cache: 'KVCacheState',
+      keys: jax.Array,
+      values: jax.Array,
+      mask: jax.Array,
+      *,
+      position: jax.Array | None = None,
+      segment_ids: jax.Array | None = None,
+  ) -> 'KVCacheState':
+    """Computes the next step's KVCacheState after attention has executed.
+
+    Args:
+      prepared_cache: The `KVCacheState` returned by `prepare_step` for the
+        current step.
+      keys: Step keys of shape `[batch_size, step_time, num_kv_heads, units]`.
+      values: Step values of shape `[batch_size, step_time, num_kv_heads,
+        units]`.
+      mask: Step validity mask of shape `[#batch_size, step_time]`.
+      position: Optional step positions broadcastable to `[batch_size,
+        step_time]`.
+      segment_ids: Optional step segment IDs broadcastable to `[batch_size,
+        step_time]`.
+
+    Returns:
+      The updated `KVCacheState` of capacity `self.capacity` for the next step.
+
+    Raises:
+      ValueError: If `self` or `prepared_cache` is stacked or incompatible, step
+        shapes or metadata are invalid, or `step_time != 1` when multi-step
+        ringbuffer updates are disallowed.
+    """
+    batch_size, capacity, num_kv_heads, units_per_head = (
+        _validate_kv_cache_state(self)
+    )
+    step_time, mask, position, segment_ids = _validate_kv_cache_step_inputs(
+        self, keys, values, mask, position, segment_ids
+    )
+    _validate_kv_cache_state(prepared_cache)
+    expected_prepared_capacity = (
+        capacity if self.use_ringbuffer else capacity + step_time
+    )
+    expected_prepared_shape = (
+        batch_size,
+        expected_prepared_capacity,
+        num_kv_heads,
+        units_per_head,
+    )
+    if prepared_cache.keys.shape != expected_prepared_shape:
+      raise ValueError(
+          f'Expected prepared_cache keys shape {expected_prepared_shape}, got'
+          f' {prepared_cache.keys.shape=}.'
+      )
+    if (
+        prepared_cache.use_ringbuffer != self.use_ringbuffer
+        or prepared_cache.allow_multi_step_ringbuffer
+        != self.allow_multi_step_ringbuffer
+        or (prepared_cache.position is None) != (self.position is None)
+        or (prepared_cache.segment_ids is None) != (self.segment_ids is None)
+    ):
+      raise ValueError(
+          'Expected prepared_cache configuration and metadata presence to match'
+          ' KVCacheState.'
+      )
+
+    if not self.use_ringbuffer:
+      start = prepared_cache.keys.shape[1] - capacity
+      return prepared_cache.replace(
+          keys=prepared_cache.keys[:, start:],
+          values=prepared_cache.values[:, start:],
+          mask=prepared_cache.mask[:, start:],
+          position=(
+              prepared_cache.position[:, start:]
+              if prepared_cache.position is not None
+              else None
+          ),
+          segment_ids=(
+              prepared_cache.segment_ids[:, start:]
+              if prepared_cache.segment_ids is not None
+              else None
+          ),
+      )
+
+    cache_index = self.cache_index
+    assert cache_index is not None
+    if capacity == 0 or step_time == 0:
+      return self
+
+    write_len = min(step_time, capacity)
+    skip = step_time - write_len
+    write_start = (cache_index + skip) % capacity
+
+    if write_len == 1:
+      update_fn = jax.vmap(
+          lambda buffer, step_slice, write_index: buffer.at[write_index].set(
+              step_slice.squeeze(0)
+          )
+      )
+    else:
+
+      def _write_multi(
+          buffer: jax.Array, step_slice: jax.Array, write_index: jax.Array
+      ) -> jax.Array:
+        indices = (
+            write_index + jnp.arange(write_len, dtype=write_index.dtype)
+        ) % capacity
+        return buffer.at[indices].set(step_slice)
+
+      update_fn = jax.vmap(_write_multi)
+
+    def _apply_update(buffer: jax.Array, step_array: jax.Array) -> jax.Array:
+      return update_fn(buffer, step_array[:, skip:], write_start)
+
+    return self.replace(
+        keys=_apply_update(self.keys, keys),
+        values=_apply_update(self.values, values),
+        mask=_apply_update(self.mask, mask),
+        position=(
+            _apply_update(self.position, position)
+            if self.position is not None and position is not None
+            else None
+        ),
+        segment_ids=(
+            _apply_update(self.segment_ids, segment_ids)
+            if self.segment_ids is not None and segment_ids is not None
+            else None
+        ),
+        cache_index=(cache_index + step_time) % capacity,
+    )
+
+  def prepare_bundle_step(
+      self,
+      step_bundle: KVBundle,
+  ) -> tuple[tuple[KVBundle, ...], 'KVCacheState']:
+    """Prepares self-attention KVBundle(s) for KVBundle-based attention.
+
+    Args:
+      step_bundle: Current step's `KVBundle` with a non-None validity `mask`.
+
+    Returns:
+      A `(kv_bundles, prepared_cache)` tuple containing the `KVBundle`s to pass
+      to a `KVBundle`-based attention method and the prepared `KVCacheState` for
+      `finalize_step`.
+
+    Raises:
+      ValueError: If `self` is stacked or malformed, `step_bundle.mask` is
+        `None`, or step validation fails.
+    """
+    _validate_kv_cache_state(self)
+    if step_bundle.mask is None:
+      raise ValueError('KVCacheState requires a non-None mask in KVBundle.')
+    prepared = self.prepare_step(
+        step_bundle.keys,
+        step_bundle.values,
+        step_bundle.mask,
+        position=step_bundle.position,
+        segment_ids=step_bundle.segment_ids,
+    )
+    if self.use_ringbuffer:
+      return (prepared.to_kv_bundle(), step_bundle), prepared
+    return (prepared.to_kv_bundle(),), prepared
+
+  def finalize_bundle_step(
+      self,
+      prepared_cache: 'KVCacheState',
+      step_bundle: KVBundle,
+  ) -> 'KVCacheState':
+    """Finalizes KVCacheState after a KVBundle-based attention step.
+
+    Args:
+      prepared_cache: The `KVCacheState` returned by `prepare_bundle_step`.
+      step_bundle: Current step's `KVBundle` with a non-None validity `mask`.
+
+    Returns:
+      The updated `KVCacheState` for the next step.
+
+    Raises:
+      ValueError: If `self` or `prepared_cache` is stacked or malformed,
+        `step_bundle.mask` is `None`, or step validation fails.
+    """
+    _validate_kv_cache_state(self)
+    if step_bundle.mask is None:
+      raise ValueError('KVCacheState requires a non-None mask in KVBundle.')
+    return self.finalize_step(
+        prepared_cache,
+        step_bundle.keys,
+        step_bundle.values,
+        step_bundle.mask,
+        position=step_bundle.position,
+        segment_ids=step_bundle.segment_ids,
+    )
+
+  def update(
+      self,
+      keys: jax.Array,
+      values: jax.Array,
+      mask: jax.Array,
+      *,
+      position: jax.Array | None = None,
+      segment_ids: jax.Array | None = None,
+  ) -> 'KVCacheState':
+    """Updates the KV cache with a step's keys, values, and mask.
+
+    Args:
+      keys: Step keys of shape `[batch_size, step_time, num_kv_heads, units]`.
+      values: Step values of shape `[batch_size, step_time, num_kv_heads,
+        units]`.
+      mask: Step validity mask of shape `[batch_size, step_time]`.
+      position: Optional step positions broadcastable to `[batch_size,
+        step_time]`.
+      segment_ids: Optional step segment IDs broadcastable to `[batch_size,
+        step_time]`.
+
+    Returns:
+      The updated `KVCacheState` after preparing and finalizing the step.
+
+    Raises:
+      ValueError: If step shapes, metadata presence, or ringbuffer step size are
+        invalid.
+    """
+    prepared = self.prepare_step(
+        keys,
+        values,
+        mask,
+        position=position,
+        segment_ids=segment_ids,
+    )
+    return self.finalize_step(
+        prepared,
+        keys,
+        values,
+        mask,
+        position=position,
+        segment_ids=segment_ids,
+    )
 
 
 @struct.dataclass

@@ -1911,11 +1911,7 @@ class ReceptiveFieldUtilsTest(test_utils.SequenceLayerTest):
     )
 
     self.assertEqual(_seq_to_spec(output), output_spec)
-    for s, s_spec in zip(state, state_spec):
-      if isinstance(s, tuple) and not s:
-        self.assertEqual(s, s_spec)
-      else:
-        self.assertEqual(_array_to_spec(s), s_spec)
+    self.assertEqual(jax.tree.map(_array_to_spec, state), state_spec)
     self.assertEqual(
         _seq_to_spec(emits.probabilities), emits_spec.probabilities
     )
