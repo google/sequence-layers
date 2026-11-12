@@ -3504,7 +3504,7 @@ def local_dot_product_attention(
     compute_dtype: Any | types.DType | None,
     num_sink_positions: int,
     sink_key_logits: jt.Float[jt.ArrayT, 'b nq q s'] | None,
-    sink_value_embeddings: jt.Float[jt.ArrayT, 's nq h'] | None,
+    sink_value_embeddings: jt.Float[jt.ArrayT, 's nk h'] | None,
     experimental_accumulate_logits_in_float32: bool = False,
 ) -> tuple[
     jt.Float[jt.ArrayT, 'b q nq h'],
@@ -3538,10 +3538,13 @@ def local_dot_product_attention(
   this implementation defines max_past_horizon as only past timesteps.
 
   Args:
-    queries: A [batch, query_time, num_heads, units_per_head] tensor of queries.
-    keys: A [batch, key_time, num_heads, units_per_head] tensor of keys.
+    queries: A [batch, query_time, num_query_heads, units_per_head] tensor of
+      queries.
+    keys: A [batch, key_time, num_key_value_heads, units_per_head] tensor of
+      keys.
     keys_mask: A [batch, key_time] mask matrix for the keys.
-    values: A [batch, key_time, num_heads, units_per_head] tensor of values.
+    values: A [batch, key_time, num_key_value_heads, units_per_head] tensor of
+      values.
     block_size: The block size of queries to process at once. Peak memory usage
       scales by block_size * (past_context + block_size + future_context).
     max_past_horizon: The amount of past context that each query can attend to.
@@ -3582,13 +3585,18 @@ def local_dot_product_attention(
       attention probabilities (for debugging).
   """
   del num_sink_positions
+  if zero_fully_masked and sink_key_logits is not None:
+    raise ValueError('zero_fully_masked and sink_key_logits are incompatible.')
+
   num_heads, units_per_head = queries.shape[-2:]
   num_kv_heads = keys.shape[2]
 
-  if num_heads != num_kv_heads:
+  if num_heads % num_kv_heads != 0:
+    raise ValueError(f'{num_heads=} must be divisible by {num_kv_heads=}')
+  num_query_heads_per_kv_head = num_heads // num_kv_heads
+  if num_query_heads_per_kv_head > 1 and get_logits_fn is not None:
     raise NotImplementedError(
-        f'_local_dot_product_attention requires {num_heads=} =='
-        f' {num_kv_heads=}.'
+        f'get_logits_fn is incompatible with {num_heads=} != {num_kv_heads=}.'
     )
 
   q_dtype = utils.get_promoted_dtype(queries.dtype, dtype=compute_dtype)
@@ -3685,13 +3693,30 @@ def local_dot_product_attention(
     logit_element_type = (
         jnp.float32 if experimental_accumulate_logits_in_float32 else None
     )
-    logits = jnp.einsum(
-        'BNuwH,BNucH->BNuwc',
-        queries_blocks,
-        keys_blocks,
-        precision=precision,
-        preferred_element_type=logit_element_type,
-    )
+    if num_query_heads_per_kv_head == 1:
+      logits = jnp.einsum(
+          'BNuwH,BNucH->BNuwc',
+          queries_blocks,
+          keys_blocks,
+          precision=precision,
+          preferred_element_type=logit_element_type,
+      )
+    else:
+      grouped_queries_blocks = utils.split_dimension(
+          queries_blocks,
+          axis=1,
+          shape=(num_kv_heads, num_query_heads_per_kv_head),
+      )
+      logits = jnp.einsum(
+          'BKQuwH,BKucH->BKQuwc',
+          grouped_queries_blocks,
+          keys_blocks,
+          precision=precision,
+          preferred_element_type=logit_element_type,
+      )
+      logits = logits.reshape(
+          (batch_size, num_heads, num_query_blocks, block_size, context_size)
+      )
 
   # Cap attention logits before masking.
   if attention_logits_soft_cap:
@@ -3760,12 +3785,25 @@ def local_dot_product_attention(
   # Contract the context windows dimension (c) into per-head context vectors
   # across each local block: [batch, num_heads, num_query_blocks, block_size,
   # units_per_head].
-  context_vectors = jnp.einsum(
-      'BNuwc,BNucH->BNuwH',
-      probabilities,
-      values_blocks.astype(qkv_dtype),
-      precision=precision,
-  )
+  if num_query_heads_per_kv_head == 1:
+    context_vectors = jnp.einsum(
+        'BNuwc,BNucH->BNuwH',
+        probabilities,
+        values_blocks.astype(qkv_dtype),
+        precision=precision,
+    )
+  else:
+    grouped_probabilities = utils.split_dimension(
+        probabilities,
+        axis=1,
+        shape=(num_kv_heads, num_query_heads_per_kv_head),
+    )
+    context_vectors = jnp.einsum(
+        'BKQuwc,BKucH->BKQuwH',
+        grouped_probabilities,
+        values_blocks.astype(qkv_dtype),
+        precision=precision,
+    )
 
   context_vectors = jnp.reshape(
       context_vectors,

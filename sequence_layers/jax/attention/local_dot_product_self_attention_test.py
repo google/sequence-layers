@@ -11,11 +11,13 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+from typing import Literal
 from absl.testing import parameterized
 import jax
 import jax.numpy as jnp
 from sequence_layers.jax import position
 from sequence_layers.jax import test_utils
+from sequence_layers.jax.attention import common
 from sequence_layers.jax.attention import local_dot_product_self_attention
 from sequence_layers.jax.attention import test_utils as attention_test_utils
 from sequence_layers.jax.attention import transformer_xl_relative_position_embedding
@@ -543,6 +545,266 @@ class LocalDotProductSelfAttentionTest(test_utils.SequenceLayerTest):
             grad_atol=1e-5,
             grad_rtol=1e-5,
         )
+
+  @parameterized.product(
+      (
+          {
+              'input_projection': common.CombinedQueryKeyValueProjection(),
+              'num_heads': 3,
+              'num_kv_heads': None,
+          },
+          {
+              'input_projection': common.CombinedQueryKeyValueProjection(
+                  share_kv_projection=True
+              ),
+              'num_heads': 3,
+              'num_kv_heads': None,
+          },
+          {
+              'input_projection': common.SeparateQueryKeyValueProjection(),
+              'num_heads': 3,
+              'num_kv_heads': None,
+          },
+          {
+              'input_projection': common.SeparateQueryKeyValueProjection(),
+              'num_heads': 6,
+              'num_kv_heads': 3,
+          },
+          {
+              'input_projection': common.QueryAndKeyValueProjection(),
+              'num_heads': 3,
+              'num_kv_heads': None,
+          },
+          {
+              'input_projection': common.QueryAndKeyValueProjection(),
+              'num_heads': 6,
+              'num_kv_heads': 3,
+          },
+          {
+              'input_projection': common.QueryAndSharedKeyValueProjection(),
+              'num_heads': 3,
+              'num_kv_heads': None,
+          },
+          {
+              'input_projection': common.QueryAndSharedKeyValueProjection(),
+              'num_heads': 6,
+              'num_kv_heads': 3,
+          },
+      ),
+      attention_sinks=('none', 'embeddings', 'scalars'),
+  )
+  def test_projection_config(
+      self,
+      input_projection: common.QueryKeyValueProjectionConfig,
+      num_heads: int,
+      num_kv_heads: int | None,
+      attention_sinks: Literal['none', 'embeddings', 'scalars'],
+  ):
+    key = jax.random.PRNGKey(1234)
+    batch_size, units_per_head = 2, 5
+    max_past_horizon = 3
+    max_future_horizon = 3
+    block_size = 3
+    num_sink_embeddings = 2 if attention_sinks == 'embeddings' else 0
+    use_sink_scalars = attention_sinks == 'scalars'
+    l = local_dot_product_self_attention.LocalDotProductSelfAttention.Config(
+        num_heads=num_heads,
+        num_kv_heads=num_kv_heads,
+        units_per_head=units_per_head,
+        block_size=block_size,
+        input_projection=input_projection,
+        max_past_horizon=max_past_horizon,
+        max_future_horizon=max_future_horizon,
+        precision=jax.lax.Precision.HIGHEST,
+        num_sink_embeddings=num_sink_embeddings,
+        use_sink_scalars=use_sink_scalars,
+        name='local_dot_product_self_attention',
+    ).make()
+
+    x = test_utils.random_sequence(batch_size, 11, 2, random_mask=True)
+    l = self.init_and_bind_layer(key, l, x)
+
+    self.assertEqual(l.block_size, 1)
+    self.assertEqual(l.output_ratio, 1)
+    self.assertEqual(l.name, 'local_dot_product_self_attention')
+    self.assertEqual(
+        l.get_output_shape_for_sequence(x), (num_heads, units_per_head)
+    )
+    self.assertTrue(l.supports_step)
+    self.assertEqual(l.input_latency, max_future_horizon)
+
+    attention_test_utils.assert_param_dtypes_inits_shapes(
+        l,
+        x,
+        num_sink_embeddings=num_sink_embeddings,
+        use_sink_scalars=use_sink_scalars,
+        input_projection=input_projection,
+    )
+
+    self.verify_contract(
+        l,
+        x,
+        training=False,
+        grad_atol=1e-5,
+        grad_rtol=1e-5,
+    )
+
+  @parameterized.product(
+      input_projection=(
+          common.SeparateQueryKeyValueProjection(),
+          common.QueryAndKeyValueProjection(),
+          common.QueryAndSharedKeyValueProjection(),
+      ),
+      num_kv_heads=(1, 2),
+  )
+  def test_gqa_matches_mha_with_tiled_kv(self, input_projection, num_kv_heads):
+    key = jax.random.PRNGKey(1234)
+    batch_size, time, channels = 2, 11, 3
+    num_heads, units_per_head = 4, 5
+    x = test_utils.random_sequence(batch_size, time, channels, random_mask=True)
+
+    def make(n_kv):
+      return (
+          local_dot_product_self_attention.LocalDotProductSelfAttention.Config(
+              num_heads=num_heads,
+              num_kv_heads=n_kv,
+              units_per_head=units_per_head,
+              block_size=3,
+              max_past_horizon=3,
+              max_future_horizon=2,
+              input_projection=input_projection,
+              per_dim_scale=True,
+              num_sink_embeddings=1,
+              precision=jax.lax.Precision.HIGHEST,
+              name='local_dot_product_self_attention',
+          ).make()
+      )
+
+    gqa = self.init_and_bind_layer(
+        key, make(num_kv_heads), x, randomize_weights=True
+    )
+    mha = make(None)
+    mha_variables = mha.init(key, x, training=False)
+
+    # Query head n attends to KV head n // (num_heads // num_kv_heads).
+    def tile(g, m):
+      if g.shape == m.shape:
+        return g
+      return jnp.repeat(g, num_heads // num_kv_heads, axis=-2)
+
+    mha = mha.bind(jax.tree.map(tile, gqa.variables, mha_variables))
+    self.assertSequencesClose(
+        gqa.layer(x, training=False).mask_invalid(),
+        mha.layer(x, training=False).mask_invalid(),
+    )
+    self.verify_contract(
+        gqa,
+        x,
+        training=False,
+        grad_atol=1e-5,
+        grad_rtol=1e-5,
+    )
+
+  @parameterized.parameters(1, 2)
+  def test_use_kv_cache_ringbuffer_gqa(self, num_kv_heads: int):
+    key = jax.random.PRNGKey(1234)
+    batch_size = 2
+    num_heads = 4
+    units_per_head = 6
+    l = local_dot_product_self_attention.LocalDotProductSelfAttention.Config(
+        num_heads=num_heads,
+        num_kv_heads=num_kv_heads,
+        units_per_head=units_per_head,
+        block_size=3,
+        max_past_horizon=4,
+        max_future_horizon=0,
+        precision=jax.lax.Precision.HIGHEST,
+        per_dim_scale=True,
+        use_kv_cache_ringbuffer=True,
+        input_projection=common.SeparateQueryKeyValueProjection(),
+        name='local_dot_product_self_attention',
+    ).make()
+
+    channels = 3
+    x = test_utils.random_sequence(batch_size, 1, channels)
+    l = self.init_and_bind_layer(key, l, x)
+
+    attention_test_utils.assert_param_dtypes_inits_shapes(
+        l,
+        x,
+        num_sink_embeddings=0,
+        input_projection=l.config.input_projection,
+    )
+
+    for time in [1, 4, 9]:
+      with self.subTest(f'time{time}'):
+        x = test_utils.random_sequence(
+            batch_size, time, channels, random_mask=True
+        )
+        self.verify_contract(
+            l,
+            x,
+            training=False,
+            test_2x_step=False,
+            grad_atol=1e-5,
+            grad_rtol=1e-5,
+        )
+
+  def test_invalid_num_kv_heads(self):
+    key = jax.random.PRNGKey(1234)
+    x = test_utils.random_sequence(2, 3, 2)
+    for bad_num_kv_heads in (0, -1, 3):
+      l = local_dot_product_self_attention.LocalDotProductSelfAttention.Config(
+          num_heads=4,
+          num_kv_heads=bad_num_kv_heads,
+          units_per_head=4,
+          block_size=2,
+          max_past_horizon=2,
+          max_future_horizon=0,
+          input_projection=common.SeparateQueryKeyValueProjection(),
+      ).make()
+      with self.assertRaisesRegex(ValueError, 'num_kv_heads'):
+        self.init_and_bind_layer(key, l, x)
+
+    # CombinedQueryKeyValueProjection is incompatible with GQA.
+    l_combined = (
+        local_dot_product_self_attention.LocalDotProductSelfAttention.Config(
+            num_heads=4,
+            num_kv_heads=2,
+            units_per_head=4,
+            block_size=2,
+            max_past_horizon=2,
+            max_future_horizon=0,
+            input_projection=common.CombinedQueryKeyValueProjection(),
+        ).make()
+    )
+    with self.assertRaisesRegex(ValueError, 'num_kv_heads'):
+      self.init_and_bind_layer(key, l_combined, x)
+
+    # Relative position embeddings using get_logits_fn raise NotImplementedError
+    # with GQA.
+    l_rel = local_dot_product_self_attention.LocalDotProductSelfAttention.Config(
+        num_heads=4,
+        num_kv_heads=2,
+        units_per_head=4,
+        block_size=2,
+        max_past_horizon=2,
+        max_future_horizon=0,
+        input_projection=common.SeparateQueryKeyValueProjection(),
+        relative_position_embedding=transformer_xl_relative_position_embedding.TransformerXLRelativePositionEmbedding.Config(
+            num_heads=4,
+            units_per_head=4,
+            max_backward=2,
+            max_forward=0,
+            position_bias_dim=4,
+        ),
+    ).make()
+    with self.assertRaisesRegex(NotImplementedError, 'num_kv_heads'):
+      self.init_and_bind_layer(key, l_rel, x)
+    with self.assertRaisesRegex(NotImplementedError, 'num_kv_heads'):
+      l_rel.init(
+          key, 2, x.channel_spec, training=False, method=l_rel.get_initial_state
+      )
 
 
 if __name__ == '__main__':

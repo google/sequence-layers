@@ -23,6 +23,7 @@ from sequence_layers.jax._src import types
 from sequence_layers.jax.attention import common
 from sequence_layers.jax.attention import streaming_local_dot_product_attention
 from sequence_layers.jax.attention import test_utils as attention_test_utils
+from sequence_layers.jax.attention import transformer_xl_relative_position_embedding
 
 
 class StreamingLocalDotProductAttentionTest(test_utils.SequenceLayerTest):
@@ -428,14 +429,32 @@ class StreamingLocalDotProductAttentionTest(test_utils.SequenceLayerTest):
           {
               'input_projection': common.SeparateQueryKeyValueProjection(),
               'num_heads': 3,
+              'num_kv_heads': None,
+          },
+          {
+              'input_projection': common.SeparateQueryKeyValueProjection(),
+              'num_heads': 6,
+              'num_kv_heads': 3,
           },
           {
               'input_projection': common.QueryAndKeyValueProjection(),
               'num_heads': 3,
+              'num_kv_heads': None,
+          },
+          {
+              'input_projection': common.QueryAndKeyValueProjection(),
+              'num_heads': 6,
+              'num_kv_heads': 3,
           },
           {
               'input_projection': common.QueryAndSharedKeyValueProjection(),
               'num_heads': 3,
+              'num_kv_heads': None,
+          },
+          {
+              'input_projection': common.QueryAndSharedKeyValueProjection(),
+              'num_heads': 6,
+              'num_kv_heads': 3,
           },
       ),
       attention_sinks=('none', 'embeddings', 'scalars'),
@@ -448,6 +467,7 @@ class StreamingLocalDotProductAttentionTest(test_utils.SequenceLayerTest):
           | common.QueryAndSharedKeyValueProjection
       ),
       num_heads: int,
+      num_kv_heads: int | None,
       attention_sinks: Literal['none', 'embeddings', 'scalars'],
   ):
     key = jax.random.PRNGKey(1234)
@@ -466,8 +486,10 @@ class StreamingLocalDotProductAttentionTest(test_utils.SequenceLayerTest):
         max_past_horizon=max_past_horizon,
         max_future_horizon=max_future_horizon,
         num_heads=num_heads,
+        num_kv_heads=num_kv_heads,
         input_projection=input_projection,
         per_dim_scale=True,
+        precision=jax.lax.Precision.HIGHEST,
         name='streaming_local_dot_product_attention',
         num_sink_embeddings=num_sink_embeddings,
         use_sink_scalars=use_sink_scalars,
@@ -504,6 +526,74 @@ class StreamingLocalDotProductAttentionTest(test_utils.SequenceLayerTest):
     )
     self.verify_contract(
         l,
+        x,
+        training=False,
+        constants=constants,
+        stream_constants=True,
+        pad_constants=True,
+        grad_atol=1e-5,
+        grad_rtol=1e-5,
+    )
+
+  @parameterized.product(
+      input_projection=(
+          common.SeparateQueryKeyValueProjection(),
+          common.QueryAndKeyValueProjection(),
+          common.QueryAndSharedKeyValueProjection(),
+      ),
+      num_kv_heads=(1, 2),
+  )
+  def test_gqa_matches_mha_with_tiled_kv(self, input_projection, num_kv_heads):
+    key = jax.random.PRNGKey(1234)
+    batch_size, time, source_channels, channels = 2, 11, 2, 3
+    num_heads, units_per_head = 4, 5
+    source_name = 'source'
+    x = test_utils.random_sequence(
+        batch_size, time, channels, low_length=time // 2
+    )
+    source = types.Sequence(
+        test_utils.random_sequence(
+            batch_size, time, source_channels, random_lengths=False
+        ).values,
+        x.mask,
+    ).mask_invalid()
+    constants = {source_name: source}
+
+    def make(n_kv):
+      return streaming_local_dot_product_attention.StreamingLocalDotProductAttention.Config(
+          source_name,
+          num_heads=num_heads,
+          num_kv_heads=n_kv,
+          units_per_head=units_per_head,
+          block_size=3,
+          max_past_horizon=3,
+          max_future_horizon=2,
+          input_projection=input_projection,
+          per_dim_scale=True,
+          num_sink_embeddings=1,
+          precision=jax.lax.Precision.HIGHEST,
+          name='streaming_local_dot_product_attention',
+      ).make()
+
+    gqa = self.init_and_bind_layer(
+        key, make(num_kv_heads), x, randomize_weights=True, constants=constants
+    )
+    mha = make(None)
+    mha_variables = mha.init(key, x, training=False, constants=constants)
+
+    # Query head n attends to KV head n // (num_heads // num_kv_heads).
+    def tile(g, m):
+      if g.shape == m.shape:
+        return g
+      return jnp.repeat(g, num_heads // num_kv_heads, axis=-2)
+
+    mha = mha.bind(jax.tree.map(tile, gqa.variables, mha_variables))
+    self.assertSequencesClose(
+        gqa.layer(x, training=False, constants=constants).mask_invalid(),
+        mha.layer(x, training=False, constants=constants).mask_invalid(),
+    )
+    self.verify_contract(
+        gqa,
         x,
         training=False,
         constants=constants,
@@ -698,6 +788,113 @@ class StreamingLocalDotProductAttentionTest(test_utils.SequenceLayerTest):
     self.assertNotEmpty(step_dots)
     for line in step_dots:
       self.assertIn('HIGHEST', line)
+
+  @parameterized.parameters(1, 2)
+  def test_use_kv_cache_ringbuffer_gqa(self, num_kv_heads: int):
+    key = jax.random.PRNGKey(1234)
+    batch_size, source_channels, channels = 2, 2, 3
+    source_name = 'source'
+    num_heads, units_per_head = 4, 6
+    l = streaming_local_dot_product_attention.StreamingLocalDotProductAttention.Config(
+        source_name,
+        num_heads=num_heads,
+        num_kv_heads=num_kv_heads,
+        units_per_head=units_per_head,
+        block_size=3,
+        max_past_horizon=3,
+        max_future_horizon=2,
+        per_dim_scale=True,
+        precision=jax.lax.Precision.HIGHEST,
+        use_kv_cache_ringbuffer=True,
+        input_projection=common.SeparateQueryKeyValueProjection(),
+        name='streaming_local_dot_product_attention',
+    ).make()
+
+    source = test_utils.random_sequence(batch_size, 1, source_channels)
+    constants = {source_name: source}
+    x = test_utils.random_sequence(batch_size, 1, channels)
+    l = self.init_and_bind_layer(key, l, x, constants=constants)
+
+    attention_test_utils.assert_param_dtypes_inits_shapes(
+        l,
+        x,
+        constants=constants,
+        num_sink_embeddings=0,
+        input_projection=l.config.input_projection,
+    )
+
+    time = 9
+    x = test_utils.random_sequence(
+        batch_size, time, channels, low_length=time // 2
+    )
+    source = types.Sequence(
+        test_utils.random_sequence(
+            batch_size, time, source_channels, random_lengths=False
+        ).values,
+        x.mask,
+    ).mask_invalid()
+    constants = {source_name: source}
+    self.verify_contract(
+        l,
+        x,
+        training=False,
+        constants=constants,
+        stream_constants=True,
+        pad_constants=True,
+        test_2x_step=False,
+        grad_atol=1e-5,
+        grad_rtol=1e-5,
+    )
+
+  @parameterized.parameters(0, -1, 3)
+  def test_invalid_num_kv_heads(self, bad_num_kv_heads: int):
+    key = jax.random.PRNGKey(1234)
+    x = test_utils.random_sequence(2, 1, 3)
+    constants = {'source': test_utils.random_sequence(2, 1, 2)}
+    l = streaming_local_dot_product_attention.StreamingLocalDotProductAttention.Config(
+        'source',
+        num_heads=4,
+        num_kv_heads=bad_num_kv_heads,
+        units_per_head=4,
+        block_size=2,
+        max_past_horizon=2,
+        max_future_horizon=0,
+    ).make()
+    with self.assertRaisesRegex(ValueError, 'num_kv_heads'):
+      self.init_and_bind_layer(key, l, x, constants=constants)
+
+  def test_relative_position_embedding_with_gqa_rejected_in_setup(self):
+    key = jax.random.PRNGKey(1234)
+    x = test_utils.random_sequence(2, 1, 3)
+    constants = {'source': test_utils.random_sequence(2, 1, 2)}
+    l = streaming_local_dot_product_attention.StreamingLocalDotProductAttention.Config(
+        'source',
+        num_heads=4,
+        num_kv_heads=2,
+        units_per_head=4,
+        block_size=2,
+        max_past_horizon=2,
+        max_future_horizon=0,
+        input_projection=common.SeparateQueryKeyValueProjection(),
+        relative_position_embedding=transformer_xl_relative_position_embedding.TransformerXLRelativePositionEmbedding.Config(
+            num_heads=4,
+            units_per_head=4,
+            max_backward=2,
+            max_forward=0,
+            position_bias_dim=4,
+        ),
+    ).make()
+    with self.assertRaisesRegex(NotImplementedError, 'num_kv_heads'):
+      self.init_and_bind_layer(key, l, x, constants=constants)
+    with self.assertRaisesRegex(NotImplementedError, 'num_kv_heads'):
+      l.init(
+          key,
+          2,
+          x.channel_spec,
+          training=False,
+          constants=constants,
+          method=l.get_initial_state,
+      )
 
 
 if __name__ == '__main__':

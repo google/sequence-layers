@@ -2753,6 +2753,191 @@ class LocalDotProductAttentionHelperTest(test_utils.SequenceLayerTest):
 
     self.assertAllEqual(context_vectors, expected_context_vectors)
 
+  @parameterized.product(
+      (
+          {'attention_sinks': 'none', 'zero_fully_masked': False},
+          {'attention_sinks': 'none', 'zero_fully_masked': True},
+          {'attention_sinks': 'embeddings', 'zero_fully_masked': False},
+          {'attention_sinks': 'scalars', 'zero_fully_masked': False},
+      ),
+      num_kv_heads=(1, 2, 4),
+      attention_logits_soft_cap=(None, 5.0),
+  )
+  def test_grouped_query_attention(
+      self,
+      num_kv_heads: int,
+      attention_sinks: str,
+      zero_fully_masked: bool,
+      attention_logits_soft_cap: float | None,
+  ):
+    batch, time, num_heads, units_per_head = 2, 11, 4, 5
+    block_size, max_past_horizon, max_future_horizon = 3, 3, 2
+    rngs = jax.random.split(jax.random.PRNGKey(42), 8)
+    queries = jax.random.normal(
+        rngs[0], (batch, time, num_heads, units_per_head)
+    )
+    keys = jax.random.normal(
+        rngs[1], (batch, time, num_kv_heads, units_per_head)
+    )
+    values = jax.random.normal(
+        rngs[2], (batch, time, num_kv_heads, units_per_head)
+    )
+    keys_mask = jax.random.uniform(rngs[3], (batch, time)) > 0.25
+    if zero_fully_masked and attention_sinks == 'none':
+      keys_mask = keys_mask.at[0, : max_future_horizon + 1].set(False)
+    per_dim_scale = jax.random.normal(rngs[4], (units_per_head,))
+    per_dim_key_scale = jax.random.normal(rngs[5], (units_per_head,))
+
+    if attention_sinks == 'embeddings':
+      num_sink_positions = 2
+      sink_key_logits = jax.random.normal(
+          rngs[6], (batch, num_heads, time, num_sink_positions)
+      )
+      sink_value_embeddings = jax.random.normal(
+          rngs[7], (num_sink_positions, num_kv_heads, units_per_head)
+      )
+    elif attention_sinks == 'scalars':
+      num_sink_positions = 1
+      sink_key_logits = jax.random.normal(rngs[6], (batch, num_heads, time, 1))
+      sink_value_embeddings = jnp.zeros(
+          (1, num_kv_heads, units_per_head), dtype=jnp.float32
+      )
+    else:
+      num_sink_positions = 0
+      sink_key_logits = None
+      sink_value_embeddings = None
+
+    def loss_fn(q, k, v, sink_v):
+      ctx, probs = common.local_dot_product_attention(
+          q,
+          k,
+          keys_mask,
+          v,
+          block_size=block_size,
+          max_past_horizon=max_past_horizon,
+          max_future_horizon=max_future_horizon,
+          training=False,
+          attention_logits_soft_cap=attention_logits_soft_cap,
+          attention_probabilities_dropout=None,
+          per_dim_scale=per_dim_scale,
+          per_dim_key_scale=per_dim_key_scale,
+          query_scale=None,
+          precision=jax.lax.Precision.HIGHEST,
+          get_logits_fn=None,
+          zero_fully_masked=zero_fully_masked,
+          compute_dtype=None,
+          num_sink_positions=num_sink_positions,
+          sink_key_logits=sink_key_logits,
+          sink_value_embeddings=sink_v,
+      )
+      return jnp.sum(ctx), (ctx, probs)
+
+    repeats = num_heads // num_kv_heads
+
+    def tiled_loss_fn(q, k, v, sink_v):
+      tiled_k = jnp.repeat(k, repeats, axis=2)
+      tiled_v = jnp.repeat(v, repeats, axis=2)
+      tiled_sink_v = (
+          None if sink_v is None else jnp.repeat(sink_v, repeats, axis=1)
+      )
+      return loss_fn(q, tiled_k, tiled_v, tiled_sink_v)
+
+    grad_argnums = (0, 1, 2) if sink_value_embeddings is None else (0, 1, 2, 3)
+    (_, (context_gqa, probs_gqa)), grads_gqa = jax.value_and_grad(
+        loss_fn, argnums=grad_argnums, has_aux=True
+    )(queries, keys, values, sink_value_embeddings)
+    (_, (context_mha, probs_mha)), grads_mha = jax.value_and_grad(
+        tiled_loss_fn, argnums=grad_argnums, has_aux=True
+    )(queries, keys, values, sink_value_embeddings)
+
+    self.assertAllClose(context_gqa, context_mha, atol=1e-5, rtol=1e-5)
+    self.assertAllClose(probs_gqa, probs_mha, atol=1e-5, rtol=1e-5)
+    for g_actual, g_expected in zip(grads_gqa, grads_mha, strict=True):
+      self.assertAllClose(g_actual, g_expected, atol=1e-5, rtol=1e-5)
+
+    visibility_mask = common.self_attention_layer_visibility_mask(
+        max_past_horizon, max_future_horizon, time
+    )
+    assert visibility_mask is not None
+    full_valid_mask = jnp.logical_and(
+        keys_mask[:, jnp.newaxis, jnp.newaxis, :], visibility_mask
+    )
+    context_global, _ = common.dot_product_attention(
+        queries,
+        keys,
+        values,
+        full_valid_mask,
+        logit_bias=None,
+        training=False,
+        attention_logits_soft_cap=attention_logits_soft_cap,
+        attention_probabilities_dropout=None,
+        per_dim_scale=per_dim_scale,
+        per_dim_key_scale=per_dim_key_scale,
+        query_scale=None,
+        precision=jax.lax.Precision.HIGHEST,
+        get_logits_fn=None,
+        zero_fully_masked=zero_fully_masked,
+        compute_dtype=None,
+        num_sink_positions=num_sink_positions,
+        sink_key_logits=sink_key_logits,
+        sink_value_embeddings=sink_value_embeddings,
+    )
+    self.assertAllClose(context_gqa, context_global, atol=1e-5, rtol=1e-5)
+
+  def test_grouped_query_attention_errors(self):
+    batch, time, units_per_head = 1, 6, 4
+    queries = jnp.ones((batch, time, 4, units_per_head))
+    bad_keys = jnp.ones((batch, time, 3, units_per_head))
+    keys_mask = jnp.ones((batch, time), dtype=jnp.bool_)
+    with self.assertRaisesRegex(ValueError, 'divisible'):
+      common.local_dot_product_attention(
+          queries,
+          bad_keys,
+          keys_mask,
+          bad_keys,
+          block_size=2,
+          max_past_horizon=2,
+          max_future_horizon=0,
+          training=False,
+          attention_logits_soft_cap=None,
+          attention_probabilities_dropout=None,
+          per_dim_scale=None,
+          per_dim_key_scale=None,
+          query_scale=None,
+          precision=None,
+          get_logits_fn=None,
+          zero_fully_masked=False,
+          compute_dtype=None,
+          num_sink_positions=0,
+          sink_key_logits=None,
+          sink_value_embeddings=None,
+      )
+
+    gqa_keys = jnp.ones((batch, time, 2, units_per_head))
+    with self.assertRaisesRegex(NotImplementedError, 'get_logits_fn'):
+      common.local_dot_product_attention(
+          queries,
+          gqa_keys,
+          keys_mask,
+          gqa_keys,
+          block_size=2,
+          max_past_horizon=2,
+          max_future_horizon=0,
+          training=False,
+          attention_logits_soft_cap=None,
+          attention_probabilities_dropout=None,
+          per_dim_scale=None,
+          per_dim_key_scale=None,
+          query_scale=None,
+          precision=None,
+          get_logits_fn=lambda q, k, p: jnp.zeros((1, 4, 3, 2, 4)),
+          zero_fully_masked=False,
+          compute_dtype=None,
+          num_sink_positions=0,
+          sink_key_logits=None,
+          sink_value_embeddings=None,
+      )
+
   def test_mask_dataclass_reprs(self):
     self.assertEqual(repr(common.SegmentMask()), 'SegmentMask()')
     self.assertEqual(

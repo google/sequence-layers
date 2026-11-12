@@ -42,7 +42,8 @@ class StreamingLocalDotProductAttention(types.Emitting):
     # The key to lookup source sequence from constants dictionary.
     source_name: str
 
-    # The number of attention heads.
+    # The number of attention heads. If num_kv_heads is set, num_heads must be
+    # divisible by num_kv_heads.
     num_heads: int
     # The number of units per head.
     units_per_head: int
@@ -141,6 +142,9 @@ class StreamingLocalDotProductAttention(types.Emitting):
     # accumulate the logits in float32 instead of simply upcasting the output of
     # the logits einsum to float32.
     experimental_accumulate_logits_in_float32: bool = False
+    # If set, the number of heads to use for key/value projections. If
+    # num_kv_heads is set, num_heads must be divisible by num_kv_heads.
+    num_kv_heads: int | None = None
     # An optional name for the layer.
     name: str | None = None
 
@@ -177,8 +181,16 @@ class StreamingLocalDotProductAttention(types.Emitting):
       raise ValueError(
           f'{self.config.attention_logits_soft_cap=} should be None or non-neg.'
       )
-    # TODO(b/394829779): Support GQA for StreamingLocalDotProductAttention.
-    num_kv_heads = self.config.num_heads
+    num_kv_heads = (
+        self.config.num_heads
+        if self.config.num_kv_heads is None
+        else self.config.num_kv_heads
+    )
+    if num_kv_heads <= 0 or self.config.num_heads % num_kv_heads != 0:
+      raise ValueError(
+          f'Expected num_heads ({self.config.num_heads}) to be divisible by'
+          f' positive num_kv_heads ({num_kv_heads}) for {self.name}.'
+      )
 
     self.input_projection = self.config.input_projection.make(
         num_query_heads=self.config.num_heads,
@@ -218,7 +230,7 @@ class StreamingLocalDotProductAttention(types.Emitting):
           ),
           (
               self.config.num_sink_embeddings,
-              self.config.num_heads,
+              num_kv_heads,
               self.config.units_per_head,
           ),
           self.config.param_dtype,
@@ -234,7 +246,7 @@ class StreamingLocalDotProductAttention(types.Emitting):
       self._sink_value_embeddings = jnp.zeros(
           (
               1,
-              self.config.num_heads,
+              num_kv_heads,
               self.config.units_per_head,
           ),
           dtype=self.config.param_dtype,
@@ -338,6 +350,16 @@ class StreamingLocalDotProductAttention(types.Emitting):
           f'{self} does not support relative position embeddings with position'
           ' bias.'
       )
+    if (
+        self.relative_position_embedding
+        and self.relative_position_embedding.supports_get_logits
+        and num_kv_heads != self.config.num_heads
+    ):
+      raise NotImplementedError(
+          f'{self} does not support relative position embeddings when'
+          f' num_kv_heads ({num_kv_heads}) != num_heads'
+          f' ({self.config.num_heads}).'
+      )
 
   @property
   def supports_step(self) -> bool:
@@ -394,10 +416,11 @@ class StreamingLocalDotProductAttention(types.Emitting):
     max_past_horizon = max(0, self.config.max_past_horizon)
     max_future_horizon = max(0, self.config.max_future_horizon)
     kv_buffer_size = max_past_horizon + max_future_horizon
+    num_kv_heads = self.config.num_kv_heads or self.config.num_heads
     kv_cache = common.KVCacheState.zeros(
         batch_size,
         kv_buffer_size,
-        self.config.num_heads,
+        num_kv_heads,
         self.config.units_per_head,
         compute_dtype,
         use_ringbuffer=self.config.use_kv_cache_ringbuffer,
@@ -425,14 +448,17 @@ class StreamingLocalDotProductAttention(types.Emitting):
     else:
       query_delay_buffer = ()
 
-    query_key_input_spec = types.ShapeDType(
+    query_input_spec = types.ShapeDType(
         (self.config.num_heads, self.config.units_per_head), compute_dtype
+    )
+    key_value_input_spec = types.ShapeDType(
+        (num_kv_heads, self.config.units_per_head), compute_dtype
     )
 
     if self.query_network:
       query_network_state = self.query_network.get_initial_state(
           batch_size,
-          query_key_input_spec,
+          query_input_spec,
           training=training,
           constants=constants,
       )
@@ -441,7 +467,7 @@ class StreamingLocalDotProductAttention(types.Emitting):
     if self.key_network:
       key_network_state = self.key_network.get_initial_state(
           batch_size,
-          query_key_input_spec,
+          key_value_input_spec,
           training=training,
           constants=constants,
       )
@@ -450,7 +476,7 @@ class StreamingLocalDotProductAttention(types.Emitting):
     if self.value_network:
       value_network_state = self.value_network.get_initial_state(
           batch_size,
-          query_key_input_spec,
+          key_value_input_spec,
           training=training,
           constants=constants,
       )
