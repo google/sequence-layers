@@ -2912,6 +2912,16 @@ def multi_key_value_dot_product_flash_attention(
     use_key_scan = key_block_size is not None and num_k_blocks > 1
     if key_block_size is not None and num_k_blocks > 1:
       k_pad = num_k_blocks * key_block_size - k_time
+      # When k_time is not divisible by key_block_size (k_pad > 0),
+      # pad_and_split_blocks right-pads keys, values, positions, and segment IDs
+      # in the final block with zeros. If kv_buffer.mask is None, materialize an
+      # all-True [1, k_time] mask before padding so those k_pad padded frames
+      # get False mask entries instead of attending as unmasked zero-key tokens
+      # with logit 0 (exp(0) = 1).
+      if k_pad > 0 and kv_buffer.mask is None:
+        kv_buffer = dataclasses.replace(
+            kv_buffer, mask=jnp.ones((1, k_time), dtype=jnp.bool_)
+        )
       kv_buffer = jax.tree.map(
           functools.partial(
               pad_and_split_blocks,

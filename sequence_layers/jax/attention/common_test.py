@@ -1877,6 +1877,72 @@ class OnlineMultiKeyValueDotProductTest(test_utils.SequenceLayerTest):
           local_self_attention_window=(4, 0),
       )
 
+  @parameterized.product(with_causal_and_segment_masks=(False, True))
+  def test_flash_attention_unmasked_kv_bundle_pads_invalid_key_block_tail(
+      self, with_causal_and_segment_masks: bool
+  ):
+    batch, q_time, k_time = 2, 5, 7
+    num_heads, num_kv_heads, units_per_head = 4, 2, 6
+    rngs = jax.random.split(jax.random.PRNGKey(909), 4)
+    q = jax.random.normal(rngs[0], (batch, q_time, num_heads, units_per_head))
+    k = jax.random.normal(
+        rngs[1], (batch, k_time, num_kv_heads, units_per_head)
+    )
+    v = jax.random.normal(
+        rngs[2], (batch, k_time, num_kv_heads, units_per_head)
+    )
+    cot = jax.random.normal(rngs[3], (batch, q_time, num_heads, units_per_head))
+
+    if with_causal_and_segment_masks:
+      q_pos = jnp.arange(q_time, dtype=jnp.int32)[jnp.newaxis, :]
+      k_pos = jnp.arange(k_time, dtype=jnp.int32)[jnp.newaxis, :]
+      q_seg = (q_pos // 3).astype(jnp.int32)
+      k_seg = (k_pos // 3).astype(jnp.int32)
+      mask_fns = (
+          common.LocalCausalMask(max_past_horizon=4, max_future_horizon=0),
+          common.SegmentMask(),
+      )
+    else:
+      q_pos = None
+      k_pos = None
+      q_seg = None
+      k_seg = None
+      mask_fns = ()
+
+    def run_loss(q_in, k_in, v_in, *, query_block_size, kv_block_sizes):
+      out = common.multi_key_value_dot_product_flash_attention(
+          queries=common.QBundle(q_in, q_seg, q_pos, None),
+          query_block_size=query_block_size,
+          kv_bundles=(common.KVBundle(k_in, v_in, k_seg, k_pos, None),),
+          kv_block_sizes=kv_block_sizes,
+          attention_mask_fns=mask_fns,
+          attention_logits_soft_cap=10.0,
+          per_dim_scale=None,
+          query_scale=None,
+          precision=jax.lax.Precision.HIGHEST,
+          compute_dtype=None,
+      )
+      return jnp.sum(out * cot), out
+
+    # k_time=7 with kv_block_sizes=3 creates num_k_blocks=3 and k_pad=2
+    # right-padded dummy key slots when KVBundle.mask is None.
+    (_, out_blocked), grads_blocked = jax.value_and_grad(
+        lambda *args: run_loss(*args, query_block_size=3, kv_block_sizes=3),
+        argnums=(0, 1, 2),
+        has_aux=True,
+    )(q, k, v)
+    (_, out_unblocked), grads_unblocked = jax.value_and_grad(
+        lambda *args: run_loss(
+            *args, query_block_size=None, kv_block_sizes=None
+        ),
+        argnums=(0, 1, 2),
+        has_aux=True,
+    )(q, k, v)
+
+    self.assertAllClose(out_blocked, out_unblocked, atol=1e-5, rtol=1e-5)
+    for g_blk, g_unblk in zip(grads_blocked, grads_unblocked, strict=True):
+      self.assertAllClose(g_blk, g_unblk, atol=1e-5, rtol=1e-5)
+
 
 class LocalDotProductAttentionHelperTest(test_utils.SequenceLayerTest):
 
