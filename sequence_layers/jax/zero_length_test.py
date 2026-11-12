@@ -217,6 +217,17 @@ def _make_all_layer_cases() -> tuple[_ZeroLengthCase, ...]:
           'ApplyRotaryPositionalEncoding',
           sl.ApplyRotaryPositionalEncoding.Config(max_wavelength=10000.0),
       ),
+      _ZeroLengthCase(
+          'ProvidePositions',
+          sl.ProvidePositions.Config(
+              sl.ApplyRotaryPositionalEncoding.Config(
+                  max_wavelength=10000.0,
+                  only_advance_position_for_valid_timesteps=False,
+                  positions_name='positions',
+              ),
+              positions_name='positions',
+          ),
+      ),
       # Recurrent layers:
       _ZeroLengthCase(
           'CumulativeAverageAcrossTime',

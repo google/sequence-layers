@@ -20,6 +20,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from sequence_layers.jax import combinators
+from sequence_layers.jax import dense
 from sequence_layers.jax import position as position_lib
 from sequence_layers.jax import test_utils
 from sequence_layers.jax import utils
@@ -510,6 +511,90 @@ class ApplyRotaryPositionalEncodingTest(test_utils.SequenceLayerTest):
         lambda v: jnp.take(v, inv_perm, axis=resolved_axis)
     )
     self.assertSequencesClose(y_interleaved, y_split)
+
+
+class ProvidePositionsTest(test_utils.SequenceLayerTest):
+
+  @parameterized.product(
+      only_advance_position_for_valid_timesteps=(False, True),
+      channel_shape=((4,), (3, 6)),
+  )
+  def test_matches_per_layer_positions(
+      self, only_advance_position_for_valid_timesteps, channel_shape
+  ):
+    """Two RoPE layers with provided positions match two with own counters."""
+    key = jax.random.PRNGKey(1234)
+
+    def rope(positions_name):
+      return position_lib.ApplyRotaryPositionalEncoding.Config(
+          max_wavelength=1.0e4,
+          only_advance_position_for_valid_timesteps=(
+              only_advance_position_for_valid_timesteps
+              and positions_name is None
+          ),
+          positions_name=positions_name,
+      )
+
+    reference = combinators.Serial.Config([rope(None), rope(None)]).make()
+    shared = position_lib.ProvidePositions.Config(
+        combinators.Serial.Config([rope('positions'), rope('positions')]),
+        positions_name='positions',
+        only_advance_position_for_valid_timesteps=only_advance_position_for_valid_timesteps,
+        name='provide_positions',
+    ).make()
+
+    batch_size = 2
+    x = test_utils.random_sequence(batch_size, 1, *channel_shape)
+    reference = self.init_and_bind_layer(key, reference, x)
+    shared = self.init_and_bind_layer(key, shared, x)
+    self.assertEqual(shared.block_size, 1)
+    self.assertEqual(shared.output_ratio, 1)
+    self.assertEqual(shared.name, 'provide_positions')
+    self.assertEmpty(jax.tree_util.tree_leaves(shared.variables))
+
+    for time in range(13, 15):
+      x = test_utils.random_sequence(
+          batch_size,
+          time,
+          *channel_shape,
+          random_mask=only_advance_position_for_valid_timesteps,
+      )
+      y = self.verify_contract(shared, x, training=False)
+      self.assertSequencesClose(y, reference.layer(x, training=False))
+
+  @parameterized.parameters('dense', None)
+  def test_child_parameters_unchanged(self, child_name):
+    """Wrapping a layer keeps its parameters at the same path."""
+    key = jax.random.PRNGKey(1234)
+    child = combinators.Serial.Config(
+        [dense.Dense.Config(features=4)], name=child_name
+    )
+    wrapper = position_lib.ProvidePositions.Config(
+        child, positions_name='positions'
+    )
+    x = test_utils.random_sequence(2, 5, 3)
+    unwrapped = self.init_and_bind_layer(
+        key, combinators.Serial.Config([child]).make(), x
+    )
+    wrapped = self.init_and_bind_layer(
+        key, combinators.Serial.Config([wrapper]).make(), x
+    )
+    chex.assert_trees_all_equal(wrapped.variables, unwrapped.variables)
+
+  def test_error_constant_already_set(self):
+    key = jax.random.PRNGKey(1234)
+    l = position_lib.ProvidePositions.Config(
+        position_lib.ApplyRotaryPositionalEncoding.Config(
+            max_wavelength=1.0e4,
+            only_advance_position_for_valid_timesteps=False,
+            positions_name='positions',
+        ),
+        positions_name='positions',
+    ).make()
+    x = test_utils.random_sequence(1, 5, 8, random_lengths=False)
+    constants = {'positions': jnp.zeros((1, 5), jnp.int32)}
+    with self.assertRaisesRegex(ValueError, 'already set'):
+      self.init_and_bind_layer(key, l, x, constants=constants)
 
 
 class AddPositionEmbeddingTest(test_utils.SequenceLayerTest):

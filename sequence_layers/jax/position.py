@@ -20,6 +20,7 @@ import flax.linen as nn
 import jax
 import jax.numpy as jnp
 import numpy as np
+from sequence_layers.jax import combinators
 from sequence_layers.jax import utils
 from sequence_layers.jax._src import types
 
@@ -28,6 +29,7 @@ __all__ = (
     'AddPositionEmbedding',
     'AddTimingSignal',
     'ApplyRotaryPositionalEncoding',
+    'ProvidePositions',
     # go/keep-sorted end
 )
 
@@ -389,6 +391,160 @@ class ApplyRotaryPositionalEncoding(
       )
     x = x.apply_values(self._apply_rope, positions)
     return x
+
+
+class ProvidePositions(combinators.WrapperMixin, types.Emitting):
+  """Computes timestep positions once and passes them to the wrapped layer.
+
+  The positions are passed as the `[batch_size, time]` int32 constant
+  `positions_name`. Layers inside `child_layer` that read positions from that
+  constant (e.g. `ApplyRotaryPositionalEncoding` with `positions_name` set) then
+  share one position counter instead of each keeping their own.
+
+  The positions match those `ApplyRotaryPositionalEncoding` computes without
+  `positions_name`, for the same `only_advance_position_for_valid_timesteps`.
+  """
+
+  @dataclasses.dataclass(frozen=True)
+  class Config(types.SequenceLayerConfig):
+    """Config for ProvidePositions."""
+
+    child_layer: types.SequenceLayerConfig
+    # The name of the constant to provide the positions as.
+    positions_name: str
+    # If true, only advances the position for valid timesteps. If false, the
+    # position is the physical position in the input.
+    only_advance_position_for_valid_timesteps: bool = True
+    # An optional name for the layer. Defaults to the name of `child_layer`, so
+    # its parameters keep the same path.
+    name: str | None = None
+
+    def make(self) -> 'ProvidePositions':
+      name = self.name
+      if name is None:
+        name = getattr(self.child_layer, 'name', None)
+      return ProvidePositions(self, name=name)
+
+  config: Config
+
+  def setup(self) -> None:
+    self.child_layer = self.config.child_layer.make()
+    # Keeps the child layer's parameters at the same path as without wrapping.
+    nn.share_scope(self, self.child_layer)
+
+  @property
+  def receptive_field_per_step(self) -> dict[int, types.ReceptiveField]:
+    child_rf = self.child_layer.receptive_field_per_step
+    if not self.config.only_advance_position_for_valid_timesteps:
+      return child_rf
+    # Positions depend on the number of valid timesteps so far.
+    return {
+        step: None if rf is None else (-np.inf, rf[1])
+        for step, rf in child_rf.items()
+    }
+
+  @nn.nowrap
+  def _with_positions(
+      self, constants: types.Constants | None, positions: jax.Array
+  ) -> types.Constants:
+    constants = dict(constants or {})
+    if self.config.positions_name in constants:
+      raise ValueError(
+          f'{self}: constant {self.config.positions_name!r} is already set.'
+      )
+    constants[self.config.positions_name] = positions
+    return constants
+
+  def get_initial_state(
+      self,
+      batch_size: int,
+      input_spec: types.ChannelSpec,
+      *,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> types.State:
+    counter = utils.PositionCounterState.initial(
+        batch_size,
+        only_advance_for_valid=self.config.only_advance_position_for_valid_timesteps,
+    )
+    child_state = self.child_layer.get_initial_state(
+        batch_size, input_spec, training=training, constants=constants
+    )
+    return (counter, child_state)
+
+  @nn.nowrap
+  def _layer_constants(
+      self, x: types.Sequence, constants: types.Constants | None
+  ) -> types.Constants:
+    positions = utils.PositionCounterState.layer_positions(
+        x.mask,
+        only_advance_for_valid=self.config.only_advance_position_for_valid_timesteps,
+    )
+    return self._with_positions(
+        constants, jnp.broadcast_to(positions, x.shape[:2])
+    )
+
+  @types.check_step
+  def step(
+      self,
+      x: types.Sequence,
+      state: types.State,
+      *,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> tuple[types.Sequence, types.State]:
+    counter, child_state = state
+    positions, counter = counter.advance(x.mask)
+    y, child_state = self.child_layer.step(
+        x,
+        child_state,
+        training=training,
+        constants=self._with_positions(constants, positions),
+    )
+    return y, (counter, child_state)
+
+  @types.check_step_with_emits
+  def step_with_emits(
+      self,
+      x: types.Sequence,
+      state: types.State,
+      *,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> tuple[types.Sequence, types.State, types.Emits]:
+    counter, child_state = state
+    positions, counter = counter.advance(x.mask)
+    y, child_state, emits = self.child_layer.step_with_emits(
+        x,
+        child_state,
+        training=training,
+        constants=self._with_positions(constants, positions),
+    )
+    return y, (counter, child_state), emits
+
+  @types.check_layer
+  def layer(
+      self,
+      x: types.Sequence,
+      *,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> types.Sequence:
+    return self.child_layer.layer(
+        x, training=training, constants=self._layer_constants(x, constants)
+    )
+
+  @types.check_layer_with_emits
+  def layer_with_emits(
+      self,
+      x: types.Sequence,
+      *,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> tuple[types.Sequence, types.Emits]:
+    return self.child_layer.layer_with_emits(
+        x, training=training, constants=self._layer_constants(x, constants)
+    )
 
 
 class AddPositionEmbedding(
