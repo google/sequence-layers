@@ -210,6 +210,51 @@ class GatedUnitTest(parameterized.TestCase):
     )
     test_utils.verify_contract(self, layer, (8,))
 
+  @parameterized.parameters(((8,),), ((3, 8),))
+  def test_interleave(self, channel_shape):
+    interleaved_layer = simple.GatedUnit(
+        feature_activation=mx.tanh,
+        gate_activation=mx.sigmoid,
+        interleave=True,
+    )
+    contiguous_layer = simple.GatedUnit(
+        feature_activation=mx.tanh,
+        gate_activation=mx.sigmoid,
+        interleave=False,
+    )
+    test_utils.verify_contract(self, interleaved_layer, channel_shape)
+
+    x_cont = test_utils.random_sequence(2, 5, *channel_shape)
+    feature, gate = mx.split(x_cont.values, 2, axis=-1)
+    interleaved_values = mx.reshape(
+        mx.stack([feature, gate], axis=-1), x_cont.values.shape
+    )
+    x_int = bt.Sequence(interleaved_values, x_cont.mask)
+
+    y_cont = contiguous_layer.layer(x_cont)
+    y_int = interleaved_layer.layer(x_int)
+    np.testing.assert_allclose(y_int.values, y_cont.values, atol=1e-6)
+    np.testing.assert_array_equal(y_int.mask, y_cont.mask)
+
+    config_layer = simple.GatedUnit.Config(
+        feature_activation=mx.tanh,
+        gate_activation=mx.sigmoid,
+        interleave=True,
+    ).make()
+    y_config = config_layer.layer(x_int)
+    np.testing.assert_allclose(y_config.values, y_cont.values, atol=1e-6)
+
+  @parameterized.parameters(False, True)
+  def test_invalid_channels(self, interleave):
+    layer = simple.GatedUnit(interleave=interleave)
+    with self.assertRaises(ValueError):
+      layer.get_output_shape(())
+    with self.assertRaises(ValueError):
+      layer.get_output_shape((5,))
+    x_odd = test_utils.random_sequence(2, 3, 5)
+    with self.assertRaises(ValueError):
+      layer.layer(x_odd)
+
 
 class GatedLinearUnitTest(parameterized.TestCase):
 

@@ -356,6 +356,11 @@ class GatedUnitTest(test_utils.SequenceLayerTest):
               simple.GatedUnit.Config(None, jax.nn.gelu),  # GeGLU
               simple.GatedUnit.Config(lambda x: x, None),  # Bilinear
               simple.GatedUnit.Config(jax.nn.swish, jax.nn.tanh),
+              simple.GatedUnit.Config(None, None, interleave=True),
+              simple.GatedUnit.Config(None, jax.nn.swish, interleave=True),
+              simple.GatedUnit.Config(
+                  jax.nn.swish, jax.nn.tanh, interleave=True
+              ),
               simple.GatedTanhUnit.Config(),
               simple.GatedTanhUnit.Config(in_at_least_fp32=True),
               simple.GatedLinearUnit.Config(),
@@ -376,6 +381,95 @@ class GatedUnitTest(test_utils.SequenceLayerTest):
     )
     self.verify_contract(l, x, training=True)
     self.assertEmpty(l.variables)
+
+  @parameterized.product(
+      shape=((2, 7, 6), (2, 7, 3, 8)),
+      dtype=(jnp.float32, jnp.bfloat16),
+      activations=(
+          (None, None),
+          (None, jax.nn.silu),
+          (jax.nn.gelu, jax.nn.tanh),
+      ),
+  )
+  def test_interleave_matches_channel_permutation(
+      self, shape, dtype, activations
+  ):
+    feature_activation, gate_activation = activations
+    key_w = jax.random.PRNGKey(42)
+    in_dim = 5
+    hidden_dim = shape[-1] // 2
+    x_base = test_utils.random_sequence(
+        *shape[:-1], in_dim, dtype=dtype, random_mask=True
+    )
+    kernel_fg = jax.random.normal(key_w, (in_dim, hidden_dim, 2), dtype=dtype)
+    kernel_interleaved = kernel_fg.reshape(in_dim, 2 * hidden_dim)
+    kernel_contiguous = jnp.concatenate(
+        [kernel_fg[..., 0], kernel_fg[..., 1]], axis=-1
+    )
+
+    interleaved_layer = (
+        simple.GatedUnit.Config(
+            feature_activation=feature_activation,
+            gate_activation=gate_activation,
+            interleave=True,
+        )
+        .make()
+        .bind({})
+    )
+    contiguous_layer = (
+        simple.GatedUnit.Config(
+            feature_activation=feature_activation,
+            gate_activation=gate_activation,
+            interleave=False,
+        )
+        .make()
+        .bind({})
+    )
+
+    def run_fn(layer, kernel, x_vals):
+      proj = types.Sequence(
+          jnp.einsum('...i,io->...o', x_vals, kernel), x_base.mask
+      )
+      y = layer.layer(proj, training=False)
+      return jnp.sum(y.mask_invalid().values.astype(jnp.float32)), y
+
+    (loss_int, y_int), (grad_w_int, grad_x_int) = jax.value_and_grad(
+        functools.partial(run_fn, interleaved_layer),
+        argnums=(0, 1),
+        has_aux=True,
+    )(kernel_interleaved, x_base.values)
+    (loss_cont, y_cont), (grad_w_cont, grad_x_cont) = jax.value_and_grad(
+        functools.partial(run_fn, contiguous_layer),
+        argnums=(0, 1),
+        has_aux=True,
+    )(kernel_contiguous, x_base.values)
+
+    tol = 1e-2 if dtype == jnp.bfloat16 else 1e-6
+    np.testing.assert_allclose(loss_int, loss_cont, rtol=tol, atol=tol)
+    self.assertSequencesClose(y_int, y_cont, rtol=tol, atol=tol)
+    np.testing.assert_allclose(grad_x_int, grad_x_cont, rtol=tol, atol=tol)
+
+    grad_f, grad_g = jnp.split(grad_w_cont, 2, axis=-1)
+    expected_grad_w_int = jnp.stack([grad_f, grad_g], axis=-1).reshape(
+        in_dim, 2 * hidden_dim
+    )
+    np.testing.assert_allclose(
+        grad_w_int, expected_grad_w_int, rtol=tol, atol=tol
+    )
+
+  @parameterized.parameters(False, True)
+  def test_invalid_input_shapes(self, interleave):
+    layer = (
+        simple.GatedUnit.Config(None, jax.nn.silu, interleave=interleave)
+        .make()
+        .bind({})
+    )
+    for bad_shape in ((2, 5), (2, 5, 3), (2, 5, 4, 7)):
+      x = test_utils.random_sequence(*bad_shape)
+      with self.assertRaises(ValueError):
+        layer.get_output_shape_for_sequence(x)
+      with self.assertRaises(ValueError):
+        layer.layer(x, training=False)
 
 
 class DropoutTest(test_utils.SequenceLayerTest):

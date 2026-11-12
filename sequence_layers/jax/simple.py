@@ -685,7 +685,24 @@ class _BaseGatedUnit(types.PreservesType, types.Stateless):
       training: bool,
       constants: types.Constants | None = None,
   ) -> types.Sequence:
-    feature, gate = jnp.split(x.values, 2, axis=-1)
+    if x.ndim < 3:
+      raise ValueError(
+          f'Input ({x.values.shape=}) to {self} must have at least 1 channel'
+          ' dimension.'
+      )
+    channels = x.values.shape[-1]
+    if channels % 2 != 0:
+      raise ValueError(
+          f'Final dimension of input ({x.values.shape=}) to {self} must have an'
+          ' even number of channels.'
+      )
+    if self.config.interleave:
+      feature_gate = x.values.reshape(*x.values.shape[:-1], channels // 2, 2)
+      feature, gate = jnp.split(feature_gate, 2, axis=-1)
+      feature = jnp.squeeze(feature, axis=-1)
+      gate = jnp.squeeze(gate, axis=-1)
+    else:
+      feature, gate = jnp.split(x.values, 2, axis=-1)
     if self.config.feature_activation:
       feature = self.config.feature_activation(feature)
     if self.config.gate_activation:
@@ -700,6 +717,11 @@ class _BaseGatedUnit(types.PreservesType, types.Stateless):
       *,
       constants: types.Constants | None = None,
   ) -> types.Shape:
+    if not input_shape:
+      raise ValueError(
+          f'Input ({input_shape=}) to {self} must have at least 1 channel'
+          ' dimension.'
+      )
     channels = input_shape[-1]
     if channels % 2 != 0:
       raise ValueError(
@@ -714,9 +736,21 @@ class GatedUnit(_BaseGatedUnit):
 
   @dataclasses.dataclass(frozen=True)
   class Config(types.SequenceLayerConfig):
+    """Configuration for GatedUnit."""
+
+    # Optional activation applied to the feature half of the split input.
     feature_activation: Callable[[jax.Array], jax.Array] | None
+    # Optional activation applied to the gate half of the split input.
     gate_activation: Callable[[jax.Array], jax.Array] | None
+    # Optional name for the layer.
     name: str | None = None
+    # If True, reshapes the trailing 2 * C channel dimension to (C, 2) and
+    # splits interleaved (feature, gate) pairs along axis=-1 rather than
+    # splitting contiguous halves. Interleaving keeps matching (feature, gate)
+    # pairs co-located on each shard when a fused upstream 2 * C projection is
+    # tensor-parallel sharded along its trailing channel axis, avoiding a
+    # cross-shard reshard before multiplying feature and gate.
+    interleave: bool = False
 
     def make(self) -> 'GatedUnit':
       return GatedUnit(self, name=self.name)

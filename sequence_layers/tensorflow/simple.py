@@ -220,10 +220,28 @@ class GatedUnit(types.Stateless):
       feature_activation: Callable[[tf.Tensor], tf.Tensor] | None,
       gate_activation: Callable[[tf.Tensor], tf.Tensor] | None,
       name: str | None = None,
+      interleave: bool = False,
   ):
+    """Initializes GatedUnit.
+
+    Args:
+      feature_activation: Optional activation applied to the feature half of
+        the split input.
+      gate_activation: Optional activation applied to the gate half of the
+        split input.
+      name: Optional name for the layer.
+      interleave: If True, reshapes the trailing 2 * C channel dimension to
+        (C, 2) and splits interleaved (feature, gate) pairs along axis=-1
+        rather than splitting contiguous halves. Interleaving keeps matching
+        (feature, gate) pairs co-located on each shard when a fused upstream
+        2 * C projection is tensor-parallel sharded along its trailing channel
+        axis, avoiding a cross-shard reshard before multiplying feature and
+        gate.
+    """
     super().__init__(name=name)
     self._feature_activation = feature_activation
     self._gate_activation = gate_activation
+    self._interleave = interleave
 
   @tf.Module.with_name_scope
   def layer(
@@ -233,7 +251,44 @@ class GatedUnit(types.Stateless):
       initial_state: Optional[types.State] = None,
       constants: Optional[types.Constants] = None,
   ) -> types.Sequence:
-    feature, gate = tf.split(x.values, 2, axis=-1)
+    if x.values.shape.rank is not None and x.values.shape.rank < 3:
+      raise ValueError(
+          'Input to %s must have at least 1 channel dimension: %s'
+          % (self, x.values.shape)
+      )
+    if self._interleave:
+      channels_static = x.values.shape.dims[-1].value
+      if channels_static is None:
+        raise ValueError(
+            '%s depends on input shape, but input has unknown '
+            'channels dimension: %s' % (self, x.values.shape)
+        )
+      if channels_static % 2 != 0:
+        raise ValueError(
+            'Input to %s must have an even number of channels: %s'
+            % (self, x.values.shape)
+        )
+      static_leading = x.values.shape[:-1].as_list()
+      if None in static_leading:
+        shape = tf.stack(
+            list(
+                utils.smart_dimension_size(
+                    x.values, range(x.values.shape.rank - 1)
+                )
+            )
+            + [channels_static // 2, 2]
+        )
+      else:
+        shape = static_leading + [channels_static // 2, 2]
+      feature_gate = tf.reshape(x.values, shape)
+      feature_gate = tf.ensure_shape(
+          feature_gate, static_leading + [channels_static // 2, 2]
+      )
+      feature, gate = tf.split(feature_gate, 2, axis=-1)
+      feature = tf.squeeze(feature, axis=-1)
+      gate = tf.squeeze(gate, axis=-1)
+    else:
+      feature, gate = tf.split(x.values, 2, axis=-1)
     if self._feature_activation:
       feature = self._feature_activation(feature)
     if self._gate_activation:
@@ -246,6 +301,11 @@ class GatedUnit(types.Stateless):
       input_shape: tf.TensorShape,
       constants: Optional[types.Constants] = None,
   ) -> tf.TensorShape:
+    if input_shape.rank == 0:
+      raise ValueError(
+          'Input to %s must have at least 1 channel dimension: %s'
+          % (self, input_shape)
+      )
     channels_static = input_shape.dims[-1].value
     if channels_static is None:
       raise ValueError(

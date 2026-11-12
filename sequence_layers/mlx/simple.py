@@ -350,19 +350,41 @@ class GatedUnit(types.PreservesType, types.Stateless):
 
   @dataclasses.dataclass(frozen=True)
   class Config(_SequenceLayerConfig):
+    """Configuration for GatedUnit."""
+
+    # Optional activation applied to the feature half of the split input.
     feature_activation: Callable | None = None
+    # Optional activation applied to the gate half of the split input.
     gate_activation: Callable | None = None
+    # Optional name for the layer.
     name: str | None = None
+    # If True, reshapes the trailing 2 * C channel dimension to (C, 2) and
+    # splits interleaved (feature, gate) pairs along axis=-1 rather than
+    # splitting contiguous halves. Interleaving keeps matching (feature, gate)
+    # pairs co-located on each shard when a fused upstream 2 * C projection is
+    # tensor-parallel sharded along its trailing channel axis, avoiding a
+    # cross-shard reshard before multiplying feature and gate.
+    interleave: bool = False
 
     def make(self) -> 'GatedUnit':
       return GatedUnit.from_config(self)
 
-  def __init__(self, feature_activation=None, gate_activation=None):
+  def __init__(
+      self,
+      feature_activation=None,
+      gate_activation=None,
+      interleave: bool = False,
+  ):
     super().__init__()
     self._feature_activation = feature_activation
     self._gate_activation = gate_activation
+    self._interleave = interleave
 
   def get_output_shape(self, input_shape, *, constants=None):
+    if not input_shape:
+      raise ValueError(
+          f'Input ({input_shape=}) must have at least 1 channel dimension.'
+      )
     channels = input_shape[-1]
     if channels % 2 != 0:
       raise ValueError(
@@ -373,7 +395,25 @@ class GatedUnit(types.PreservesType, types.Stateless):
 
   @types.check_layer
   def layer(self, x, *, constants=None):
-    feature, gate = mx.split(x.values, 2, axis=-1)
+    if len(x.values.shape) < 3:
+      raise ValueError(
+          f'Input ({x.values.shape=}) must have at least 1 channel dimension.'
+      )
+    channels = x.values.shape[-1]
+    if channels % 2 != 0:
+      raise ValueError(
+          f'Final dimension of input ({x.values.shape=}) must have'
+          ' an even number of channels.'
+      )
+    if self._interleave:
+      feature_gate = mx.reshape(
+          x.values, (*x.values.shape[:-1], channels // 2, 2)
+      )
+      feature, gate = mx.split(feature_gate, 2, axis=-1)
+      feature = mx.squeeze(feature, axis=-1)
+      gate = mx.squeeze(gate, axis=-1)
+    else:
+      feature, gate = mx.split(x.values, 2, axis=-1)
     if self._feature_activation:
       feature = self._feature_activation(feature)
     if self._gate_activation:
@@ -384,7 +424,11 @@ class GatedUnit(types.PreservesType, types.Stateless):
   def from_config(cls, config):
     fa = init_mapping.map_activation(config.feature_activation)
     ga = init_mapping.map_activation(config.gate_activation)
-    return cls(feature_activation=fa, gate_activation=ga)
+    return cls(
+        feature_activation=fa,
+        gate_activation=ga,
+        interleave=config.interleave,
+    )
 
 
 class GatedLinearUnit(GatedUnit):

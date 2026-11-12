@@ -241,15 +241,21 @@ class GatedActivationTest(test_util.SequenceLayerTest, parameterized.TestCase):
 
   @parameterized.parameters(
       itertools.product(
-          (lambda: sl.GatedUnit(None, None),  # Bilinear
-           lambda: sl.GatedUnit(None, tf.nn.swish),  # SwiGLU
-           lambda: sl.GatedUnit(None, tf.nn.gelu),  # GeGLU
-           lambda: sl.GatedUnit(lambda x: x, None),  # Bilinear
-           lambda: sl.GatedUnit(tf.nn.swish, tf.nn.tanh),
-           sl.GatedTanhUnit,
-           sl.GatedLinearUnit),
-          (tf.TensorShape((2, 3, 6)), tf.TensorShape((2, 3, 5, 10))))
-      )  # pyformat: disable
+          (
+              lambda: sl.GatedUnit(None, None),  # Bilinear
+              lambda: sl.GatedUnit(None, tf.nn.swish),  # SwiGLU
+              lambda: sl.GatedUnit(None, tf.nn.gelu),  # GeGLU
+              lambda: sl.GatedUnit(lambda x: x, None),  # Bilinear
+              lambda: sl.GatedUnit(tf.nn.swish, tf.nn.tanh),
+              lambda: sl.GatedUnit(None, None, interleave=True),
+              lambda: sl.GatedUnit(None, tf.nn.swish, interleave=True),
+              lambda: sl.GatedUnit(tf.nn.swish, tf.nn.tanh, interleave=True),
+              sl.GatedTanhUnit,
+              sl.GatedLinearUnit,
+          ),
+          (tf.TensorShape((2, 3, 6)), tf.TensorShape((2, 3, 5, 10))),
+      )
+  )  # pyformat: disable
   def test_gated_activation(self, layer_class, shape):
     x = self.random_sequence(*shape)
     l = layer_class()
@@ -261,6 +267,33 @@ class GatedActivationTest(test_util.SequenceLayerTest, parameterized.TestCase):
     self.verify_contract(l, x, training=True)
     self.assertEmpty(l.variables)
     self.verify_tflite_step(l, x)
+
+  @parameterized.parameters(((2, 3, 6),), ((2, 3, 4, 8),))
+  def test_gated_unit_interleave_matches_channel_permutation(self, shape):
+    x_cont = self.random_sequence(*shape)
+    feature, gate = tf.split(x_cont.values, 2, axis=-1)
+    interleaved_values = tf.reshape(
+        tf.stack([feature, gate], axis=-1), x_cont.values.shape
+    )
+    x_int = sl.Sequence(interleaved_values, x_cont.mask)
+
+    l_cont = sl.GatedUnit(tf.nn.swish, tf.nn.tanh, interleave=False)
+    l_int = sl.GatedUnit(tf.nn.swish, tf.nn.tanh, interleave=True)
+    self.assertSequencesClose(
+        l_int.layer(x_int, training=False),
+        l_cont.layer(x_cont, training=False),
+    )
+
+  @parameterized.parameters(False, True)
+  def test_gated_unit_invalid_shapes(self, interleave):
+    l = sl.GatedUnit(None, tf.nn.swish, interleave=interleave)
+    with self.assertRaises(ValueError):
+      l.get_output_shape(tf.TensorShape(()))
+    with self.assertRaises(ValueError):
+      l.get_output_shape(tf.TensorShape((5,)))
+    x_odd = self.random_sequence(2, 3, 5)
+    with self.assertRaises((ValueError, tf.errors.InvalidArgumentError)):
+      l.layer(x_odd, training=False)
 
   @parameterized.parameters(
       (sl.Abs, tf.math.abs, True, (tf.float32, tf.complex64)),
