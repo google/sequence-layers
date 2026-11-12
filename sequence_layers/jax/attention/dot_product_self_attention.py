@@ -411,7 +411,7 @@ class DotProductSelfAttention(types.Emitting):
       query_delay_buffer = ()
 
     if self.relative_position_embedding:
-      time_step = jnp.zeros((batch_size,), dtype=jnp.int32)
+      time_step = utils.PositionCounterState.initial(batch_size)
     else:
       time_step = ()
 
@@ -589,11 +589,9 @@ class DotProductSelfAttention(types.Emitting):
       # Position tracks the position of the output queries, not the number of
       # input queries. This is appropriate, since we are delaying the outputs of
       # the layer by max_future_horizon timesteps.
-      query_positions = (
-          time_step[:, jnp.newaxis] + jnp.arange(x_values_time)[jnp.newaxis, :]
-      )
       max_previous = kv_buffer_time - x_values_time
-      key_start_position = time_step - max_previous
+      key_start_position = time_step.position - max_previous
+      query_positions, time_step = time_step.advance_steps(x_values_time)
       key_positions = (
           key_start_position[:, jnp.newaxis]
           + jnp.arange(kv_buffer_time)[jnp.newaxis, :]
@@ -681,8 +679,6 @@ class DotProductSelfAttention(types.Emitting):
     kv_cache = kv_cache.finalize_step(
         attn_kv, x_keys.values, x_values.values, combined_mask
     )
-    if self.relative_position_embedding:
-      time_step = time_step + x_values_time
 
     state = (
         kv_cache,

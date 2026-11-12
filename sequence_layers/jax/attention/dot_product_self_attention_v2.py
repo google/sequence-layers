@@ -559,7 +559,7 @@ class DotProductSelfAttentionV2(types.Emitting):
       query_delay_buffer = ()
 
     if not self.config.position_name:
-      time_step = jnp.zeros((batch_size,), dtype=jnp.int32)
+      time_step = utils.PositionCounterState.initial(batch_size)
     else:
       time_step = None
 
@@ -677,9 +677,8 @@ class DotProductSelfAttentionV2(types.Emitting):
           allow_broadcastable=True,
       )
     else:
-      x_position = (
-          jnp.arange(x_values_time)[jnp.newaxis, :] + time_step[:, jnp.newaxis]
-      )
+      assert time_step is not None
+      x_position, time_step = time_step.advance_steps(x_values_time)
 
     if self.config.segment_ids_name:
       x_segment_ids = utils.get_constant_array(
@@ -812,9 +811,6 @@ class DotProductSelfAttentionV2(types.Emitting):
     )
 
     kv_cache = kv_cache.finalize_bundle_step(attn_kv, new_kv_bundle)
-
-    if time_step is not None:
-      time_step = time_step + x_values_time
 
     state = (
         kv_cache,

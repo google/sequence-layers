@@ -19,6 +19,7 @@ import flax
 import jax
 import jax.numpy as jnp
 import numpy as np
+from sequence_layers.jax import combinators
 from sequence_layers.jax import position as position_lib
 from sequence_layers.jax import test_utils
 from sequence_layers.jax import utils
@@ -656,6 +657,68 @@ class AddPositionEmbeddingTest(test_utils.SequenceLayerTest):
           [jnp.nan, jnp.nan],
       ])[jnp.newaxis, ...]
       self.assertAllClose(outputs_fill, expected_fill)
+
+  @parameterized.parameters(
+      (
+          position_lib.AddTimingSignal.Config(
+              only_advance_position_for_valid_timesteps=True
+          ),
+      ),
+      (
+          position_lib.ApplyRotaryPositionalEncoding.Config(
+              max_wavelength=1.0e4,
+              only_advance_position_for_valid_timesteps=True,
+          ),
+      ),
+      (
+          position_lib.AddPositionEmbedding.Config(
+              max_positions=8,
+              mode='fill',
+              only_advance_position_for_valid_timesteps=True,
+          ),
+      ),
+  )
+  def test_leading_invalid_zero_length_step_and_repeat(self, config):
+    key = jax.random.PRNGKey(42)
+    values = jax.random.normal(key, (2, 5, 4), dtype=jnp.float32)
+    mask = jnp.array(
+        [
+            [False, False, True, False, True],
+            [True, False, False, True, False],
+        ],
+        dtype=jnp.bool_,
+    )
+    x = types.Sequence(values, mask).mask_invalid()
+
+    layer = self.init_and_bind_layer(key, config.make(), x)
+    y_layer = layer.layer(x, training=False).mask_invalid()
+
+    state = layer.get_initial_state(x.shape[0], x.channel_spec, training=False)
+    self.assertIsInstance(state, utils.PositionCounterState)
+    self.assertTrue(state.only_advance_for_valid)
+    # Zero-length step preserves state shape and value.
+    y_empty, state = layer.step(x[:, 0:0], state, training=False)
+    self.assertEqual(y_empty.shape, (2, 0, 4))
+    self.assertEqual(state.position.shape, (2,))
+
+    y_steps = []
+    for start, end in ((0, 1), (1, 3), (3, 3), (3, 5)):
+      y_chunk, state = layer.step(x[:, start:end], state, training=False)
+      y_steps.append(y_chunk)
+    y_step = types.Sequence.concatenate_sequences(y_steps).mask_invalid()
+    self.assertSequencesClose(y_layer, y_step)
+
+    repeated = self.init_and_bind_layer(
+        key, combinators.Repeat.Config(layer=config, num_repeats=2).make(), x
+    )
+    self.verify_contract(repeated, x, training=False)
+    stacked_state = repeated.get_initial_state(
+        x.shape[0], x.channel_spec, training=False
+    )
+    self.assertIsInstance(stacked_state, utils.PositionCounterState)
+    self.assertTrue(stacked_state.only_advance_for_valid)
+    with self.assertRaisesRegex(ValueError, 'stacked states'):
+      stacked_state.advance(x.mask)
 
 
 if __name__ == '__main__':

@@ -385,7 +385,7 @@ class MultiSourceDotProductAttention(types.Emitting):
     else:
       query_state = ()
 
-    time_step = jnp.zeros((batch_size,), dtype=jnp.int32)
+    time_step = utils.PositionCounterState.initial(batch_size)
     return (kv_bundles, query_state, time_step)
 
   @nn.nowrap
@@ -438,9 +438,9 @@ class MultiSourceDotProductAttention(types.Emitting):
         queries,
         kv_bundles,
         constants=constants,
-        time_step=time_step,
+        time_step=time_step.position,
     )
-    time_step += x_num_timesteps
+    _, time_step = time_step.advance_steps(x_num_timesteps)
     state = (kv_bundles, query_state, time_step)
     return y, state, emits
 

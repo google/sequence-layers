@@ -1938,5 +1938,98 @@ class DivideNoNanTest(test_utils.SequenceLayerTest):
     self.assertTrue(jnp.allclose(dy, expected_dy))
 
 
+class PositionCounterStateTest(test_utils.SequenceLayerTest):
+
+  @parameterized.parameters(False, True)
+  def test_advance_matches_layer_positions_across_chunks(
+      self, only_advance_for_valid: bool
+  ):
+    mask = jnp.array(
+        [
+            [False, False, True, False, True, True, False],
+            [True, False, False, True, False, False, True],
+        ],
+        dtype=jnp.bool_,
+    )
+    expected = jnp.broadcast_to(
+        utils.PositionCounterState.layer_positions(
+            mask, only_advance_for_valid=only_advance_for_valid
+        ),
+        mask.shape,
+    )
+
+    state = utils.PositionCounterState.initial(
+        batch_size=2, only_advance_for_valid=only_advance_for_valid
+    )
+    self.assertEqual(state.only_advance_for_valid, only_advance_for_valid)
+    step_positions = []
+    # Include zero-length steps and multi-step chunks.
+    for start, end in ((0, 0), (0, 1), (1, 1), (1, 4), (4, 6), (6, 7), (7, 7)):
+      pos, next_state = state.advance(mask[:, start:end])
+      self.assertEqual(pos.shape, (2, end - start))
+      self.assertEqual(next_state.position.shape, (2,))
+      self.assertEqual(next_state.position.dtype, jnp.int32)
+      self.assertEqual(
+          next_state.only_advance_for_valid, only_advance_for_valid
+      )
+      step_positions.append(pos)
+      state = next_state
+
+    actual = jnp.concatenate(step_positions, axis=1)
+    self.assertAllEqual(actual, expected)
+    if only_advance_for_valid:
+      self.assertAllEqual(state.position, jnp.array([3, 3], dtype=jnp.int32))
+    else:
+      self.assertAllEqual(state.position, jnp.array([7, 7], dtype=jnp.int32))
+
+  def test_batch_where_and_validation(self):
+    for only_advance_for_valid in (False, True):
+      s_a = utils.PositionCounterState(
+          position=jnp.array([2, 5], dtype=jnp.int32),
+          only_advance_for_valid=only_advance_for_valid,
+      )
+      s_b = utils.PositionCounterState(
+          position=jnp.array([9, 1], dtype=jnp.int32),
+          only_advance_for_valid=only_advance_for_valid,
+      )
+      merged = utils.batch_where(jnp.array([True, False]), s_a, s_b)
+      self.assertIsInstance(merged, utils.PositionCounterState)
+      self.assertEqual(merged.only_advance_for_valid, only_advance_for_valid)
+      self.assertAllEqual(merged.position, jnp.array([2, 1], dtype=jnp.int32))
+
+    # Broadcastable step mask [1, step_time] is accepted in both modes.
+    s_valid = utils.PositionCounterState.initial(
+        batch_size=2, only_advance_for_valid=True
+    )
+    pos, s_valid_next = s_valid.advance(jnp.array([[True, False]]))
+    self.assertAllEqual(pos, jnp.array([[0, 0], [0, 0]], dtype=jnp.int32))
+    self.assertAllEqual(
+        s_valid_next.position, jnp.array([1, 1], dtype=jnp.int32)
+    )
+
+    with self.assertRaisesRegex(ValueError, 'batch_size must be >= 0'):
+      utils.PositionCounterState.initial(batch_size=-1)
+    with self.assertRaisesRegex(ValueError, 'only_advance_for_valid=True'):
+      s_valid.advance_steps(1)
+    with self.assertRaisesRegex(ValueError, 'Expected 2D'):
+      s_valid.advance(jnp.ones((2, 3, 1), dtype=jnp.bool_))
+    with self.assertRaisesRegex(ValueError, 'batch size 2'):
+      s_valid.advance(jnp.ones((3, 2), dtype=jnp.bool_))
+    with self.assertRaisesRegex(ValueError, 'Expected 2D'):
+      utils.PositionCounterState.layer_positions(
+          jnp.ones((2, 3, 1), dtype=jnp.bool_)
+      )
+    s_physical = utils.PositionCounterState.initial(batch_size=2)
+    with self.assertRaisesRegex(ValueError, 'num_steps must be >= 0'):
+      s_physical.advance_steps(-1)
+    stacked = utils.PositionCounterState(
+        position=jnp.zeros((2, 2), dtype=jnp.int32)
+    )
+    with self.assertRaisesRegex(ValueError, 'stacked states'):
+      stacked.advance(jnp.ones((2, 1), dtype=jnp.bool_))
+    with self.assertRaisesRegex(ValueError, 'stacked states'):
+      stacked.advance_steps(1)
+
+
 if __name__ == '__main__':
   test_utils.main()

@@ -512,7 +512,7 @@ class Conditioning(BaseConditioning):
   ) -> types.State:
     conditioning = _get_conditioning(self, self._conditioning_name, constants)
     if isinstance(conditioning, types.Sequence) and not self.config.streaming:
-      return jnp.zeros([batch_size], jnp.int32)
+      return utils.PositionCounterState.initial(batch_size)
     else:
       return ()
 
@@ -554,12 +554,11 @@ class Conditioning(BaseConditioning):
       conditioning = _tensor_to_fake_sequence(conditioning)
     elif not self.config.streaming:
       # If not streaming, time slice the conditioning.
-      time_index = state
       step_size = x.shape[1]
       conditioning = utils.batched_time_slice(
-          conditioning, time_index, step_size
+          conditioning, state.position, step_size
       )
-      state = time_index + step_size
+      _, state = state.advance_steps(step_size)
     utils.assert_is_compatible_with(x.shape[:1], conditioning_batch_shape)
     conditioned_x = self._project_and_combine(x, conditioning, training)
     return conditioned_x, state

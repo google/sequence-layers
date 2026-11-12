@@ -401,7 +401,7 @@ class DotProductAttention(types.Emitting):
     else:
       query_state = ()
 
-    time_step = jnp.zeros((batch_size,), dtype=jnp.int32)
+    time_step = utils.PositionCounterState.initial(batch_size)
 
     if self.config.recompute_kv_per_step:
       # K/V will be recomputed from constants at each step, there's no need to
@@ -476,9 +476,9 @@ class DotProductAttention(types.Emitting):
         masked_values,
         training=training,
         constants=constants,
-        time_step=time_step,
+        time_step=time_step.position,
     )
-    time_step += x_num_timesteps
+    _, time_step = time_step.advance_steps(x_num_timesteps)
     if self.config.recompute_kv_per_step:
       state = (query_state, time_step)
     else:

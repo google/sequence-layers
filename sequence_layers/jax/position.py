@@ -100,12 +100,12 @@ class AddTimingSignal(
       constants: types.Constants | None = None,
   ) -> types.State:
     self._check_inputs(input_spec)
-
-    # State holds the current timestep (batched).
-    if self.config.only_advance_position_for_valid_timesteps:
-      return jnp.full((batch_size, 1), -1, dtype=jnp.int32)
-    else:
-      return jnp.zeros((batch_size, 1), dtype=jnp.int32)
+    only_advance_for_valid = (
+        self.config.only_advance_position_for_valid_timesteps
+    )
+    return utils.PositionCounterState.initial(
+        batch_size, only_advance_for_valid=only_advance_for_valid
+    )
 
   @types.check_step
   def step(
@@ -121,13 +121,7 @@ class AddTimingSignal(
     target_shape = utils.match_shape_along_axes(
         x.channel_shape, axes=self.config.axes
     )
-    # Get positions for the batch.
-    if self.config.only_advance_position_for_valid_timesteps:
-      position = state + jnp.cumsum(x.mask.astype(jnp.int32), axis=1)
-      state = position[:, -1:]
-    else:
-      position = state + jnp.arange(time, dtype=jnp.int32)
-      state = state + time
+    position, state = state.advance(x.mask)
 
     timing_signal = utils.get_timing_signal_1d_pos(
         position,
@@ -158,12 +152,12 @@ class AddTimingSignal(
     target_shape = utils.match_shape_along_axes(
         x.channel_shape, axes=self.config.axes
     )
-    if self.config.only_advance_position_for_valid_timesteps:
-      position = jnp.maximum(
-          0, jnp.cumsum(x.mask.astype(jnp.int32), axis=1) - 1
-      )
-    else:
-      position = jnp.arange(x.shape[1], dtype=jnp.int32)[jnp.newaxis, :]
+    only_advance_for_valid = (
+        self.config.only_advance_position_for_valid_timesteps
+    )
+    position = utils.PositionCounterState.layer_positions(
+        x.mask, only_advance_for_valid=only_advance_for_valid
+    )
     timing_signal = utils.get_timing_signal_1d_pos(
         position,
         int(np.prod(target_shape)),
@@ -283,10 +277,12 @@ class ApplyRotaryPositionalEncoding(
     # specified, the layer does not track position internally.
     if self.config.positions_name:
       return ()
-    elif self.config.only_advance_position_for_valid_timesteps:
-      return jnp.full((batch_size, 1), -1, dtype=jnp.int32)
-    else:
-      return jnp.zeros((batch_size, 1), dtype=jnp.int32)
+    only_advance_for_valid = (
+        self.config.only_advance_position_for_valid_timesteps
+    )
+    return utils.PositionCounterState.initial(
+        batch_size, only_advance_for_valid=only_advance_for_valid
+    )
 
   @nn.nowrap
   def _apply_rope(self, x: jax.Array, positions: jax.Array) -> jax.Array:
@@ -356,12 +352,8 @@ class ApplyRotaryPositionalEncoding(
           unpack_sequence=True,
           allow_broadcastable=True,
       )
-    elif self.config.only_advance_position_for_valid_timesteps:
-      positions = state + jnp.cumsum(x.mask.astype(jnp.int32), axis=1)
-      state = positions[:, -1:]
     else:
-      positions = state + jnp.arange(x_time, dtype=jnp.int32)
-      state = state + x_time
+      positions, state = state.advance(x.mask)
     utils.assert_is_compatible_with(positions.shape, [x.shape[0], x_time])
 
     y = x.apply_values(self._apply_rope, positions)
@@ -385,12 +377,13 @@ class ApplyRotaryPositionalEncoding(
           unpack_sequence=True,
           allow_broadcastable=True,
       )
-    elif self.config.only_advance_position_for_valid_timesteps:
-      positions = jnp.maximum(
-          0, jnp.cumsum(x.mask.astype(jnp.int32), axis=1) - 1
-      )
     else:
-      positions = jnp.arange(x.shape[1], dtype=jnp.int32)[jnp.newaxis, :]
+      only_advance_for_valid = (
+          self.config.only_advance_position_for_valid_timesteps
+      )
+      positions = utils.PositionCounterState.layer_positions(
+          x.mask, only_advance_for_valid=only_advance_for_valid
+      )
     x = x.apply_values(self._apply_rope, positions)
     return x
 
@@ -456,12 +449,12 @@ class AddPositionEmbedding(
       constants: types.Constants | None = None,
   ) -> types.State:
     self._check_inputs(input_spec)
-
-    # State holds the current timestep (batched).
-    if self.config.only_advance_position_for_valid_timesteps:
-      return jnp.full((batch_size, 1), -1, dtype=jnp.int32)
-    else:
-      return jnp.zeros((batch_size, 1), dtype=jnp.int32)
+    only_advance_for_valid = (
+        self.config.only_advance_position_for_valid_timesteps
+    )
+    return utils.PositionCounterState.initial(
+        batch_size, only_advance_for_valid=only_advance_for_valid
+    )
 
   def _get_embedding(self, target_shape: tuple[int, ...]) -> jax.Array:
     embedding_shape = (self.config.max_positions,) + target_shape
@@ -487,20 +480,13 @@ class AddPositionEmbedding(
       constants: types.Constants | None = None,
   ) -> tuple[types.Sequence, types.State]:
     self._check_inputs(x.channel_spec)
-    time = x.shape[1]
     target_shape = utils.match_shape_along_axes(
         x.channel_shape, axes=self.config.axes
     )
 
     embedding = self._get_embedding(target_shape)
 
-    # Get positions for the batch.
-    if self.config.only_advance_position_for_valid_timesteps:
-      position = state + jnp.cumsum(x.mask.astype(jnp.int32), axis=1)
-      state = position[:, -1:]
-    else:
-      position = state + jnp.arange(time, dtype=jnp.int32)
-      state = state + time
+    position, state = state.advance(x.mask)
 
     mode = self.config.mode
     if mode == 'wrap':
@@ -536,12 +522,12 @@ class AddPositionEmbedding(
 
     embedding = self._get_embedding(target_shape)
 
-    if self.config.only_advance_position_for_valid_timesteps:
-      position = jnp.maximum(
-          0, jnp.cumsum(x.mask.astype(jnp.int32), axis=1) - 1
-      )
-    else:
-      position = jnp.arange(x.shape[1], dtype=jnp.int32)[jnp.newaxis, :]
+    only_advance_for_valid = (
+        self.config.only_advance_position_for_valid_timesteps
+    )
+    position = utils.PositionCounterState.layer_positions(
+        x.mask, only_advance_for_valid=only_advance_for_valid
+    )
 
     mode = self.config.mode
     if mode == 'wrap':

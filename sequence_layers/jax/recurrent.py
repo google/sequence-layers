@@ -926,12 +926,10 @@ class RGLRU(types.SequenceLayer):
       training: bool,
       constants: types.Constants | None = None,
   ) -> tuple[types.Sequence, types.State]:
-    h, start_index = state
-    segment_pos = (
-        start_index[:, jnp.newaxis] + jnp.arange(x.shape[1])[jnp.newaxis, :]
-    )
+    h, position_state = state
+    segment_pos, position_state = position_state.advance_steps(x.shape[1])
     y, h = self._cell(x, h, segment_pos)
-    return y, (h, start_index + x.shape[1])
+    return y, (h, position_state)
 
   @types.check_layer
   def layer(
@@ -941,7 +939,7 @@ class RGLRU(types.SequenceLayer):
       training: bool,
       constants: types.Constants | None = None,
   ) -> types.Sequence:
-    segment_pos = jnp.arange(x.shape[1])[jnp.newaxis, :]
+    segment_pos = utils.PositionCounterState.layer_positions(x.mask)
     h, _ = self.get_initial_state(
         x.shape[0], x.channel_spec, training=training, constants=constants
     )
@@ -958,8 +956,8 @@ class RGLRU(types.SequenceLayer):
   ) -> types.State:
     # Always use float32 for the state, regardless of the input dtype.
     h = jnp.zeros((batch_size, self.config.units), dtype=jnp.float32)
-    start_index = jnp.zeros([batch_size], jnp.int32)
-    return h, start_index
+    position_state = utils.PositionCounterState.initial(batch_size)
+    return h, position_state
 
 
 class CumulativeSumAcrossTime(

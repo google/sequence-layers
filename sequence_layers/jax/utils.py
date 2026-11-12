@@ -23,6 +23,7 @@ import re
 import typing
 from typing import Any, Callable, Protocol, Self, Sequence as TypingSequence, TypeVar
 
+from flax import struct
 import flax.core.scope
 import flax.linen as nn
 import jax
@@ -2329,3 +2330,139 @@ def divide_no_nan(x, y):
   # Apply jnp.where before div to avoid NaN grad, due to inf x / y, when y == 0.
   is_zero = y == 0
   return jnp.where(is_zero, 0, x) / jnp.where(is_zero, 1, y)
+
+
+def _validate_position_counter_state(state: 'PositionCounterState') -> int:
+  """Validates unstacked PositionCounterState shape and returns `batch_size`."""
+  if state.position.ndim != 1:
+    raise ValueError(
+        'Expected 1D [batch_size] position on PositionCounterState (methods'
+        f' cannot be called on stacked states), got {state.position.shape=}.'
+    )
+  return state.position.shape[0]
+
+
+class PositionCounterState(struct.PyTreeNode):
+  """Batched timestep counter state for position-tracking layers.
+
+  Stores the per-batch count of elapsed timesteps (either physical or valid
+  timesteps) in `position` of shape `[batch_size]`, and provides helpers to
+  compute `[batch_size, step_time]` step positions and advance the state.
+  """
+
+  position: jax.Array
+  only_advance_for_valid: bool = struct.field(pytree_node=False, default=False)
+
+  @classmethod
+  def initial(
+      cls,
+      batch_size: int,
+      *,
+      only_advance_for_valid: bool = False,
+      dtype: types.DType = jnp.int32,
+  ) -> 'PositionCounterState':
+    """Creates an initial counter state at position 0 for `batch_size`.
+
+    Args:
+      batch_size: Leading batch size of the counter buffer.
+      only_advance_for_valid: Whether `advance` counts only valid (`mask ==
+        True`) timesteps rather than all physical timesteps.
+      dtype: Integer or floating data type for `position`.
+
+    Returns:
+      A `PositionCounterState` initialized to zero.
+
+    Raises:
+      ValueError: If `batch_size` is negative.
+    """
+    if batch_size < 0:
+      raise ValueError(f'batch_size must be >= 0, got {batch_size}.')
+    return cls(
+        position=jnp.zeros((batch_size,), dtype=dtype),
+        only_advance_for_valid=only_advance_for_valid,
+    )
+
+  @classmethod
+  def layer_positions(
+      cls,
+      mask: jax.Array,
+      *,
+      only_advance_for_valid: bool = False,
+      dtype: types.DType = jnp.int32,
+  ) -> jax.Array:
+    """Computes `[batch_size, time]` or `[1, time]` positions in layer mode."""
+    if mask.ndim != 2:
+      raise ValueError(
+          'Expected 2D [batch, time] mask for layer_positions, got'
+          f' {mask.shape=}.'
+      )
+    if only_advance_for_valid:
+      return jnp.maximum(0, jnp.cumsum(mask.astype(dtype), axis=1) - 1)
+    return jnp.arange(mask.shape[1], dtype=dtype)[jnp.newaxis, :]
+
+  def advance(
+      self,
+      mask: jax.Array,
+  ) -> tuple[jax.Array, 'PositionCounterState']:
+    """Returns `[batch_size, step_time]` positions and the advanced state.
+
+    Args:
+      mask: 2D boolean step validity mask of shape `[#batch_size, step_time]`.
+
+    Returns:
+      A `(positions, next_state)` tuple where `positions` has shape
+      `[batch_size, step_time]` and `next_state` holds the updated counter.
+
+    Raises:
+      ValueError: If `self` is stacked or `mask` is not 2D with batch dimension
+        `1` or `batch_size`.
+    """
+    batch_size = _validate_position_counter_state(self)
+    if mask.ndim != 2 or mask.shape[0] not in (1, batch_size):
+      raise ValueError(
+          f'Expected 2D [batch, time] mask with batch size {batch_size} (or 1)'
+          f' for advance, got {mask.shape=}.'
+      )
+    dtype = self.position.dtype
+    if self.only_advance_for_valid:
+      if mask.shape[0] != batch_size:
+        mask = jnp.broadcast_to(mask, (batch_size, mask.shape[1]))
+      mask_int = mask.astype(dtype)
+      step_cumsum = jnp.cumsum(mask_int, axis=1)
+      positions = jnp.maximum(
+          0, self.position[:, jnp.newaxis] + step_cumsum - 1
+      )
+      next_position = self.position + jnp.sum(mask_int, axis=1)
+      return positions, self.replace(position=next_position)
+    return self.advance_steps(mask.shape[1])
+
+  def advance_steps(
+      self, num_steps: int
+  ) -> tuple[jax.Array, 'PositionCounterState']:
+    """Advances a physical-timestep counter unconditionally by `num_steps`.
+
+    Args:
+      num_steps: Non-negative number of physical timesteps in the current step.
+
+    Returns:
+      A `(positions, next_state)` tuple where `positions` has shape
+      `[batch_size, num_steps]`.
+
+    Raises:
+      ValueError: If `self` is stacked, `self.only_advance_for_valid` is `True`,
+        or `num_steps` is negative.
+    """
+    _validate_position_counter_state(self)
+    if self.only_advance_for_valid:
+      raise ValueError(
+          'advance_steps cannot be called when only_advance_for_valid=True;'
+          ' call advance(mask) instead.'
+      )
+    if num_steps < 0:
+      raise ValueError(f'num_steps must be >= 0, got {num_steps}.')
+    dtype = self.position.dtype
+    positions = (
+        self.position[:, jnp.newaxis]
+        + jnp.arange(num_steps, dtype=dtype)[jnp.newaxis, :]
+    )
+    return positions, self.replace(position=self.position + num_steps)
