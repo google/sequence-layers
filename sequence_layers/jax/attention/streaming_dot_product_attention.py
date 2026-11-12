@@ -587,7 +587,10 @@ class StreamingDotProductAttention(types.Emitting):
     if self.config.num_sink_embeddings > 0:
       # TODO(b/414834251): Maybe compute this before query network.
       sink_key_logits = jnp.einsum(
-          'BTNH,KNH->BNTK', queries.values, self._sink_key_embeddings
+          'BTNH,KNH->BNTK',
+          queries.values,
+          self._sink_key_embeddings,
+          precision=self.config.precision,
       )
     elif self.config.use_sink_scalars:
       sink_key_logits = jnp.tile(
@@ -747,7 +750,10 @@ class StreamingDotProductAttention(types.Emitting):
     if self.config.num_sink_embeddings > 0:
       # TODO(b/414834251): Maybe compute this before query network.
       sink_key_logits = jnp.einsum(
-          'BTNH,KNH->BNTK', queries.values, self._sink_key_embeddings
+          'BTNH,KNH->BNTK',
+          queries.values,
+          self._sink_key_embeddings,
+          precision=self.config.precision,
       )
     elif self.config.use_sink_scalars:
       sink_key_logits = jnp.tile(
@@ -767,8 +773,9 @@ class StreamingDotProductAttention(types.Emitting):
     # Mask out invalid timesteps in the input sequence so that we do not
     # attend to invalid timesteps. By shaping it [b, 1, 1, key_time], we
     # ensure that each query timestep cannot see invalid timesteps. If the
-    # query timestep itself is invalid, it will be masked below
-    valid_mask = keys.mask[:, jnp.newaxis, jnp.newaxis, :]
+    # query timestep itself is invalid, it will be masked below.
+    combined_mask = utils.combine_mask(keys.mask, values.mask)
+    valid_mask = combined_mask[:, jnp.newaxis, jnp.newaxis, :]
 
     visibility_mask = utils.ones_matrix_band_part(
         queries_time,
@@ -801,10 +808,10 @@ class StreamingDotProductAttention(types.Emitting):
         experimental_accumulate_logits_in_float32=self.config.experimental_accumulate_logits_in_float32,
     )
     emits = common.CrossAttentionEmits(
-        {self.config.source_name: types.Sequence(probabilities, x.mask)}
+        {self.config.source_name: types.Sequence(probabilities, queries.mask)}
     )
 
     # Context vectors contain invalid data in padding regions.
-    context_vectors = types.Sequence(context_vectors, x.mask)
+    context_vectors = types.Sequence(context_vectors, queries.mask)
 
     return context_vectors, emits

@@ -481,6 +481,7 @@ class BlockwiseDotProductSelfAttention(types.Emitting):
           x_values,
           value_network_state,
           training=training,
+          constants=constants,
       )
 
     # Guard against NaN/Inf in values, since values are contracted when
@@ -726,6 +727,6 @@ class BlockwiseDotProductSelfAttention(types.Emitting):
     emits = ()
 
     # Context vectors contain invalid data in padding regions.
-    context_vectors = types.Sequence(context_vectors, x.mask)
+    context_vectors = types.Sequence(context_vectors, queries.mask)
 
     return context_vectors, emits

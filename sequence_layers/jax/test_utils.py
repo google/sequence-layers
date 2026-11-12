@@ -1357,5 +1357,101 @@ class NonSteppableLayer(types.PreservesType, types.StatelessPointwise):
     return x
 
 
+class MaskTimestepsLayer(
+    types.PreservesShape, types.PreservesType, types.SequenceLayer
+):
+  """Test helper layer that periodically invalidates timesteps in layer and step."""
+
+  @dataclasses.dataclass(frozen=True)
+  class Config(types.SequenceLayerConfig):
+    # Period of the recurring timestep validity pattern.
+    period: int = 2
+    # Remainder mod `period` whose timesteps are marked invalid.
+    invalid_remainder: int = 1
+    # Optional layer name.
+    name: str | None = None
+
+    def make(self) -> 'MaskTimestepsLayer':
+      return MaskTimestepsLayer(self, name=self.name)
+
+  config: Config
+
+  @property
+  def receptive_field_per_step(self) -> dict[int, types.ReceptiveField]:
+    return {0: (0, 0)}
+
+  def get_initial_state(
+      self,
+      batch_size: int,
+      input_spec: types.ChannelSpec,
+      *,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> types.State:
+    del input_spec, training, constants
+    return jnp.zeros((batch_size, 1), dtype=jnp.int32)
+
+  @types.check_step
+  def step(
+      self,
+      x: types.Sequence,
+      state: types.State,
+      *,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> tuple[types.Sequence, types.State]:
+    del training, constants
+    t = state + jnp.arange(x.shape[1], dtype=jnp.int32)[jnp.newaxis, :]
+    mask = jnp.logical_and(
+        x.mask, (t % self.config.period) != self.config.invalid_remainder
+    )
+    return types.Sequence(x.values, mask), state + x.shape[1]
+
+  @types.check_layer
+  def layer(
+      self,
+      x: types.Sequence,
+      *,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> types.Sequence:
+    del training, constants
+    t = jnp.arange(x.shape[1], dtype=jnp.int32)[jnp.newaxis, :]
+    mask = jnp.logical_and(
+        x.mask, (t % self.config.period) != self.config.invalid_remainder
+    )
+    return types.Sequence(x.values, mask)
+
+
+class ScaleByConstantLayer(types.PreservesType, types.StatelessPointwise):
+  """Test helper layer that scales sequence values by an entry in constants."""
+
+  @dataclasses.dataclass(frozen=True)
+  class Config(types.SequenceLayerConfig):
+    # Key in `constants` holding the scale factor.
+    constant_name: str = 'value_scale'
+    # Optional layer name.
+    name: str | None = None
+
+    def make(self) -> 'ScaleByConstantLayer':
+      return ScaleByConstantLayer(self, name=self.name)
+
+  config: Config
+
+  @types.check_layer
+  def layer(
+      self,
+      x: types.Sequence,
+      *,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> types.Sequence:
+    del training
+    if constants is None or self.config.constant_name not in constants:
+      raise ValueError(f'Missing constant {self.config.constant_name!r}.')
+    scale = constants[self.config.constant_name]
+    return types.Sequence(x.values * jnp.asarray(scale, x.dtype), x.mask)
+
+
 # Forward main for convenience.
 main = absltest.main

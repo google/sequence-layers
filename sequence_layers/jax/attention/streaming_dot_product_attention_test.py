@@ -573,6 +573,109 @@ class StreamingDotProductAttentionTest(test_utils.SequenceLayerTest):
           grad_rtol=1e-5,
       )
 
+  def test_mask_changing_networks_and_sink_precision(self):
+    key = jax.random.PRNGKey(1234)
+    batch_size, time = 2, 8
+    source_name = 'source'
+    x = test_utils.random_sequence(batch_size, time, 3, random_mask=True)
+    source = test_utils.random_sequence(batch_size, time, 4, random_mask=True)
+    constants = {source_name: source}
+
+    for net_name in ('query_network', 'key_network', 'value_network'):
+      with self.subTest(net_name=net_name):
+        mask_config = test_utils.MaskTimestepsLayer.Config()
+        l = streaming_dot_product_attention.StreamingDotProductAttention.Config(
+            source_name,
+            num_heads=2,
+            units_per_head=4,
+            max_past_horizon=3,
+            max_future_horizon=2,
+            precision=jax.lax.Precision.HIGHEST,
+            query_network=mask_config if net_name == 'query_network' else None,
+            key_network=mask_config if net_name == 'key_network' else None,
+            value_network=mask_config if net_name == 'value_network' else None,
+        ).make()
+        l = self.init_and_bind_layer(key, l, x, constants=constants)
+        if net_name == 'query_network':
+          y, emits = l.layer_with_emits(x, training=False, constants=constants)
+          expected_mask = jnp.logical_and(
+              x.mask, (jnp.arange(time)[jnp.newaxis, :] % 2) == 0
+          )
+          self.assertAllEqual(y.mask, expected_mask)
+          self.assertAllEqual(
+              emits.probabilities_by_source[source_name].mask, expected_mask
+          )
+        self.verify_contract(
+            l,
+            x,
+            training=False,
+            constants=constants,
+            stream_constants=True,
+            pad_constants=True,
+            grad_atol=1e-5,
+            grad_rtol=1e-5,
+        )
+
+    l_sink = (
+        streaming_dot_product_attention.StreamingDotProductAttention.Config(
+            source_name,
+            num_heads=2,
+            units_per_head=4,
+            max_past_horizon=2,
+            max_future_horizon=0,
+            num_sink_embeddings=2,
+            zero_fully_masked=False,
+            precision=jax.lax.Precision.HIGHEST,
+        ).make()
+    )
+    l_sink = self.init_and_bind_layer(key, l_sink, x, constants=constants)
+    vars_tree = l_sink.variables
+
+    layer_ir = (
+        jax.jit(
+            lambda v, xv, sv: l_sink.bind(v)
+            .layer(
+                types.Sequence(xv, x.mask),
+                training=False,
+                constants={source_name: types.Sequence(sv, source.mask)},
+            )
+            .values
+        )
+        .lower(vars_tree, x.values, source.values)
+        .as_text()
+    )
+    layer_dots = [
+        line for line in layer_ir.splitlines() if 'dot_general' in line
+    ]
+    self.assertNotEmpty(layer_dots)
+    for line in layer_dots:
+      self.assertIn('HIGHEST', line)
+
+    s0 = l_sink.get_initial_state(
+        batch_size,
+        x.channel_spec,
+        training=False,
+        constants={source_name: source[:, :1]},
+    )
+    step_ir = (
+        jax.jit(
+            lambda v, xv, sv, s: l_sink.bind(v)
+            .step(
+                types.Sequence(xv, x.mask[:, :1]),
+                s,
+                training=False,
+                constants={source_name: types.Sequence(sv, source.mask[:, :1])},
+            )[0]
+            .values
+        )
+        .lower(vars_tree, x.values[:, :1], source.values[:, :1], s0)
+        .as_text()
+    )
+    step_dots = [line for line in step_ir.splitlines() if 'dot_general' in line]
+    self.assertNotEmpty(step_dots)
+    for line in step_dots:
+      self.assertIn('HIGHEST', line)
+
 
 if __name__ == '__main__':
   test_utils.main()

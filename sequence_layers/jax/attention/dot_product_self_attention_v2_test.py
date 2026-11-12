@@ -1473,6 +1473,60 @@ class DotProductSelfAttentionV2Test(test_utils.SequenceLayerTest):
     else:
       self.assertIn('while(', ir_text)
 
+  def test_value_network_constants_and_query_network_mask(self):
+    key = jax.random.PRNGKey(1234)
+    x = test_utils.random_sequence(2, 9, 4, random_mask=True)
+    constants = {
+        'value_scale': jnp.array([2.5, 1.5], dtype=jnp.float32)[
+            :, jnp.newaxis, jnp.newaxis, jnp.newaxis
+        ]
+    }
+    l_const = dot_product_self_attention_v2.DotProductSelfAttentionV2.Config(
+        num_heads=2,
+        units_per_head=4,
+        max_past_horizon=3,
+        max_future_horizon=2,
+        precision=jax.lax.Precision.HIGHEST,
+        value_network=test_utils.ScaleByConstantLayer.Config(),
+    ).make()
+    l_const = self.init_and_bind_layer(key, l_const, x, constants=constants)
+    self.verify_contract(
+        l_const,
+        x,
+        training=False,
+        constants=constants,
+        grad_atol=1e-5,
+        grad_rtol=1e-5,
+    )
+
+    for net_name in ('query_network', 'key_network', 'value_network'):
+      with self.subTest(net_name=net_name):
+        mask_config = test_utils.MaskTimestepsLayer.Config()
+        l_mask = dot_product_self_attention_v2.DotProductSelfAttentionV2.Config(
+            num_heads=2,
+            units_per_head=4,
+            max_past_horizon=3,
+            max_future_horizon=2,
+            precision=jax.lax.Precision.HIGHEST,
+            query_network=mask_config if net_name == 'query_network' else None,
+            key_network=mask_config if net_name == 'key_network' else None,
+            value_network=mask_config if net_name == 'value_network' else None,
+        ).make()
+        l_mask = self.init_and_bind_layer(key, l_mask, x)
+        if net_name == 'query_network':
+          y = l_mask.layer(x, training=False)
+          expected_mask = jnp.logical_and(
+              x.mask, (jnp.arange(x.shape[1])[jnp.newaxis, :] % 2) == 0
+          )
+          self.assertAllEqual(y.mask, expected_mask)
+        self.verify_contract(
+            l_mask,
+            x,
+            training=False,
+            grad_atol=1e-5,
+            grad_rtol=1e-5,
+        )
+
 
 if __name__ == '__main__':
   test_utils.main()

@@ -535,7 +535,8 @@ class DotProductAttention(types.Emitting):
     # Guard against NaN/Inf in values, since values are contracted when
     # computing context vectors.
     values = values.mask_invalid()
-    valid_mask = keys.mask[:, jnp.newaxis, jnp.newaxis, :]
+    combined_mask = utils.combine_mask(keys.mask, values.mask)
+    valid_mask = combined_mask[:, jnp.newaxis, jnp.newaxis, :]
     logit_bias = None
     if self.relative_position_embedding:
       query_positions = self._get_query_positions(
@@ -555,7 +556,10 @@ class DotProductAttention(types.Emitting):
     ):
       # TODO(b/414834251): Maybe compute this before query network.
       sink_key_logits = jnp.einsum(
-          'BTNH,KNH->BNTK', query.values, self._sink_key_embeddings
+          'BTNH,KNH->BNTK',
+          query.values,
+          self._sink_key_embeddings,
+          precision=self.config.precision,
       )
       sink_value_embeddings = self._sink_value_embeddings
     elif (

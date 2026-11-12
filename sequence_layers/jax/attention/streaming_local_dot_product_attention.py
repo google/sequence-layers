@@ -586,7 +586,10 @@ class StreamingLocalDotProductAttention(types.Emitting):
     if self.config.num_sink_embeddings > 0:
       # TODO(b/414834251): Maybe compute this before query network.
       sink_key_logits = jnp.einsum(
-          'BTNH,KNH->BNTK', queries.values, self._sink_key_embeddings
+          'BTNH,KNH->BNTK',
+          queries.values,
+          self._sink_key_embeddings,
+          precision=self.config.precision,
       )
     elif self.config.use_sink_scalars:
       sink_key_logits = jnp.tile(
@@ -744,7 +747,10 @@ class StreamingLocalDotProductAttention(types.Emitting):
     if self.config.num_sink_embeddings > 0:
       # TODO(b/414834251): Maybe compute this before query network.
       sink_key_logits = jnp.einsum(
-          'BTNH,KNH->BNTK', queries.values, self._sink_key_embeddings
+          'BTNH,KNH->BNTK',
+          queries.values,
+          self._sink_key_embeddings,
+          precision=self.config.precision,
       )
     elif self.config.use_sink_scalars:
       sink_key_logits = jnp.tile(
@@ -787,10 +793,10 @@ class StreamingLocalDotProductAttention(types.Emitting):
         experimental_accumulate_logits_in_float32=self.config.experimental_accumulate_logits_in_float32,
     )
     emits = common.CrossAttentionEmits(
-        {self.config.source_name: types.Sequence(probabilities, x.mask)}
+        {self.config.source_name: types.Sequence(probabilities, queries.mask)}
     )
 
     # Context vectors contain invalid data in padding regions.
-    context_vectors = types.Sequence(context_vectors, x.mask)
+    context_vectors = types.Sequence(context_vectors, queries.mask)
 
     return context_vectors, emits

@@ -534,6 +534,7 @@ class DotProductSelfAttention(types.Emitting):
           x_values,
           value_network_state,
           training=training,
+          constants=constants,
       )
 
     # Guard against NaN/Inf in values, since values are contracted when
@@ -575,7 +576,10 @@ class DotProductSelfAttention(types.Emitting):
     if self.config.num_sink_embeddings > 0:
       # TODO(b/414834251): Maybe compute this before query network.
       sink_key_logits = jnp.einsum(
-          'BTNH,KNH->BNTK', x_queries.values, self._sink_key_embeddings
+          'BTNH,KNH->BNTK',
+          x_queries.values,
+          self._sink_key_embeddings,
+          precision=self.config.precision,
       )
     elif self.config.use_sink_scalars:
       sink_key_logits = jnp.tile(
@@ -740,7 +744,10 @@ class DotProductSelfAttention(types.Emitting):
     if self.config.num_sink_embeddings > 0:
       # TODO(b/414834251): Maybe compute this before query network.
       sink_key_logits = jnp.einsum(
-          'BTNH,KNH->BNTK', queries.values, self._sink_key_embeddings
+          'BTNH,KNH->BNTK',
+          queries.values,
+          self._sink_key_embeddings,
+          precision=self.config.precision,
       )
     elif self.config.use_sink_scalars:
       sink_key_logits = jnp.tile(
@@ -766,8 +773,9 @@ class DotProductSelfAttention(types.Emitting):
     # Mask out invalid timesteps in the input sequence so that we do not
     # attend to invalid timesteps. By shaping it [b, 1, 1, key_time], we
     # ensure that each query timestep cannot see invalid timesteps. If the
-    # query timestep itself is invalid, it will be masked below
-    valid_mask = x.mask[:, jnp.newaxis, jnp.newaxis, :]
+    # query timestep itself is invalid, it will be masked below.
+    combined_mask = utils.combine_mask(keys.mask, values.mask)
+    valid_mask = combined_mask[:, jnp.newaxis, jnp.newaxis, :]
 
     if (
         visibility_mask := common.self_attention_layer_visibility_mask(
@@ -805,9 +813,11 @@ class DotProductSelfAttention(types.Emitting):
         sink_value_embeddings=self._sink_value_embeddings,
         experimental_accumulate_logits_in_float32=self.config.experimental_accumulate_logits_in_float32,
     )
-    emits = common.SelfAttentionEmits(types.Sequence(probabilities, x.mask))
+    emits = common.SelfAttentionEmits(
+        types.Sequence(probabilities, queries.mask)
+    )
 
     # Context vectors contain invalid data in padding regions.
-    context_vectors = types.Sequence(context_vectors, x.mask)
+    context_vectors = types.Sequence(context_vectors, queries.mask)
 
     return context_vectors, emits
