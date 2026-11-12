@@ -186,8 +186,6 @@ class DotProductSelfAttentionV2(types.Emitting):
     flash_attention_key_block_size: int | None = None
     # Experimental: Whether to remat the entire attention computation.
     experimental_remat_outer: bool = False
-    # Experimental: Whether to remat the inner query block calculations.
-    experimental_remat_inner: bool = False
 
     # Joint self and cross attention. If set, the sources listed in this
     # sequence will be used for joint cross attention alongside self attention.
@@ -800,7 +798,6 @@ class DotProductSelfAttentionV2(types.Emitting):
           query_scale=self.config.query_scale,
           precision=self.config.precision,
           compute_dtype=compute_dtype,
-          remat=self.config.experimental_remat_inner,
           experimental_accumulate_logits_in_float32=self.config.experimental_accumulate_logits_in_float32,
       )
 
@@ -924,7 +921,6 @@ class DotProductSelfAttentionV2(types.Emitting):
           query_scale=self.config.query_scale,
           precision=self.config.precision,
           compute_dtype=compute_dtype,
-          remat=self.config.experimental_remat_inner,
           experimental_accumulate_logits_in_float32=self.config.experimental_accumulate_logits_in_float32,
           local_self_attention_window=local_self_attention_window,
       )

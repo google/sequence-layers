@@ -17,7 +17,7 @@ import abc
 from collections.abc import Sequence as TypingSequence
 import dataclasses
 import functools
-from typing import Any, Callable, Mapping, Protocol, cast, overload
+from typing import Any, Callable, Literal, Mapping, Protocol, cast, overload
 
 from flax import linen as nn
 from flax import struct
@@ -63,9 +63,29 @@ stacked_input_projection_default_kernel_init = nn.initializers.lecun_normal(
 )
 
 
-def _soft_cap_attention_logits(logits: jax.Array, cap: float) -> jax.Array:
+@overload
+def _soft_cap_attention_logits(
+    logits: jax.Array, cap: float, *, return_tanh: Literal[False] = ...
+) -> jax.Array:
+  ...
+
+
+@overload
+def _soft_cap_attention_logits(
+    logits: jax.Array, cap: float, *, return_tanh: Literal[True]
+) -> tuple[jax.Array, jax.Array]:
+  ...
+
+
+def _soft_cap_attention_logits(
+    logits: jax.Array, cap: float, *, return_tanh: bool = False
+) -> jax.Array | tuple[jax.Array, jax.Array]:
   cap_arr = jnp.asarray(cap, logits.dtype)
-  return cap_arr * jax.nn.tanh(logits / cap_arr)
+  tanh_logits = jax.nn.tanh(logits / cap_arr)
+  capped = cap_arr * tanh_logits
+  if return_tanh:
+    return capped, tanh_logits
+  return capped
 
 
 def _mask_attention_logits(
@@ -2389,6 +2409,29 @@ class BlockwiseLocalCausalMask(dataclass_repr.DataclassReprMixin):
 _LOCAL_SLIDING_WINDOW_TILE_SIZE = 128
 
 
+def _pad_split_and_transpose_for_scan(
+    tree: Any,
+    *,
+    pad_amount: int,
+    num_blocks: int,
+    block_size: int,
+) -> Any:
+  """Pads axis 1 of each leaf, splits into blocks, and moves block axis to 0."""
+  expected_time = num_blocks * block_size - pad_amount
+
+  def _transform_leaf(v: jax.Array) -> jax.Array:
+    if v.shape[1] != expected_time:
+      v = jnp.broadcast_to(v, (v.shape[0], expected_time) + v.shape[2:])
+    if pad_amount:
+      paddings = [(0, 0)] * v.ndim
+      paddings[1] = (0, pad_amount)
+      v = jnp.pad(v, paddings, mode='constant')
+    v = utils.split_dimension(v, axis=1, shape=(num_blocks, block_size))
+    return jnp.moveaxis(v, 1, 0)
+
+  return jax.tree.map(_transform_leaf, tree)
+
+
 def _local_sliding_window_online_softmax_state(
     *,
     queries: QBundle,
@@ -2505,16 +2548,12 @@ def _local_sliding_window_online_softmax_state(
   else:
     num_u_chunks = (num_blocks + u_chunk - 1) // u_chunk
     u_pad = num_u_chunks * u_chunk - num_blocks
-
-    def pad_and_chunk_u(arr):
-      if u_pad:
-        paddings = [(0, 0)] * arr.ndim
-        paddings[1] = (0, u_pad)
-        arr = jnp.pad(arr, paddings, mode='constant')
-      arr = utils.split_dimension(arr, axis=1, shape=(num_u_chunks, u_chunk))
-      return jnp.moveaxis(arr, 1, 0)
-
-    chunked_inputs = jax.tree.map(pad_and_chunk_u, all_inputs)
+    chunked_inputs = _pad_split_and_transpose_for_scan(
+        all_inputs,
+        pad_amount=u_pad,
+        num_blocks=num_u_chunks,
+        block_size=u_chunk,
+    )
 
     @functools.partial(jax.checkpoint, prevent_cse=False)
     def scan_body(carry, step_inputs):
@@ -2562,7 +2601,6 @@ def multi_key_value_dot_product_flash_attention(
     query_scale: float | jt.ScalarFloat | None,
     precision: nn.linear.PrecisionLike,
     compute_dtype: Any | types.DType | None,
-    remat: bool = False,
     experimental_accumulate_logits_in_float32: bool = False,
     local_self_attention_window: tuple[int, int] | None = None,
 ) -> jt.Float[jt.ArrayT, 'b q nq h']:
@@ -2609,7 +2647,6 @@ def multi_key_value_dot_product_flash_attention(
     compute_dtype: The dtype to use for logit calculations and outputs. All
       online softmax weighted sum state operations are performed in float32
       regardless of this value for numerical stability.
-    remat: Whether to rematerialize the logits function.
     experimental_accumulate_logits_in_float32: If True, accumulate attention
       logits in float32 for improved numerical stability.
     local_self_attention_window: Optional `(max_past_horizon,
@@ -2651,12 +2688,14 @@ def multi_key_value_dot_product_flash_attention(
   qkv_dtype = utils.get_promoted_dtype(
       qk_dtype, *(k.values.dtype for k in kv_bundles), dtype=compute_dtype
   )
-  queries = dataclasses.replace(
-      queries,
-      queries=_scale_query(
-          queries.queries.astype(q_dtype), per_dim_scale, query_scale
-      ).astype(qk_dtype),
-  )
+  def scale_queries(
+      q: jax.Array,
+      per_dim_scale: jt.Float[jt.ArrayT, 'h'] | None,
+      query_scale: float | jt.ScalarFloat | None,
+  ) -> jax.Array:
+    return _scale_query(q.astype(q_dtype), per_dim_scale, query_scale).astype(
+        qk_dtype
+    )
 
   if isinstance(kv_block_sizes, int) or kv_block_sizes is None:
     kv_block_sizes = [kv_block_sizes] * len(kv_bundles)
@@ -2683,51 +2722,67 @@ def multi_key_value_dot_product_flash_attention(
         TypingSequence[TypingSequence[AttentionMaskFn]], attention_mask_fns
     )
 
+  logit_element_type = (
+      jnp.float32 if experimental_accumulate_logits_in_float32 else None
+  )
+
+  def compute_logits_and_mask(
+      query: QBundle,
+      key: KVBundle,
+      *,
+      kv_mask_fns: TypingSequence[AttentionMaskFn],
+  ) -> tuple[jax.Array, jax.Array, jax.Array | None]:
+    num_query_heads = query.queries.shape[2]
+    num_key_heads = key.keys.shape[2]
+    assert num_query_heads % num_key_heads == 0
+    query_heads_per_kv_head = num_query_heads // num_key_heads
+
+    query_grouped = utils.split_dimension(
+        query.queries, axis=2, shape=(query_heads_per_kv_head, num_key_heads)
+    )
+    logits = jnp.einsum(
+        'biqnh,bjnh->biqnj',
+        query_grouped,
+        key.keys,
+        precision=precision,
+        preferred_element_type=logit_element_type,
+    )
+
+    masks = []
+    if key.mask is not None:
+      masks.append(key.mask[:, jnp.newaxis, :])
+    for mask_fn in kv_mask_fns:
+      mask = mask_fn(query, key)
+      if mask is not None:
+        masks.append(mask)
+
+    if masks:
+      valid_mask = functools.reduce(jnp.logical_and, masks)[
+          :, :, jnp.newaxis, jnp.newaxis, :
+      ]
+    else:
+      valid_mask = None
+
+    return query_grouped, logits, valid_mask
+
   def logits_fn(
       query: QBundle,
       key: KVBundle,
       *,
       kv_mask_fns: TypingSequence[AttentionMaskFn],
   ) -> tuple[jax.Array, jax.Array]:
-    num_query_heads = query.queries.shape[2]
-    num_key_heads = key.keys.shape[2]
-    assert num_query_heads % num_key_heads == 0
-    query_heads_per_kv_head = num_query_heads // num_key_heads
-
-    query_data = utils.split_dimension(
-        query.queries, axis=2, shape=(query_heads_per_kv_head, num_key_heads)
-    )
-    logit_element_type = (
-        jnp.float32 if experimental_accumulate_logits_in_float32 else None
-    )
-    logits = jnp.einsum(
-        'biqnh,bjnh->biqnj',
-        query_data,
-        key.keys,
-        precision=precision,
-        preferred_element_type=logit_element_type,
+    _, logits, valid_mask = compute_logits_and_mask(
+        query, key, kv_mask_fns=kv_mask_fns
     )
     logits = logits.astype(jnp.float32)
-
-    masks = []
-
-    if key.mask is not None:
-      masks.append(key.mask[:, jnp.newaxis, :])
-
-    for mask_fn in kv_mask_fns:
-      mask = mask_fn(query, key)
-      if mask is not None:
-        masks.append(mask)
 
     # Cap attention logits before masking.
     if attention_logits_soft_cap:
       logits = _soft_cap_attention_logits(logits, attention_logits_soft_cap)
 
-    if masks:
-      mask = functools.reduce(jnp.logical_and, masks)
-      mask = mask[:, :, jnp.newaxis, jnp.newaxis, :]
-      logits = jnp.where(mask, logits, _INVALID_LOGIT_VALUE)
-      any_valid = jnp.any(mask, axis=-1)
+    if valid_mask is not None:
+      logits = jnp.where(valid_mask, logits, _INVALID_LOGIT_VALUE)
+      any_valid = jnp.any(valid_mask, axis=-1)
     else:
       any_valid = jnp.ones((1, 1, 1, 1), jnp.bool_)
 
@@ -2776,8 +2831,12 @@ def multi_key_value_dot_product_flash_attention(
       eff_k_block = (
           k_time if first_key_block is None else min(k_time, first_key_block)
       )
+      scaled_queries = dataclasses.replace(
+          queries,
+          queries=scale_queries(queries.queries, per_dim_scale, query_scale),
+      )
       local_initial_state = _local_sliding_window_online_softmax_state(
-          queries=queries,
+          queries=scaled_queries,
           kv_bundle=first_kv,
           logits_fn=functools.partial(logits_fn, kv_mask_fns=first_mask_fns),
           local_block_size=local_block_size,
@@ -2802,29 +2861,43 @@ def multi_key_value_dot_product_flash_attention(
       kv_block_sizes = kv_block_sizes[1:]
       per_kv_attention_mask_fns = per_kv_attention_mask_fns[1:]
 
-  def pad_and_split_blocks(
-      v, pad_amount, num_blocks, block_size, constant_value=None
-  ):
-    expected_time = num_blocks * block_size - pad_amount
-    if v.shape[1] != expected_time:
-      v = jnp.broadcast_to(v, (v.shape[0], expected_time) + v.shape[2:])
-    if pad_amount:
-      paddings = [(0, 0)] * v.ndim
-      paddings[1] = (0, pad_amount)
-      constant_values_arr: int | jax.Array = 0
-      if constant_value is not None:
-        constant_values_arr = jnp.array(constant_value, v.dtype)
-      v = jnp.pad(
-          v,
-          paddings,
-          mode='constant',
-          constant_values=constant_values_arr,
+  kv_block_sizes = tuple(kv_block_sizes)
+  kv_bundles = tuple(
+      dataclasses.replace(
+          kv_buffer,
+          keys=kv_buffer.keys.astype(qk_dtype),
+          values=kv_buffer.values.astype(qkv_dtype),
       )
-
-    return utils.split_dimension(v, axis=1, shape=(num_blocks, block_size))
+      for kv_buffer in kv_bundles
+  )
 
   def transpose_for_scan(v):
     return jnp.moveaxis(v, 1, 0)
+
+  def prepare_kv_scan_input(
+      kv_buffer: KVBundle,
+      *,
+      k_time: int,
+      k_pad: int,
+      num_k_blocks: int,
+      key_block_size: int,
+  ) -> KVBundle:
+    # When k_time is not divisible by key_block_size (k_pad > 0),
+    # _pad_split_and_transpose_for_scan right-pads keys, values, positions, and
+    # segment IDs in the final block with zeros. If kv_buffer.mask is None,
+    # materialize an all-True [1, k_time] mask before padding so those k_pad
+    # padded frames get False mask entries instead of attending as unmasked
+    # zero-key tokens with logit 0 (exp(0) = 1).
+    if k_pad > 0 and kv_buffer.mask is None:
+      kv_buffer = dataclasses.replace(
+          kv_buffer, mask=jnp.ones((1, k_time), dtype=jnp.bool_)
+      )
+    return _pad_split_and_transpose_for_scan(
+        kv_buffer,
+        pad_amount=k_pad,
+        num_blocks=num_k_blocks,
+        block_size=key_block_size,
+    )
 
   if query_block_size is None:
     num_q_blocks = 1
@@ -2832,54 +2905,34 @@ def multi_key_value_dot_product_flash_attention(
   else:
     num_q_blocks = (q_time + query_block_size - 1) // query_block_size
     q_pad = num_q_blocks * query_block_size - q_time
-
   use_query_scan = query_block_size is not None and num_q_blocks > 1
-  if query_block_size is not None and num_q_blocks > 1:
-    queries = jax.tree.map(
-        functools.partial(
-            pad_and_split_blocks,
-            pad_amount=q_pad,
-            num_blocks=num_q_blocks,
-            block_size=query_block_size,
-        ),
-        queries,
-    )
-    queries = jax.tree.map(transpose_for_scan, queries)
 
-  # Always use float32 for online softmax state.
-  if local_initial_state is not None:
-    if query_block_size is not None and num_q_blocks > 1:
-      state = _OnlineSoftmaxWeightedSumState(
-          numerator=transpose_for_scan(
-              pad_and_split_blocks(
-                  local_initial_state.numerator,
-                  pad_amount=q_pad,
-                  num_blocks=num_q_blocks,
-                  block_size=query_block_size,
-              )
-          ),
-          denominator=transpose_for_scan(
-              pad_and_split_blocks(
-                  local_initial_state.denominator,
-                  pad_amount=q_pad,
-                  num_blocks=num_q_blocks,
-                  block_size=query_block_size,
-              )
-          ),
-          max_so_far=transpose_for_scan(
-              pad_and_split_blocks(
-                  local_initial_state.max_so_far,
-                  pad_amount=q_pad,
-                  num_blocks=num_q_blocks,
-                  block_size=query_block_size,
-                  constant_value=_INVALID_LOGIT_VALUE,
-              )
-          ),
+  def _flash_scan_impl(
+      q_bundle: QBundle,
+      kv_bundles: tuple[KVBundle, ...],
+      per_dim_scale: jt.Float[jt.ArrayT, 'h'] | None,
+      query_scale: float | jt.ScalarFloat | None,
+  ) -> tuple[jax.Array, jax.Array, jax.Array]:
+    b, q_time, _, head_dim = q_bundle.queries.shape
+    if q_time == 0:
+      o_empty = jnp.zeros((b, 0, nqpk, nk, head_dim), dtype=jnp.float32)
+      l_empty = jnp.zeros((b, 0, nqpk, nk, 1), dtype=jnp.float32)
+      valid_empty = jnp.zeros((b, 0, nqpk, nk, 1), dtype=jnp.bool_)
+      return o_empty, l_empty, valid_empty
+
+    q_bundle = dataclasses.replace(
+        q_bundle,
+        queries=scale_queries(q_bundle.queries, per_dim_scale, query_scale),
+    )
+
+    if use_query_scan:
+      assert query_block_size is not None
+      q_scan_input = _pad_split_and_transpose_for_scan(
+          q_bundle,
+          pad_amount=q_pad,
+          num_blocks=num_q_blocks,
+          block_size=query_block_size,
       )
-    else:
-      state = local_initial_state
-  else:
-    if query_block_size is not None and num_q_blocks > 1:
       state_batch_shape: tuple[int, ...] = (
           num_q_blocks,
           b,
@@ -2888,97 +2941,543 @@ def multi_key_value_dot_product_flash_attention(
           nk,
       )
     else:
+      q_scan_input = q_bundle
       state_batch_shape = (b, q_time, nqpk, nk)
+
     state = _online_softmax_weighted_sum_initial_state(
-        state_batch_shape, h, jnp.float32
+        state_batch_shape, head_dim, jnp.float32
     )
 
-  for kv_buffer, key_block_size, kv_mask_fns in zip(
-      kv_bundles, kv_block_sizes, per_kv_attention_mask_fns, strict=True
-  ):
-    kv_logits_fn = functools.partial(logits_fn, kv_mask_fns=kv_mask_fns)
-
-    # Cast to qk_dtype and qkv_dtype.
-    kv_buffer = dataclasses.replace(
-        kv_buffer,
-        keys=kv_buffer.keys.astype(qk_dtype),
-        values=kv_buffer.values.astype(qkv_dtype),
-    )
-
-    k_time = kv_buffer.keys.shape[1]
-
-    if key_block_size is None:
-      num_k_blocks = 1
-    else:
-      num_k_blocks = (k_time + key_block_size - 1) // key_block_size
-
-    use_key_scan = key_block_size is not None and num_k_blocks > 1
-    if key_block_size is not None and num_k_blocks > 1:
-      k_pad = num_k_blocks * key_block_size - k_time
-      # When k_time is not divisible by key_block_size (k_pad > 0),
-      # pad_and_split_blocks right-pads keys, values, positions, and segment IDs
-      # in the final block with zeros. If kv_buffer.mask is None, materialize an
-      # all-True [1, k_time] mask before padding so those k_pad padded frames
-      # get False mask entries instead of attending as unmasked zero-key tokens
-      # with logit 0 (exp(0) = 1).
-      if k_pad > 0 and kv_buffer.mask is None:
-        kv_buffer = dataclasses.replace(
-            kv_buffer, mask=jnp.ones((1, k_time), dtype=jnp.bool_)
-        )
-      kv_buffer = jax.tree.map(
-          functools.partial(
-              pad_and_split_blocks,
-              pad_amount=k_pad,
-              num_blocks=num_k_blocks,
-              block_size=key_block_size,
-          ),
-          kv_buffer,
-      )
-      kv_buffer = jax.tree.map(transpose_for_scan, kv_buffer)
-
-    def q_body(
-        carry, slice_bundle: tuple[_OnlineSoftmaxWeightedSumState, QBundle]
+    for kv_buffer, key_block_size, kv_mask_fns in zip(
+        kv_bundles,
+        kv_block_sizes,
+        per_kv_attention_mask_fns,
+        strict=True,
     ):
-      del carry
-      state_slice, q_slice = slice_bundle
+      k_time = kv_buffer.keys.shape[1]
+      if k_time == 0:
+        continue
+      kv_logits_fn = functools.partial(logits_fn, kv_mask_fns=kv_mask_fns)
 
-      @functools.partial(jax.checkpoint, prevent_cse=False)
-      def kv_scan_fn(state: _OnlineSoftmaxWeightedSumState, kv_slice: KVBundle):
-        state = _online_softmax_weighted_sum_step(
-            kv_logits_fn, state, q_slice, kv_slice, precision=precision  # pylint: disable=cell-var-from-loop
+      if key_block_size is None:
+        num_k_blocks = 1
+      else:
+        num_k_blocks = (k_time + key_block_size - 1) // key_block_size
+
+      use_key_scan = key_block_size is not None and num_k_blocks > 1
+      if use_key_scan:
+        assert key_block_size is not None
+        k_pad = num_k_blocks * key_block_size - k_time
+        kv_buffer = prepare_kv_scan_input(
+            kv_buffer,
+            k_time=k_time,
+            k_pad=k_pad,
+            num_k_blocks=num_k_blocks,
+            key_block_size=key_block_size,
         )
-        return state, ()
 
-      if use_key_scan:  # pylint: disable=cell-var-from-loop
-        state_slice, _ = jax.lax.scan(
-            kv_scan_fn, state_slice, kv_buffer, length=num_k_blocks  # pylint: disable=cell-var-from-loop
+      def q_body(
+          carry,
+          slice_bundle: tuple[_OnlineSoftmaxWeightedSumState, QBundle],
+          *,
+          kv_logits_fn=kv_logits_fn,
+          use_key_scan: bool = use_key_scan,
+          kv_buffer: KVBundle = kv_buffer,
+          num_k_blocks: int = num_k_blocks,
+      ):
+        del carry
+        state_slice, q_slice = slice_bundle
+
+        def kv_scan_fn(
+            cur_state: _OnlineSoftmaxWeightedSumState, kv_slice: KVBundle
+        ):
+          cur_state = _online_softmax_weighted_sum_step(
+              kv_logits_fn, cur_state, q_slice, kv_slice, precision=precision
+          )
+          return cur_state, ()
+
+        if use_key_scan:
+          state_slice, _ = jax.lax.scan(
+              kv_scan_fn, state_slice, kv_buffer, length=num_k_blocks
+          )
+        else:
+          state_slice, _ = kv_scan_fn(state_slice, kv_buffer)
+
+        return (), state_slice
+
+      if use_query_scan:
+        _, state = jax.lax.scan(
+            q_body, (), (state, q_scan_input), length=num_q_blocks
         )
       else:
-        state_slice, _ = kv_scan_fn(state_slice, kv_buffer)  # pylint: disable=cell-var-from-loop
-
-      return (), state_slice
-
-    if remat:
-      q_body = jax.checkpoint(q_body, prevent_cse=False)
+        _, state = q_body((), (state, q_scan_input))
 
     if use_query_scan:
-      _, state = jax.lax.scan(q_body, (), (state, queries), length=num_q_blocks)
+      assert query_block_size is not None
+      padded_q = num_q_blocks * query_block_size
+      unblocked_numerator = transpose_for_scan(state.numerator).reshape(
+          (b, padded_q, nqpk, nk, head_dim)
+      )[:, :q_time]
+      unblocked_denominator = transpose_for_scan(state.denominator).reshape(
+          (b, padded_q, nqpk, nk, 1)
+      )[:, :q_time]
+      unblocked_max_so_far = transpose_for_scan(state.max_so_far).reshape(
+          (b, padded_q, nqpk, nk, 1)
+      )[:, :q_time]
+      state = _OnlineSoftmaxWeightedSumState(
+          numerator=unblocked_numerator,
+          denominator=unblocked_denominator,
+          max_so_far=unblocked_max_so_far,
+      )
+
+    o = state.to_context()
+    # Compute the joint log-sum-exp L_i = log(sum_{j in valid(i)} exp(logits))
+    # over all valid keys across kv_bundles from the online-softmax accumulators
+    # max_so_far = m_i and denominator = sum_{j in valid(i)} exp(logits - m_i),
+    # since m_i + log(sum_j exp(logits - m_i)) = log(sum_j exp(logits)). Query
+    # rows with zero valid keys (denominator == 0) record has_valid == False and
+    # 0.0 in l to avoid -inf in saved residuals.
+    has_valid = state.denominator > 0
+    safe_denom = jnp.where(has_valid, state.denominator, 1.0)
+    l = jnp.where(
+        has_valid,
+        state.max_so_far + jnp.log(safe_denom),
+        0.0,
+    )
+    return o, l, has_valid
+
+  @jax.custom_vjp
+  def _flash_scan(
+      q_bundle: QBundle,
+      kv_bundles: tuple[KVBundle, ...],
+      per_dim_scale: jt.Float[jt.ArrayT, 'h'] | None,
+      query_scale: float | jt.ScalarFloat | None,
+  ) -> tuple[jax.Array, jax.Array, jax.Array]:
+    return _flash_scan_impl(q_bundle, kv_bundles, per_dim_scale, query_scale)
+
+  def _flash_scan_fwd(
+      q_bundle: QBundle,
+      kv_bundles: tuple[KVBundle, ...],
+      per_dim_scale: jt.Float[jt.ArrayT, 'h'] | None,
+      query_scale: float | jt.ScalarFloat | None,
+  ):
+    o, l, has_valid = _flash_scan_impl(
+        q_bundle, kv_bundles, per_dim_scale, query_scale
+    )
+    # Forwarded primal inputs (q_bundle, kv_bundles, per_dim_scale, query_scale)
+    # are deduplicated by JAX's custom_vjp, so only (o, l, has_valid) are newly
+    # saved as residuals, independent of the number of key/value blocks.
+    return (o, l, has_valid), (
+        q_bundle,
+        kv_bundles,
+        per_dim_scale,
+        query_scale,
+        o,
+        l,
+        has_valid,
+    )
+
+  def _flash_scan_bwd(residuals, cotangents):
+    (
+        q_bundle,
+        kv_bundles,
+        per_dim_scale,
+        query_scale,
+        o,
+        l,
+        has_valid,
+    ) = residuals
+    do, dl, _ = cotangents
+    b, q_time, num_q_heads, head_dim = q_bundle.queries.shape
+    if q_time == 0:
+      _, empty_scale_vjp = jax.vjp(
+          scale_queries, q_bundle.queries, per_dim_scale, query_scale
+      )
+      dq_queries, d_per_dim_scale, d_query_scale = empty_scale_vjp(
+          jnp.zeros_like(q_bundle.queries, dtype=qk_dtype)
+      )
+      dq_empty = QBundle(
+          queries=dq_queries,
+          segment_ids=None,
+          position=None,
+          mask=None,
+      )
+      dkv_empty = tuple(
+          KVBundle(
+              keys=jnp.zeros_like(kv.keys),
+              values=jnp.zeros_like(kv.values),
+              segment_ids=None,
+              position=None,
+              mask=None,
+          )
+          for kv in kv_bundles
+      )
+      return (dq_empty, dkv_empty, d_per_dim_scale, d_query_scale)
+
+    head_has_valid = has_valid.reshape((b, q_time, num_q_heads, 1))
+    q_clean = jnp.where(head_has_valid, q_bundle.queries, 0)
+    q_scaled, scale_queries_vjp = jax.vjp(
+        scale_queries, q_clean, per_dim_scale, query_scale
+    )
+    q_bundle = dataclasses.replace(q_bundle, queries=q_scaled)
+
+    # Zero invalid or fully-masked query rows before contracting do * o so NaN
+    # values at padded Sequence positions cannot poison d or dv via 0 * NaN.
+    do = jnp.where(has_valid, do, 0.0)
+    dl = jnp.where(has_valid, dl, 0.0)
+    safe_o = jnp.where(has_valid, o, 0.0)
+
+    # Precompute the per-query softmax Jacobian contraction term D_i:
+    # For O_i = sum_j P_ij V_j and L_i = log(sum_j exp(capped_logits_ij)) with
+    # upstream cotangents dO_i and dL_i (dL_i is non-zero when merging with
+    # local_initial_state below):
+    #   d(capped_logits_ij) = P_ij * (dP_ij - sum_k P_ik dP_ik) + P_ij * dL_i
+    # where dP_ij = dO_i . V_j, so sum_k P_ik dP_ik = dO_i . (sum_k P_ik V_k)
+    # = dO_i . O_i. Setting D_i = (dO_i . O_i) - dL_i yields
+    # d(capped_logits_ij) = P_ij * (dP_ij - D_i) without a second pass over
+    # keys.
+    d = jnp.sum(do * safe_o, axis=-1, keepdims=True) - dl
+
+    if use_query_scan:
+      assert query_block_size is not None
+      (
+          q_blocked,
+          do_blocked,
+          l_blocked,
+          d_blocked,
+          valid_blocked,
+      ) = _pad_split_and_transpose_for_scan(
+          (q_bundle, do, l, d, has_valid),
+          pad_amount=q_pad,
+          num_blocks=num_q_blocks,
+          block_size=query_block_size,
+      )
+      dq_acc = jnp.zeros(
+          (num_q_blocks, b, query_block_size, nqpk, nk, head_dim),
+          dtype=jnp.float32,
+      )
     else:
-      _, state = q_body((), (state, queries))
+      q_blocked = q_bundle
+      do_blocked = do
+      l_blocked = l
+      d_blocked = d
+      valid_blocked = has_valid
+      dq_acc = jnp.zeros((b, q_time, nqpk, nk, head_dim), dtype=jnp.float32)
 
-  c = state.to_context().astype(qkv_dtype)
+    def bwd_tile(
+        q_slice: QBundle,
+        do_slice: jax.Array,
+        l_slice: jax.Array,
+        d_slice: jax.Array,
+        valid_slice: jax.Array,
+        kv_slice: KVBundle,
+        kv_mask_fns: TypingSequence[AttentionMaskFn],
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+      """Computes float32 (dq, dk, dv) gradients for one (q, kv) tile."""
+      q_time = q_slice.queries.shape[1]
+      k_time = kv_slice.keys.shape[1]
+      q_grouped, logits, valid_mask = compute_logits_and_mask(
+          q_slice, kv_slice, kv_mask_fns=kv_mask_fns
+      )
+      logits_original_dtype = logits.dtype
+      logits = logits.astype(jnp.float32)
 
-  if query_block_size is not None and num_q_blocks > 1:
-    assert c.shape == (num_q_blocks, b, query_block_size, nqpk, nk, h), c.shape
-    c = jax.tree.map(transpose_for_scan, c)
-    c = c.reshape((b, num_q_blocks * query_block_size, nq, h))
-    # Strip off padded queries (if any).
-    if q_pad:
-      c = c[:, :-q_pad]
+      active_mask = (
+          valid_slice if valid_mask is None else (valid_mask & valid_slice)
+      )
+      logits = jnp.where(active_mask, logits, 0.0)
+      if attention_logits_soft_cap:
+        capped_logits, tanh_logits = _soft_cap_attention_logits(
+            logits, attention_logits_soft_cap, return_tanh=True
+        )
+      else:
+        capped_logits = logits
+        tanh_logits = None
+
+      # Reconstruct exact softmax weights P_ij = exp(S_ij) / sum_k exp(S_ik)
+      # = exp(S_ij - L_i) directly from the saved joint log-sum-exp L_i without
+      # storing O(Q * K) forward probabilities or re-accumulating the softmax
+      # denominator across key blocks.
+      safe_exp_arg = jnp.where(active_mask, capped_logits - l_slice, 0.0)
+      p_ij = jnp.where(active_mask, jnp.exp(safe_exp_arg), 0.0)
+      assert p_ij.shape == (b, q_time, nqpk, nk, k_time)
+
+      q_masked = jnp.where(valid_slice, q_grouped, 0)
+      if kv_slice.mask is not None:
+        kv_mask = kv_slice.mask[:, :, jnp.newaxis, jnp.newaxis]
+        k_masked = jnp.where(kv_mask, kv_slice.keys, 0)
+        v_masked = jnp.where(kv_mask, kv_slice.values, 0)
+      else:
+        kv_mask = None
+        k_masked = kv_slice.keys
+        v_masked = kv_slice.values
+      # Upcast values to float32 to match the forward pass, which implicitly
+      # upcasts values in the einsum between float32 corrected_weights and
+      # values.
+      v_masked = v_masked.astype(jnp.float32)
+
+      dv_tile = jnp.einsum(
+          'biqnj,biqnh->bjnh', p_ij, do_slice, precision=precision
+      )
+      if kv_mask is not None:
+        dv_tile = jnp.where(kv_mask, dv_tile, 0.0)
+
+      # Backpropagate through O_i = sum_j P_ij V_j and
+      # P_ij = softmax_j(capped_logits):
+      #   dP_ij = dO_i . V_j
+      #   d(capped_logits)_ij = P_ij * (dP_ij - D_i),  D_i = (dO_i . O_i) - dL_i
+      # When soft-capping capped_logits = cap * tanh(logits / cap) is active,
+      # apply the chain rule d(capped_logits)/d(logits)
+      # = cap * (1 - tanh^2(logits / cap)) / cap = 1 - tanh_logits^2.
+      dp_ij = jnp.einsum(
+          'biqnh,bjnh->biqnj', do_slice, v_masked, precision=precision
+      )
+      dlogits = jnp.where(active_mask, p_ij * (dp_ij - d_slice), 0.0)
+      if tanh_logits is not None:
+        dlogits = dlogits * (1.0 - tanh_logits * tanh_logits)
+
+      # Match JAX's autodiff dtype rules for the forward logits path
+      # (einsum(..., preferred_element_type=logit_element_type).astype(fp32))
+      # while preserving float32 cross-block accumulation:
+      # 1. Backpropagating through .astype(jnp.float32) casts dlogits back to
+      #    logits_original_dtype: qk_dtype (e.g. bfloat16) when
+      #    experimental_accumulate_logits_in_float32 is False so the backward
+      #    einsums execute with qk_dtype x qk_dtype operands on the MXU, or
+      #    float32 when True so they execute as float32 x qk_dtype (matching
+      #    JAX's dot_general transpose rule).
+      # 2. Unlike unblocked attention where a single dot_general reduces over
+      #    the full sequence in the MXU's float32 accumulator before rounding
+      #    once to qk_dtype, Flash Attention splits that reduction across
+      #    key/query blocks. Setting preferred_element_type=jnp.float32 outputs
+      #    each tile's float32 accumulator without per-block rounding to
+      #    qk_dtype; dq_acc and dk_acc then accumulate across blocks in float32
+      #    and cast once to qk_dtype when finished.
+      dlogits = dlogits.astype(logits_original_dtype)
+      dq_tile = jnp.einsum(
+          'biqnj,bjnh->biqnh',
+          dlogits,
+          k_masked,
+          precision=precision,
+          preferred_element_type=jnp.float32,
+      )
+      dq_tile = jnp.where(valid_slice, dq_tile, 0.0)
+      dk_tile = jnp.einsum(
+          'biqnj,biqnh->bjnh',
+          dlogits,
+          q_masked,
+          precision=precision,
+          preferred_element_type=jnp.float32,
+      )
+      if kv_mask is not None:
+        dk_tile = jnp.where(kv_mask, dk_tile, 0.0)
+      return dq_tile, dk_tile, dv_tile
+
+    dkv_results = []
+    for kv_buffer, key_block_size, kv_mask_fns in zip(
+        kv_bundles,
+        kv_block_sizes,
+        per_kv_attention_mask_fns,
+        strict=True,
+    ):
+      k_time = kv_buffer.keys.shape[1]
+      if k_time == 0:
+        dkv_results.append(
+            KVBundle(
+                keys=jnp.zeros_like(kv_buffer.keys),
+                values=jnp.zeros_like(kv_buffer.values),
+                segment_ids=None,
+                position=None,
+                mask=None,
+            )
+        )
+        continue
+
+      if key_block_size is None:
+        num_k_blocks = 1
+      else:
+        num_k_blocks = (k_time + key_block_size - 1) // key_block_size
+      use_key_scan = key_block_size is not None and num_k_blocks > 1
+      k_pad = (
+          num_k_blocks * key_block_size - k_time
+          if use_key_scan and key_block_size is not None
+          else 0
+      )
+
+      kv_scan_input = kv_buffer
+      if use_key_scan:
+        assert key_block_size is not None
+        kv_scan_input = prepare_kv_scan_input(
+            kv_scan_input,
+            k_time=k_time,
+            k_pad=k_pad,
+            num_k_blocks=num_k_blocks,
+            key_block_size=key_block_size,
+        )
+
+      def process_kv_block(
+          dq_carry: jax.Array,
+          kv_slice: KVBundle,
+          *,
+          kv_mask_fns: TypingSequence[AttentionMaskFn] = kv_mask_fns,
+      ):
+        k_slice_time = kv_slice.keys.shape[1]
+        dk_acc = jnp.zeros((b, k_slice_time, nk, head_dim), dtype=jnp.float32)
+        dv_acc = jnp.zeros((b, k_slice_time, nk, head_dim), dtype=jnp.float32)
+
+        if use_query_scan:
+
+          def q_bwd_step(dkv_carry, q_inputs):
+            dk_carry, dv_carry = dkv_carry
+            (
+                q_slice,
+                do_slice,
+                l_slice,
+                d_slice,
+                valid_slice,
+                dq_slice,
+            ) = q_inputs
+            dq_tile, dk_tile, dv_tile = bwd_tile(
+                q_slice,
+                do_slice,
+                l_slice,
+                d_slice,
+                valid_slice,
+                kv_slice,
+                kv_mask_fns,
+            )
+            return (dk_carry + dk_tile, dv_carry + dv_tile), dq_slice + dq_tile
+
+          (dk_acc, dv_acc), dq_carry = jax.lax.scan(
+              q_bwd_step,
+              (dk_acc, dv_acc),
+              (
+                  q_blocked,
+                  do_blocked,
+                  l_blocked,
+                  d_blocked,
+                  valid_blocked,
+                  dq_carry,
+              ),
+              length=num_q_blocks,
+          )
+        else:
+          dq_tile, dk_acc, dv_acc = bwd_tile(
+              q_blocked,
+              do_blocked,
+              l_blocked,
+              d_blocked,
+              valid_blocked,
+              kv_slice,
+              kv_mask_fns,
+          )
+          dq_carry = dq_carry + dq_tile
+
+        # Downcast per-key-block accumulators before returning from the
+        # key-block scan so the stacked scan outputs and subsequent
+        # transpose/reshape/slice operate in qk_dtype/qkv_dtype rather than
+        # materializing and reshaping full-sequence float32 buffers.
+        return dq_carry, (dk_acc.astype(qk_dtype), dv_acc.astype(qkv_dtype))
+
+      if use_key_scan:
+        assert key_block_size is not None
+        dq_acc, (dk_blocks, dv_blocks) = jax.lax.scan(
+            process_kv_block, dq_acc, kv_scan_input, length=num_k_blocks
+        )
+        padded_k = num_k_blocks * key_block_size
+        dk = transpose_for_scan(dk_blocks).reshape((b, padded_k, nk, head_dim))[
+            :, :k_time
+        ]
+        dv = transpose_for_scan(dv_blocks).reshape((b, padded_k, nk, head_dim))[
+            :, :k_time
+        ]
+      else:
+        dq_acc, (dk, dv) = process_kv_block(dq_acc, kv_scan_input)
+
+      dkv_results.append(
+          KVBundle(
+              keys=dk,
+              values=dv,
+              segment_ids=None,
+              position=None,
+              mask=None,
+          )
+      )
+
+    if use_query_scan:
+      assert query_block_size is not None
+      dq = transpose_for_scan(dq_acc).reshape(
+          (b, num_q_blocks * query_block_size, num_q_heads, head_dim)
+      )[:, :q_time]
+    else:
+      dq = dq_acc.reshape((b, q_time, num_q_heads, head_dim))
+
+    dq_queries, d_per_dim_scale, d_query_scale = scale_queries_vjp(
+        dq.astype(qk_dtype)
+    )
+    dq_queries = jnp.where(head_has_valid, dq_queries, 0)
+    dq_bundle = QBundle(
+        queries=dq_queries,
+        segment_ids=None,
+        position=None,
+        mask=None,
+    )
+    return (dq_bundle, tuple(dkv_results), d_per_dim_scale, d_query_scale)
+
+  _flash_scan.defvjp(_flash_scan_fwd, _flash_scan_bwd)
+
+  o_scan, l_scan, valid_scan = _flash_scan(
+      queries, kv_bundles, per_dim_scale, query_scale
+  )
+
+  if local_initial_state is not None:
+    # Combine the O(T * W) local sliding-window context over kv_bundles[0]
+    # (local_initial_state) with the custom-VJP flash-scan context over
+    # kv_bundles[1:] (o_scan, l_scan, valid_scan) via log-sum-exp rescaling:
+    #   m = max(l_local, l_scan)
+    #   w_local = exp(l_local - m),  w_scan = exp(l_scan - m)
+    #   c = (w_local * o_local + w_scan * o_scan) / (w_local + w_scan)
+    # Since w_local / w_scan equals the ratio of unnormalized partition sums
+    # sum_{j in kv_0} exp(logits) / sum_{j in kv_1..} exp(logits), this recovers
+    # the exact joint softmax context while allowing standard JAX autodiff to
+    # backpropagate (do_scan, dl_scan) into _flash_scan_bwd and back through
+    # local_initial_state independently.
+    valid_local = local_initial_state.denominator > 0
+    safe_local_denom = jnp.where(
+        valid_local, local_initial_state.denominator, 1.0
+    )
+    l_local = jnp.where(
+        valid_local,
+        local_initial_state.max_so_far + jnp.log(safe_local_denom),
+        0.0,
+    )
+    o_local = jnp.where(valid_local, local_initial_state.to_context(), 0.0)
+    o_scan = jnp.where(valid_scan, o_scan, 0.0)
+    max_l = jax.lax.stop_gradient(
+        jnp.where(
+            valid_local & valid_scan,
+            jnp.maximum(l_local, l_scan),
+            jnp.where(valid_local, l_local, l_scan),
+        )
+    )
+    w_local = jnp.where(
+        valid_local,
+        jnp.exp(jnp.where(valid_local, l_local - max_l, 0.0)),
+        0.0,
+    )
+    w_scan = jnp.where(
+        valid_scan,
+        jnp.exp(jnp.where(valid_scan, l_scan - max_l, 0.0)),
+        0.0,
+    )
+    c = utils.divide_no_nan(
+        w_local * o_local + w_scan * o_scan,
+        w_local + w_scan,
+    )
   else:
-    assert c.shape == (b, q_time, nqpk, nk, h), c.shape
-    c = c.reshape((b, q_time, nq, h))
-  return c
+    c = o_scan
+
+  assert c.shape == (b, q_time, nqpk, nk, h), c.shape
+  return c.astype(qkv_dtype).reshape((b, q_time, nq, h))
 
 
 @jt.typed

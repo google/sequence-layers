@@ -903,7 +903,7 @@ class OnlineMultiKeyValueDotProductTest(test_utils.SequenceLayerTest):
     max_past_horizon, max_future_horizon = horizon
     num_query_heads, num_kv_heads = num_query_kv_heads
     batch, query_time, kv_time, units_per_head = 5, 16, 32, 11
-    k1, k2, k3, k4, k5 = jax.random.split(jax.random.PRNGKey(42), 5)
+    k1, k2, k3, k4, k5, k6 = jax.random.split(jax.random.PRNGKey(42), 6)
     queries = jax.random.normal(
         k1, (batch, query_time, num_query_heads, units_per_head)
     )
@@ -912,6 +912,9 @@ class OnlineMultiKeyValueDotProductTest(test_utils.SequenceLayerTest):
         k3, (batch, kv_time, num_kv_heads, units_per_head)
     )
     keys_mask = jax.random.uniform(k5, (batch, kv_time)) > 0.5
+    cotangent = jax.random.normal(
+        k6, (batch, query_time, num_query_heads, units_per_head)
+    )
 
     # Reset segment after this many timesteps.
     segment_length = 5
@@ -934,95 +937,99 @@ class OnlineMultiKeyValueDotProductTest(test_utils.SequenceLayerTest):
       per_dim_scale = None
       query_scale = 1 / np.sqrt(units_per_head)
 
-    expected_context_vectors = _dot_product_attention_reference(
-        queries,
-        keys,
-        values,
-        query_segment_ids,
-        key_segment_ids,
-        keys_mask,
-        query_pos,
-        key_pos,
-        max_past_horizon,
-        max_future_horizon,
-        query_scale,
-        per_dim_scale,
-        attention_logits_soft_cap,
-        compute_dtype,
+    def ref_loss_fn(params):
+      q, k, v, pds = params
+      out = _dot_product_attention_reference(
+          q,
+          k,
+          v,
+          query_segment_ids,
+          key_segment_ids,
+          keys_mask,
+          query_pos,
+          key_pos,
+          max_past_horizon,
+          max_future_horizon,
+          query_scale,
+          pds,
+          attention_logits_soft_cap,
+          compute_dtype,
+      )
+      return jnp.sum(out.astype(jnp.float32) * cotangent), out
+
+    (_, expected_context_vectors), (
+        expected_dq,
+        expected_dk,
+        expected_dv,
+        expected_dpds,
+    ) = jax.value_and_grad(ref_loss_fn, has_aux=True)(
+        (queries, keys, values, per_dim_scale)
     )
 
     if compute_dtype is None:
       atol, rtol = 1e-6, 1e-6
+      grad_atol, grad_rtol = 1e-5, 1e-5
     else:
       atol, rtol = 1e-2, 1e-2
+      grad_atol, grad_rtol = 5e-2, 5e-2
+
+    def assert_outputs_and_grads_close(context_vectors, dq, dk, dv, dpds):
+      self.assertAllClose(
+          context_vectors, expected_context_vectors, atol=atol, rtol=rtol
+      )
+      self.assertAllClose(dq, expected_dq, atol=grad_atol, rtol=grad_rtol)
+      self.assertAllClose(dk, expected_dk, atol=grad_atol, rtol=grad_rtol)
+      self.assertAllClose(dv, expected_dv, atol=grad_atol, rtol=grad_rtol)
+      if use_per_dim_scale:
+        self.assertAllClose(dpds, expected_dpds, atol=grad_atol, rtol=grad_rtol)
+      else:
+        self.assertIsNone(dpds)
+
+    def single_bundle_loss_fn(params, *, kv_block_sizes):
+      q, k, v, pds = params
+      out = common.multi_key_value_dot_product_flash_attention(
+          queries=common.QBundle(
+              q,
+              segment_ids=query_segment_ids,
+              position=query_pos,
+              mask=None,
+          ),
+          query_block_size=query_block_size,
+          kv_bundles=[
+              common.KVBundle(
+                  keys=k,
+                  values=v,
+                  segment_ids=key_segment_ids,
+                  position=key_pos,
+                  mask=keys_mask,
+              ),
+          ],
+          kv_block_sizes=kv_block_sizes,
+          attention_mask_fns=[
+              common.SegmentMask(),
+              common.LocalCausalMask(max_past_horizon, max_future_horizon),
+          ],
+          attention_logits_soft_cap=attention_logits_soft_cap,
+          per_dim_scale=pds,
+          query_scale=query_scale,
+          precision=None,
+          compute_dtype=compute_dtype,
+      )
+      return jnp.sum(out.astype(jnp.float32) * cotangent), out
 
     with self.subTest('single functions.KVBundle'):
-      kv_block_sizes = 3
-      context_vectors = common.multi_key_value_dot_product_flash_attention(
-          queries=common.QBundle(
-              queries,
-              segment_ids=query_segment_ids,
-              position=query_pos,
-              mask=None,
-          ),
-          query_block_size=query_block_size,
-          kv_bundles=[
-              common.KVBundle(
-                  keys=keys,
-                  values=values,
-                  segment_ids=key_segment_ids,
-                  position=key_pos,
-                  mask=keys_mask,
-              ),
-          ],
-          kv_block_sizes=kv_block_sizes,
-          attention_mask_fns=[
-              common.SegmentMask(),
-              common.LocalCausalMask(max_past_horizon, max_future_horizon),
-          ],
-          attention_logits_soft_cap=attention_logits_soft_cap,
-          per_dim_scale=per_dim_scale,
-          query_scale=query_scale,
-          precision=None,
-          compute_dtype=compute_dtype,
-      )
-      self.assertAllClose(
-          context_vectors, expected_context_vectors, atol=atol, rtol=rtol
-      )
+      (_, context_vectors), (dq, dk, dv, dpds) = jax.value_and_grad(
+          lambda params: single_bundle_loss_fn(params, kv_block_sizes=3),
+          has_aux=True,
+      )((queries, keys, values, per_dim_scale))
+      assert_outputs_and_grads_close(context_vectors, dq, dk, dv, dpds)
 
     with self.subTest('no key blocking'):
-      kv_block_sizes = None
-      context_vectors = common.multi_key_value_dot_product_flash_attention(
-          queries=common.QBundle(
-              queries,
-              segment_ids=query_segment_ids,
-              position=query_pos,
-              mask=None,
-          ),
-          query_block_size=query_block_size,
-          kv_bundles=[
-              common.KVBundle(
-                  keys=keys,
-                  values=values,
-                  segment_ids=key_segment_ids,
-                  position=key_pos,
-                  mask=keys_mask,
-              ),
-          ],
-          kv_block_sizes=kv_block_sizes,
-          attention_mask_fns=[
-              common.SegmentMask(),
-              common.LocalCausalMask(max_past_horizon, max_future_horizon),
-          ],
-          attention_logits_soft_cap=attention_logits_soft_cap,
-          per_dim_scale=per_dim_scale,
-          query_scale=query_scale,
-          precision=None,
-          compute_dtype=compute_dtype,
-      )
-      self.assertAllClose(
-          context_vectors, expected_context_vectors, atol=atol, rtol=rtol
-      )
+      (_, context_vectors), (dq, dk, dv, dpds) = jax.value_and_grad(
+          lambda params: single_bundle_loss_fn(params, kv_block_sizes=None),
+          has_aux=True,
+      )((queries, keys, values, per_dim_scale))
+      assert_outputs_and_grads_close(context_vectors, dq, dk, dv, dpds)
 
     with self.subTest('multi functions.KVBundle'):
       kv_block_sizes = (3, 11)
@@ -1032,43 +1039,56 @@ class OnlineMultiKeyValueDotProductTest(test_utils.SequenceLayerTest):
       values1, values2 = jnp.split(values, 2, axis=1)
       keys_mask1, keys_mask2 = jnp.split(keys_mask, 2, axis=1)
 
-      context_vectors = common.multi_key_value_dot_product_flash_attention(
-          queries=common.QBundle(
-              queries,
-              segment_ids=query_segment_ids,
-              position=query_pos,
-              mask=None,
-          ),
-          query_block_size=query_block_size,
-          kv_bundles=[
-              common.KVBundle(
-                  keys=keys1,
-                  values=values1,
-                  segment_ids=key_segment_ids1,
-                  position=key_pos1,
-                  mask=keys_mask1,
-              ),
-              common.KVBundle(
-                  keys=keys2,
-                  values=values2,
-                  segment_ids=key_segment_ids2,
-                  position=key_pos2,
-                  mask=keys_mask2,
-              ),
-          ],
-          kv_block_sizes=kv_block_sizes,
-          attention_mask_fns=[
-              common.SegmentMask(),
-              common.LocalCausalMask(max_past_horizon, max_future_horizon),
-          ],
-          attention_logits_soft_cap=attention_logits_soft_cap,
-          per_dim_scale=per_dim_scale,
-          query_scale=query_scale,
-          precision=None,
-          compute_dtype=compute_dtype,
+      def multi_bundle_loss_fn(params):
+        q, (k1_arg, k2_arg), (v1_arg, v2_arg), pds = params
+        out = common.multi_key_value_dot_product_flash_attention(
+            queries=common.QBundle(
+                q,
+                segment_ids=query_segment_ids,
+                position=query_pos,
+                mask=None,
+            ),
+            query_block_size=query_block_size,
+            kv_bundles=[
+                common.KVBundle(
+                    keys=k1_arg,
+                    values=v1_arg,
+                    segment_ids=key_segment_ids1,
+                    position=key_pos1,
+                    mask=keys_mask1,
+                ),
+                common.KVBundle(
+                    keys=k2_arg,
+                    values=v2_arg,
+                    segment_ids=key_segment_ids2,
+                    position=key_pos2,
+                    mask=keys_mask2,
+                ),
+            ],
+            kv_block_sizes=kv_block_sizes,
+            attention_mask_fns=[
+                common.SegmentMask(),
+                common.LocalCausalMask(max_past_horizon, max_future_horizon),
+            ],
+            attention_logits_soft_cap=attention_logits_soft_cap,
+            per_dim_scale=pds,
+            query_scale=query_scale,
+            precision=None,
+            compute_dtype=compute_dtype,
+        )
+        return jnp.sum(out.astype(jnp.float32) * cotangent), out
+
+      (_, context_vectors), (dq, (dk1, dk2), (dv1, dv2), dpds) = (
+          jax.value_and_grad(multi_bundle_loss_fn, has_aux=True)(
+              (queries, (keys1, keys2), (values1, values2), per_dim_scale)
+          )
       )
-      self.assertAllClose(
-          context_vectors, expected_context_vectors, atol=atol, rtol=rtol
+      assert_outputs_and_grads_close(
+          context_vectors,
+          dq,
+          jnp.concatenate([dk1, dk2], axis=1),
+          jnp.concatenate([dv1, dv2], axis=1),
+          dpds,
       )
 
   def test_per_bundle_attention_mask_fns(self):
@@ -1184,7 +1204,9 @@ class OnlineMultiKeyValueDotProductTest(test_utils.SequenceLayerTest):
     # (nq // nk, nk), so tile KV heads by nq // nk inside ref_loss (jax.grad
     # sums tiled KV gradients back to num_kv_heads automatically).
     nqpk = num_query_heads // num_kv_heads
-    tile_kv = lambda t: jnp.tile(t, (1, 1, nqpk, 1))
+
+    def tile_kv(tensor: jax.Array) -> jax.Array:
+      return jnp.tile(tensor, (1, 1, nqpk, 1))
 
     def ref_loss(q, k1_arr, v1_arr, k2_arr, v2_arr):
       out, _ = common.multi_key_value_dot_product_attention(
@@ -1942,6 +1964,642 @@ class OnlineMultiKeyValueDotProductTest(test_utils.SequenceLayerTest):
     self.assertAllClose(out_blocked, out_unblocked, atol=1e-5, rtol=1e-5)
     for g_blk, g_unblk in zip(grads_blocked, grads_unblocked, strict=True):
       self.assertAllClose(g_blk, g_unblk, atol=1e-5, rtol=1e-5)
+
+  def test_custom_vjp_saved_residuals_independent_of_num_key_blocks(self):
+    batch, q_time, k1_time, k2_time = 2, 16, 64, 33
+    num_query_heads, num_kv_heads, units_per_head = 4, 2, 8
+    rngs = jax.random.split(jax.random.PRNGKey(101), 6)
+    queries = jax.random.normal(
+        rngs[0], (batch, q_time, num_query_heads, units_per_head)
+    )
+    k1 = jax.random.normal(
+        rngs[1], (batch, k1_time, num_kv_heads, units_per_head)
+    )
+    v1 = jax.random.normal(
+        rngs[2], (batch, k1_time, num_kv_heads, units_per_head)
+    )
+    k2 = jax.random.normal(
+        rngs[3], (batch, k2_time, num_kv_heads, units_per_head)
+    )
+    v2 = jax.random.normal(
+        rngs[4], (batch, k2_time, num_kv_heads, units_per_head)
+    )
+    per_dim_scale = jax.random.normal(rngs[5], (units_per_head,))
+    q_pos = jnp.arange(q_time, dtype=jnp.int32)[jnp.newaxis, :]
+    k1_pos = jnp.arange(k1_time, dtype=jnp.int32)[jnp.newaxis, :]
+
+    def make_fn(kv_block_sizes):
+      def fn(q, k1_arr, v1_arr, k2_arr, v2_arr, scale_arr):
+        return common.multi_key_value_dot_product_flash_attention(
+            queries=common.QBundle(
+                queries=q, segment_ids=None, position=q_pos, mask=None
+            ),
+            query_block_size=4,
+            kv_bundles=(
+                common.KVBundle(
+                    keys=k1_arr,
+                    values=v1_arr,
+                    segment_ids=None,
+                    position=k1_pos,
+                    mask=None,
+                ),
+                common.KVBundle(
+                    keys=k2_arr,
+                    values=v2_arr,
+                    segment_ids=None,
+                    position=None,
+                    mask=None,
+                ),
+            ),
+            kv_block_sizes=kv_block_sizes,
+            attention_mask_fns=(
+                (
+                    common.LocalCausalMask(
+                        max_past_horizon=12, max_future_horizon=2
+                    ),
+                ),
+                (),
+            ),
+            attention_logits_soft_cap=20.0,
+            per_dim_scale=scale_arr,
+            query_scale=None,
+            precision=jax.lax.Precision.HIGHEST,
+            compute_dtype=None,
+        )
+
+      return fn
+
+    # Many key blocks: ceil(64/4) + ceil(33/3) = 16 + 11 = 27 key blocks.
+    out_many, vjp_many = jax.vjp(
+        make_fn((4, 3)),
+        queries,
+        k1,
+        v1,
+        k2,
+        v2,
+        per_dim_scale,
+    )
+    # Single block per bundle (no key scan): 1 + 1 = 2 key blocks.
+    out_few, vjp_few = jax.vjp(
+        make_fn((64, 64)),
+        queries,
+        k1,
+        v1,
+        k2,
+        v2,
+        per_dim_scale,
+    )
+    self.assertAllClose(out_many, out_few, atol=1e-5, rtol=1e-5)
+
+    def residual_bytes(vjp_fn) -> int:
+      arrays = [
+          leaf
+          for leaf in jax.tree.leaves(vjp_fn)
+          if isinstance(leaf, jax.Array)
+      ]
+      return sum(a.size * a.dtype.itemsize for a in arrays)
+
+    # Residual memory must be identical between N_k=27 and N_k=2, and bounded by
+    # forwarded primals + O + L (no N_k factor).
+    bytes_many = residual_bytes(vjp_many)
+    bytes_few = residual_bytes(vjp_few)
+    self.assertEqual(bytes_many, bytes_few)
+
+    primals_bytes = sum(
+        arr.size * arr.dtype.itemsize
+        for arr in (queries, k1, v1, k2, v2, per_dim_scale, q_pos, k1_pos)
+    )
+    # Newly allocated attention residuals in custom_vjp are float32 O
+    # [B, Q, nqpk, nk, H], float32 L [B, Q, nqpk, nk, 1], and bool has_valid
+    # [B, Q, nqpk, nk, 1] (4,736 bytes total; queries are not duplicated even
+    # when per_dim_scale is set).
+    o_l_valid_bytes = (
+        batch * q_time * num_query_heads * (units_per_head * 4 + 4 + 1)
+    )
+    # Without custom_vjp, N_k=27 inner scan steps would add
+    # 27 * B * Q * N * (H + 2) * 4 = 138,240 bytes of scan carry residuals;
+    # verify non-primal residuals match (O, L, has_valid) within scalar slack.
+    self.assertLessEqual(bytes_many - primals_bytes, o_l_valid_bytes + 64)
+
+    cotangent = jax.random.normal(jax.random.PRNGKey(202), out_many.shape)
+    grads_many = vjp_many(cotangent)
+    grads_few = vjp_few(cotangent)
+    for g_many, g_few in zip(grads_many, grads_few, strict=True):
+      self.assertAllClose(g_many, g_few, atol=1e-5, rtol=1e-5)
+
+    # Verify the traced forward+backward jaxpr contains 2 outer scans per bundle
+    # (1 forward + 1 backward), not 3 from forward-replay rematerialization.
+    grad_jaxpr = jax.make_jaxpr(
+        jax.value_and_grad(
+            lambda q, k1_a, v1_a, k2_a, v2_a, s: jnp.sum(
+                make_fn((4, 3))(q, k1_a, v1_a, k2_a, v2_a, s) * cotangent
+            ),
+            argnums=(0, 1, 2, 3, 4, 5),
+        )
+    )(queries, k1, v1, k2, v2, per_dim_scale)
+    top_level_scans = [
+        eqn for eqn in grad_jaxpr.jaxpr.eqns if eqn.primitive.name == 'scan'
+    ]
+    self.assertLen(top_level_scans, 4)
+
+  @parameterized.product(
+      block_config=(
+          (None, None),
+          (5, None),
+          (None, (4, 3)),
+          (5, (4, 3)),
+      ),
+      num_kv_heads=(1, 2, 4),
+      attention_logits_soft_cap=(None, 15.0),
+      compute_dtype=(None, jnp.bfloat16),
+  )
+  def test_custom_vjp_gradients_and_zero_fully_masked(
+      self,
+      block_config: tuple[int | None, tuple[int, int] | None],
+      num_kv_heads: int,
+      attention_logits_soft_cap: float | None,
+      compute_dtype: types.DType | None,
+  ):
+    query_block_size, kv_block_sizes = block_config
+    batch, q_time, k1_time, k2_time = 2, 9, 11, 7
+    num_query_heads, units_per_head = 4, 6
+    rngs = jax.random.split(jax.random.PRNGKey(303), 9)
+
+    queries = jax.random.normal(
+        rngs[0], (batch, q_time, num_query_heads, units_per_head)
+    )
+    k1 = jax.random.normal(
+        rngs[1], (batch, k1_time, num_kv_heads, units_per_head)
+    )
+    v1 = jax.random.normal(
+        rngs[2], (batch, k1_time, num_kv_heads, units_per_head)
+    )
+    k2 = jax.random.normal(
+        rngs[3], (batch, k2_time, num_kv_heads, units_per_head)
+    )
+    v2 = jax.random.normal(
+        rngs[4], (batch, k2_time, num_kv_heads, units_per_head)
+    )
+    per_dim_scale = jax.random.normal(rngs[5], (units_per_head,))
+    cotangent = jax.random.normal(
+        rngs[6], (batch, q_time, num_query_heads, units_per_head)
+    )
+
+    mask1 = jax.random.uniform(rngs[7], (batch, k1_time)) > 0.3
+    mask2 = jax.random.uniform(rngs[8], (batch, k2_time)) > 0.3
+    # Put NaNs at masked key positions (both keys and values) and on the
+    # fully-masked query row (both queries and upstream cotangent) to verify no
+    # 0 * NaN leaks into forward outputs or VJP gradients.
+    k1_corrupted = jnp.where(mask1[:, :, jnp.newaxis, jnp.newaxis], k1, jnp.nan)
+    v1_corrupted = jnp.where(mask1[:, :, jnp.newaxis, jnp.newaxis], v1, jnp.nan)
+    queries_corrupted = queries.at[0, 4].set(jnp.nan)
+    cotangent_corrupted = cotangent.at[0, 4].set(jnp.nan)
+    # Make query timestep 4 in batch 0 have zero valid keys across ALL bundles
+    # (via segment ID 99 in bundle 1 and all-False mask2 for batch 0).
+    mask2 = mask2.at[0, :].set(False)
+    q_pos = jnp.broadcast_to(
+        jnp.arange(q_time, dtype=jnp.int32)[jnp.newaxis, :], (batch, q_time)
+    )
+    k1_pos = jnp.broadcast_to(
+        jnp.arange(k1_time, dtype=jnp.int32)[jnp.newaxis, :], (batch, k1_time)
+    )
+    q_seg = (q_pos // 5).astype(jnp.int32).at[0, 4].set(99)
+    k1_seg = (k1_pos // 5).astype(jnp.int32)
+
+    causal_fn = common.LocalCausalMask(max_past_horizon=3, max_future_horizon=1)
+    seg_fn = common.SegmentMask()
+
+    def flash_fn(q, k1_a, v1_a, k2_a, v2_a, scale_a):
+      return common.multi_key_value_dot_product_flash_attention(
+          queries=common.QBundle(
+              queries=q, segment_ids=q_seg, position=q_pos, mask=None
+          ),
+          query_block_size=query_block_size,
+          kv_bundles=(
+              common.KVBundle(
+                  keys=k1_a,
+                  values=v1_a,
+                  segment_ids=k1_seg,
+                  position=k1_pos,
+                  mask=mask1,
+              ),
+              common.KVBundle(
+                  keys=k2_a,
+                  values=v2_a,
+                  segment_ids=None,
+                  position=None,
+                  mask=mask2,
+              ),
+          ),
+          kv_block_sizes=kv_block_sizes,
+          attention_mask_fns=((seg_fn, causal_fn), ()),
+          attention_logits_soft_cap=attention_logits_soft_cap,
+          per_dim_scale=scale_a,
+          query_scale=0.8,
+          precision=jax.lax.Precision.HIGHEST,
+          compute_dtype=compute_dtype,
+          experimental_accumulate_logits_in_float32=(
+              compute_dtype == jnp.bfloat16
+          ),
+      )
+
+    q_ref = common.QBundle(
+        queries=queries, segment_ids=q_seg, position=q_pos, mask=None
+    )
+    kv1_ref = common.KVBundle(
+        keys=k1,
+        values=v1,
+        segment_ids=k1_seg,
+        position=k1_pos,
+        mask=mask1,
+    )
+    m_seg = seg_fn(q_ref, kv1_ref)
+    m_causal = causal_fn(q_ref, kv1_ref)
+    assert m_seg is not None and m_causal is not None
+    valid1 = (mask1[:, jnp.newaxis, :] & m_seg & m_causal)[:, jnp.newaxis, :, :]
+    valid2 = mask2[:, jnp.newaxis, jnp.newaxis, :]
+    nqpk = num_query_heads // num_kv_heads
+
+    def tile_kv(tensor: jax.Array) -> jax.Array:
+      return jnp.tile(tensor, (1, 1, nqpk, 1))
+
+    q_row_valid = (
+        jnp.ones((batch, q_time, 1, 1), dtype=jnp.bool_).at[0, 4].set(False)
+    )
+
+    def ref_loss(q, k1_a, v1_a, k2_a, v2_a, scale_a):
+      q_clean = jnp.where(q_row_valid, q, 0.0)
+      k1_clean = jnp.where(mask1[:, :, jnp.newaxis, jnp.newaxis], k1_a, 0.0)
+      v1_clean = jnp.where(mask1[:, :, jnp.newaxis, jnp.newaxis], v1_a, 0.0)
+      v2_clean = jnp.where(mask2[:, :, jnp.newaxis, jnp.newaxis], v2_a, 0.0)
+      out, _ = common.multi_key_value_dot_product_attention(
+          queries=q_clean,
+          kv_buffers=(
+              (tile_kv(k1_clean), tile_kv(v1_clean), valid1),
+              (tile_kv(k2_a), tile_kv(v2_clean), valid2),
+          ),
+          logit_bias=None,
+          training=False,
+          attention_logits_soft_cap=attention_logits_soft_cap,
+          attention_probabilities_dropout=None,
+          per_dim_scale=scale_a,
+          per_dim_key_scale=None,
+          query_scale=0.8,
+          precision=jax.lax.Precision.HIGHEST,
+          get_logits_fn=None,
+          zero_fully_masked=True,
+          compute_dtype=compute_dtype,
+          experimental_accumulate_logits_in_float32=(
+              compute_dtype == jnp.bfloat16
+          ),
+      )
+      cot_clean = jnp.where(
+          q_row_valid, cotangent.astype(out.dtype).astype(jnp.float32), 0.0
+      )
+      return jnp.sum(out.astype(jnp.float32) * cot_clean), out
+
+    actual, flash_vjp = jax.vjp(
+        flash_fn,
+        queries_corrupted,
+        k1_corrupted,
+        v1_corrupted,
+        k2,
+        v2,
+        per_dim_scale,
+    )
+    actual_grads = flash_vjp(cotangent_corrupted.astype(actual.dtype))
+    (_, expected), expected_grads = jax.value_and_grad(
+        ref_loss, argnums=(0, 1, 2, 3, 4, 5), has_aux=True
+    )(
+        queries_corrupted,
+        k1_corrupted,
+        v1_corrupted,
+        k2,
+        v2,
+        per_dim_scale,
+    )
+
+    # Fully-masked query row (batch=0, q=4) must output exact zeros and finite
+    # zero query gradients.
+    self.assertAllEqual(actual[0, 4], jnp.zeros_like(actual[0, 4]))
+    self.assertAllEqual(
+        actual_grads[0][0, 4], jnp.zeros_like(actual_grads[0][0, 4])
+    )
+    for g in actual_grads:
+      self.assertTrue(bool(jnp.all(jnp.isfinite(g))))
+
+    out_tol = 1e-5 if compute_dtype is None else 2e-2
+    grad_tol = 1e-5 if compute_dtype is None else 5e-2
+    self.assertAllClose(actual, expected, atol=out_tol, rtol=out_tol)
+    for actual_g, expected_g in zip(actual_grads, expected_grads, strict=True):
+      self.assertAllClose(actual_g, expected_g, atol=grad_tol, rtol=grad_tol)
+
+  def test_custom_vjp_empty_queries_and_empty_key_bundle(self):
+    batch, num_heads, num_kv_heads, units_per_head = 2, 4, 2, 6
+    q_empty = jnp.zeros((batch, 0, num_heads, units_per_head))
+    k_nonempty = jnp.ones((batch, 5, num_kv_heads, units_per_head))
+    v_nonempty = jnp.ones((batch, 5, num_kv_heads, units_per_head))
+
+    def empty_q_loss(q, k, v):
+      out = common.multi_key_value_dot_product_flash_attention(
+          queries=common.QBundle(q, None, None, None),
+          query_block_size=4,
+          kv_bundles=(common.KVBundle(k, v, None, None, None),),
+          kv_block_sizes=3,
+          attention_mask_fns=(),
+          attention_logits_soft_cap=None,
+          per_dim_scale=None,
+          query_scale=None,
+          precision=jax.lax.Precision.HIGHEST,
+          compute_dtype=None,
+      )
+      return jnp.sum(out), out
+
+    (_, out_empty), (dq_e, dk_e, dv_e) = jax.value_and_grad(
+        empty_q_loss, argnums=(0, 1, 2), has_aux=True
+    )(q_empty, k_nonempty, v_nonempty)
+    self.assertEqual(out_empty.shape, (batch, 0, num_heads, units_per_head))
+    self.assertEqual(dq_e.shape, q_empty.shape)
+    self.assertAllEqual(dk_e, jnp.zeros_like(k_nonempty))
+    self.assertAllEqual(dv_e, jnp.zeros_like(v_nonempty))
+
+    # Non-empty queries with one empty KVBundle (k_time=0) and one populated
+    # KVBundle with mask=None and k_time % key_block_size != 0 (k_pad > 0).
+    rngs = jax.random.split(jax.random.PRNGKey(404), 4)
+    q = jax.random.normal(rngs[0], (batch, 6, num_heads, units_per_head))
+    k_empty = jnp.zeros((batch, 0, num_kv_heads, units_per_head))
+    v_empty = jnp.zeros((batch, 0, num_kv_heads, units_per_head))
+    k_pop = jax.random.normal(rngs[1], (batch, 7, num_kv_heads, units_per_head))
+    v_pop = jax.random.normal(rngs[2], (batch, 7, num_kv_heads, units_per_head))
+    cot = jax.random.normal(rngs[3], (batch, 6, num_heads, units_per_head))
+
+    # Compare kv_block_sizes=(3, 4) (k_pad=1 with mask=None) vs (None, None).
+    def empty_loss_fn(
+        queries_arg,
+        keys_empty,
+        values_empty,
+        keys_pop,
+        values_pop,
+        *,
+        query_block_size,
+        kv_block_sizes,
+    ):
+      return jnp.sum(
+          common.multi_key_value_dot_product_flash_attention(
+              queries=common.QBundle(queries_arg, None, None, None),
+              query_block_size=query_block_size,
+              kv_bundles=(
+                  common.KVBundle(keys_empty, values_empty, None, None, None),
+                  common.KVBundle(keys_pop, values_pop, None, None, None),
+              ),
+              kv_block_sizes=kv_block_sizes,
+              attention_mask_fns=(),
+              attention_logits_soft_cap=10.0,
+              per_dim_scale=None,
+              query_scale=None,
+              precision=jax.lax.Precision.HIGHEST,
+              compute_dtype=None,
+          )
+          * cot
+      )
+
+    val_blk, g_blk = jax.value_and_grad(
+        lambda *args: empty_loss_fn(
+            *args, query_block_size=4, kv_block_sizes=(3, 4)
+        ),
+        argnums=(0, 1, 2, 3, 4),
+    )(q, k_empty, v_empty, k_pop, v_pop)
+    val_unblk, g_unblk = jax.value_and_grad(
+        lambda *args: empty_loss_fn(
+            *args, query_block_size=None, kv_block_sizes=None
+        ),
+        argnums=(0, 1, 2, 3, 4),
+    )(q, k_empty, v_empty, k_pop, v_pop)
+    self.assertAllClose(val_blk, val_unblk, atol=1e-5, rtol=1e-5)
+    self.assertEqual(g_blk[1].shape, k_empty.shape)
+    self.assertEqual(g_blk[2].shape, v_empty.shape)
+    for gb, gu in zip(g_blk, g_unblk, strict=True):
+      self.assertAllClose(gb, gu, atol=1e-5, rtol=1e-5)
+
+  def test_custom_vjp_jit_and_vmap(self):
+    vmap_size, batch, seq_len = 3, 2, 11
+    num_heads, num_kv_heads, units_per_head = 4, 2, 5
+    max_past = 3
+    rngs = jax.random.split(jax.random.PRNGKey(505), 5)
+    q_batch = jax.random.normal(
+        rngs[0], (vmap_size, batch, seq_len, num_heads, units_per_head)
+    )
+    k_batch = jax.random.normal(
+        rngs[1], (vmap_size, batch, seq_len, num_kv_heads, units_per_head)
+    )
+    v_batch = jax.random.normal(
+        rngs[2], (vmap_size, batch, seq_len, num_kv_heads, units_per_head)
+    )
+    cot_batch = jax.random.normal(
+        rngs[3], (vmap_size, batch, seq_len, num_heads, units_per_head)
+    )
+    seg_batch = jax.random.randint(rngs[4], (vmap_size, batch, seq_len), 0, 2)
+    pos = jnp.broadcast_to(
+        jnp.arange(seq_len, dtype=jnp.int32)[jnp.newaxis, :], (batch, seq_len)
+    )
+
+    nqpk = num_heads // num_kv_heads
+
+    def tile_kv(tensor: jax.Array) -> jax.Array:
+      return jnp.tile(tensor, (1, 1, nqpk, 1))
+
+    mask_fns = (
+        common.LocalCausalMask(max_past_horizon=max_past, max_future_horizon=0),
+        common.SegmentMask(),
+    )
+
+    def ref_single(q, k, v, cot, seg):
+      dist = pos[:, :, jnp.newaxis] - pos[:, jnp.newaxis, :]
+      same_seg = seg[:, :, jnp.newaxis] == seg[:, jnp.newaxis, :]
+      mask = ((dist >= 0) & (dist <= max_past) & same_seg)[:, jnp.newaxis, :, :]
+      out, _ = common.multi_key_value_dot_product_attention(
+          queries=q,
+          kv_buffers=((tile_kv(k), tile_kv(v), mask),),
+          logit_bias=None,
+          training=False,
+          attention_logits_soft_cap=12.0,
+          attention_probabilities_dropout=None,
+          per_dim_scale=None,
+          per_dim_key_scale=None,
+          query_scale=None,
+          precision=jax.lax.Precision.HIGHEST,
+          get_logits_fn=None,
+          zero_fully_masked=True,
+          compute_dtype=None,
+      )
+      return jnp.sum(out * cot), out
+
+    expected_outs = []
+    expected_grads = []
+    for idx in range(vmap_size):
+      (_, e_out), e_grad = jax.value_and_grad(
+          ref_single, argnums=(0, 1, 2), has_aux=True
+      )(
+          q_batch[idx],
+          k_batch[idx],
+          v_batch[idx],
+          cot_batch[idx],
+          seg_batch[idx],
+      )
+      expected_outs.append(e_out)
+      expected_grads.append(e_grad)
+    expected_out_arr = jnp.stack(expected_outs, axis=0)
+    expected_grad_arrs = tuple(
+        jnp.stack([g[i] for g in expected_grads], axis=0) for i in range(3)
+    )
+
+    def flash_loss(q, k, v, cot, seg):
+      out = common.multi_key_value_dot_product_flash_attention(
+          queries=common.QBundle(q, seg, pos, None),
+          query_block_size=4,
+          kv_bundles=(common.KVBundle(k, v, seg, pos, None),),
+          kv_block_sizes=3,
+          attention_mask_fns=mask_fns,
+          attention_logits_soft_cap=12.0,
+          per_dim_scale=None,
+          query_scale=None,
+          precision=jax.lax.Precision.HIGHEST,
+          compute_dtype=None,
+      )
+      return jnp.sum(out * cot), out
+
+    (_, actual_out), actual_grads = jax.jit(
+        jax.vmap(
+            jax.value_and_grad(flash_loss, argnums=(0, 1, 2), has_aux=True)
+        )
+    )(q_batch, k_batch, v_batch, cot_batch, seg_batch)
+    self.assertAllClose(actual_out, expected_out_arr, atol=1e-5, rtol=1e-5)
+    for actual_g, expected_g in zip(
+        actual_grads, expected_grad_arrs, strict=True
+    ):
+      self.assertAllClose(actual_g, expected_g, atol=1e-5, rtol=1e-5)
+
+    grad_of_jit_grads = jax.grad(
+        jax.jit(lambda q, k, v, seg: flash_loss(q, k, v, cot_batch[0], seg)[0]),
+        argnums=(0, 1, 2),
+    )(q_batch[0], k_batch[0], v_batch[0], seg_batch[0])
+    for actual_g, expected_g in zip(
+        grad_of_jit_grads, expected_grads[0], strict=True
+    ):
+      self.assertAllClose(actual_g, expected_g, atol=1e-5, rtol=1e-5)
+
+    # Also verify grad wrapping vmap (exercising BatchTrace.process_custom_vjp),
+    # outer jax.checkpoint, and genuine second-order jax.grad(jax.grad(...)).
+    def batched_loss(q_b, k_b, v_b):
+      losses, outs = jax.vmap(flash_loss)(q_b, k_b, v_b, cot_batch, seg_batch)
+      return jnp.sum(losses), outs
+
+    (_, vmap_in_grad_out), vmap_in_grad_grads = jax.jit(
+        jax.value_and_grad(batched_loss, argnums=(0, 1, 2), has_aux=True)
+    )(q_batch, k_batch, v_batch)
+    self.assertAllClose(vmap_in_grad_out, expected_out_arr, atol=1e-5)
+    for actual_g, expected_g in zip(
+        vmap_in_grad_grads, expected_grad_arrs, strict=True
+    ):
+      self.assertAllClose(actual_g, expected_g, atol=1e-5, rtol=1e-5)
+
+    ckpt_grads = jax.jit(
+        jax.grad(
+            jax.checkpoint(
+                lambda q, k, v: flash_loss(q, k, v, cot_batch[0], seg_batch[0])[
+                    0
+                ]
+            ),
+            argnums=(0, 1, 2),
+        )
+    )(q_batch[0], k_batch[0], v_batch[0])
+    for actual_g, expected_g in zip(ckpt_grads, expected_grads[0], strict=True):
+      self.assertAllClose(actual_g, expected_g, atol=1e-5, rtol=1e-5)
+
+    def second_order_scalar(fn):
+      def inner(q, k, v):
+        dq, dk, dv = jax.grad(fn, argnums=(0, 1, 2))(q, k, v)
+        return jnp.sum(dq * dq) + jnp.sum(dk * dk) + jnp.sum(dv * dv)
+
+      return jax.grad(inner, argnums=(0, 1, 2))(
+          q_batch[0], k_batch[0], v_batch[0]
+      )
+
+    hvp_actual = second_order_scalar(
+        lambda q, k, v: flash_loss(q, k, v, cot_batch[0], seg_batch[0])[0]
+    )
+    hvp_expected = second_order_scalar(
+        lambda q, k, v: ref_single(q, k, v, cot_batch[0], seg_batch[0])[0]
+    )
+    for actual_h, expected_h in zip(hvp_actual, hvp_expected, strict=True):
+      self.assertAllClose(actual_h, expected_h, atol=1e-4, rtol=1e-4)
+
+  def test_custom_vjp_mixed_dtypes_and_padded_nan_queries(self):
+    # Padded NaN query row (where valid keys exist, masked downstream on
+    # output), float32-overflowing values in another segment sharing the same
+    # key block (mask=None), heterogeneous Q/K (bfloat16) vs V (float32)
+    # dtypes, and decoupled bfloat16 without fp32 logit accumulation.
+    batch, seq_len = 1, 7
+    num_heads, num_kv_heads, units_per_head = 4, 2, 4
+    rngs = jax.random.split(jax.random.PRNGKey(606), 5)
+    q_bf16 = (
+        jax.random.normal(rngs[0], (batch, seq_len, num_heads, units_per_head))
+        .astype(jnp.bfloat16)
+        .at[0, 6]
+        .set(jnp.nan)
+    )
+    k_bf16 = jax.random.normal(
+        rngs[1], (batch, seq_len, num_kv_heads, units_per_head)
+    ).astype(jnp.bfloat16)
+    v_fp32 = (
+        jax.random.normal(
+            rngs[2], (batch, seq_len, num_kv_heads, units_per_head)
+        )
+        .at[0, 6]
+        .set(1e38)
+    )
+    scale_fp32 = jax.random.normal(rngs[3], (units_per_head,))
+    q_seg7 = jnp.array([[0, 0, 0, 1, 1, 1, 2]], dtype=jnp.int32)
+    k_seg7 = jnp.array([[0, 0, 0, 1, 1, 1, 2]], dtype=jnp.int32)
+    # Row 6 has valid key 6 in segment 2, but query 6 is NaN (simulating
+    # unmasked Sequence padding) and value 6 is 1e38 (sharing key block 1 with
+    # keys 4 & 5 so do * v overflows float32 to inf on inactive cross-segment
+    # pairs).
+    q_valid7 = jnp.array([[True, True, True, True, True, True, False]])[
+        :, :, jnp.newaxis, jnp.newaxis
+    ]
+    cot7 = (
+        jax.random.normal(rngs[4], (batch, seq_len, num_heads, units_per_head))
+        * 100.0
+    )
+
+    def padded_nan_loss(q_in, k_in, v_in, s_in):
+      out = common.multi_key_value_dot_product_flash_attention(
+          queries=common.QBundle(q_in, q_seg7, None, None),
+          query_block_size=4,
+          kv_bundles=(common.KVBundle(k_in, v_in, k_seg7, None, None),),
+          kv_block_sizes=4,
+          attention_mask_fns=(common.SegmentMask(),),
+          attention_logits_soft_cap=None,
+          per_dim_scale=s_in,
+          query_scale=None,
+          precision=jax.lax.Precision.HIGHEST,
+          compute_dtype=None,
+          experimental_accumulate_logits_in_float32=False,
+      )
+      return jnp.sum(jnp.where(q_valid7, out * cot7, 0.0)), out
+
+    (_, out_nan), grads_nan = jax.value_and_grad(
+        padded_nan_loss, argnums=(0, 1, 2, 3), has_aux=True
+    )(q_bf16, k_bf16, v_fp32, scale_fp32)
+    self.assertTrue(bool(jnp.all(jnp.isfinite(out_nan[:, :6]))))
+    self.assertEqual(grads_nan[0].dtype, jnp.bfloat16)
+    self.assertEqual(grads_nan[1].dtype, jnp.bfloat16)
+    self.assertEqual(grads_nan[2].dtype, jnp.float32)
+    self.assertTrue(bool(jnp.all(jnp.isfinite(grads_nan[0]))))
+    self.assertTrue(bool(jnp.all(jnp.isfinite(grads_nan[1][:, :6]))))
+    self.assertTrue(bool(jnp.all(jnp.isfinite(grads_nan[2][:, :6]))))
+    self.assertTrue(bool(jnp.all(jnp.isfinite(grads_nan[3]))))
 
 
 class LocalDotProductAttentionHelperTest(test_utils.SequenceLayerTest):
