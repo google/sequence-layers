@@ -166,8 +166,10 @@ combinators:
 *   **`Residual`:** Implements `F(x) + x`, managing state for `F`.
 *   **`Repeat`:** Repeats a layer `N` times, using control flow primitives like
     `scan` to minimize compilation time.
-*   **`Blockwise`:** Dynamically adjusts the execution block size of any layer,
-    automatically implementing `layer` in terms of `step` to reduce peak memory.
+*   **`Blockwise`:** Overrides `block_size` to a multiple of the child layer's
+    `block_size` (`jax.Blockwise` is a pure metadata wrapper that delegates
+    `layer` and `step` directly to the child layer, whereas
+    `tensorflow.Blockwise` executes `layer` in blocks via `step`).
 
 --------------------------------------------------------------------------------
 

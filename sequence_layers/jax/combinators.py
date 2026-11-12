@@ -2508,7 +2508,14 @@ class Bidirectional(types.Emitting):
 
 
 class Blockwise(WrapperMixin, types.SequenceLayer):
-  """Processes the provided layer in blocks of a given size."""
+  """Overrides `block_size` to a multiple of `child_layer.block_size`.
+
+  `Blockwise` is a metadata wrapper around `child_layer` that overrides
+  `block_size` (which must be a multiple of `child_layer.block_size`) while
+  delegating `layer`, `layer_with_emits`, `step`, and `step_with_emits` directly
+  to `child_layer`. Unlike `tensorflow.Blockwise`, it does not chunk `layer`
+  execution into blocks via `step`.
+  """
 
   @dataclasses.dataclass(frozen=True)
   class Config(types.SequenceLayerConfig):
