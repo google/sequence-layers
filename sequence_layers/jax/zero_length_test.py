@@ -41,6 +41,7 @@ class _ZeroLengthCase:
   constants_spec: dict[str, sl.ShapeDType] | None = None
   use_mesh: bool = False
   test_physical_zero_length: bool = True
+  test_empty_step: bool = True
   test_padding_invariance: bool = True
   test_batching: bool = True
   rtol: float = 1e-5
@@ -195,6 +196,7 @@ def _make_all_layer_cases() -> tuple[_ZeroLengthCase, ...]:
       _ZeroLengthCase(
           'GroupNormalization_cumulative',
           sl.GroupNormalization.Config(num_groups=2, cumulative=True),
+          test_empty_step=False,
       ),
       _ZeroLengthCase(
           'InstanceNormalization',
@@ -203,6 +205,7 @@ def _make_all_layer_cases() -> tuple[_ZeroLengthCase, ...]:
       _ZeroLengthCase(
           'InstanceNormalization_cumulative',
           sl.InstanceNormalization.Config(cumulative=True),
+          test_empty_step=False,
       ),
       _ZeroLengthCase('L2Normalize', sl.L2Normalize.Config()),
       _ZeroLengthCase('LayerNormalization', sl.LayerNormalization.Config()),
@@ -217,6 +220,7 @@ def _make_all_layer_cases() -> tuple[_ZeroLengthCase, ...]:
           'ApplyRotaryPositionalEncoding',
           sl.ApplyRotaryPositionalEncoding.Config(max_wavelength=10000.0),
       ),
+      _ZeroLengthCase('ConcatTimingSignal', sl.ConcatTimingSignal.Config()),
       _ZeroLengthCase(
           'ProvidePositions',
           sl.ProvidePositions.Config(
@@ -232,13 +236,28 @@ def _make_all_layer_cases() -> tuple[_ZeroLengthCase, ...]:
       _ZeroLengthCase(
           'CumulativeAverageAcrossTime',
           sl.CumulativeAverageAcrossTime.Config(),
+          test_empty_step=False,
       ),
       _ZeroLengthCase(
-          'CumulativeSumAcrossTime', sl.CumulativeSumAcrossTime.Config()
+          'CumulativeSumAcrossTime',
+          sl.CumulativeSumAcrossTime.Config(),
+          test_empty_step=False,
       ),
-      _ZeroLengthCase('GRU', sl.GRU.Config(6)),
-      _ZeroLengthCase('GRU_reset_before', sl.GRU.Config(6, reset_after=False)),
-      _ZeroLengthCase('LSTM', sl.LSTM.Config(6)),
+      _ZeroLengthCase(
+          'GRU',
+          sl.GRU.Config(6),
+          test_empty_step=False,
+      ),
+      _ZeroLengthCase(
+          'GRU_reset_before',
+          sl.GRU.Config(6, reset_after=False),
+          test_empty_step=False,
+      ),
+      _ZeroLengthCase(
+          'LSTM',
+          sl.LSTM.Config(6),
+          test_empty_step=False,
+      ),
       _ZeroLengthCase('RGLRU', sl.RGLRU.Config(units=8, num_heads=2)),
       # Convolution layers:
       _ZeroLengthCase(
@@ -292,12 +311,14 @@ def _make_all_layer_cases() -> tuple[_ZeroLengthCase, ...]:
           sl.Conv1DTranspose.Config(
               6, kernel_size=3, strides=2, padding='causal'
           ),
+          test_empty_step=False,
       ),
       _ZeroLengthCase(
           'Conv1DTranspose_valid',
           sl.Conv1DTranspose.Config(
               6, kernel_size=3, strides=2, padding='valid'
           ),
+          test_empty_step=False,
       ),
       _ZeroLengthCase(
           'Conv2DTranspose',
@@ -309,6 +330,7 @@ def _make_all_layer_cases() -> tuple[_ZeroLengthCase, ...]:
               spatial_padding='same',
           ),
           input_spec=sl.ShapeDType((2, 8, 4, 6), jnp.float32),
+          test_empty_step=False,
       ),
       _ZeroLengthCase(
           'SincFilter1D_causal',
@@ -327,6 +349,7 @@ def _make_all_layer_cases() -> tuple[_ZeroLengthCase, ...]:
           sl.SincFilter1DTranspose.Config(
               kernel_size=3, strides=2, padding='causal'
           ),
+          test_empty_step=False,
       ),
       _ZeroLengthCase(
           'SincFilter1DTranspose_valid',
@@ -460,7 +483,11 @@ def _make_all_layer_cases() -> tuple[_ZeroLengthCase, ...]:
           ),
           input_spec=sl.ShapeDType((2, 8, 5), jnp.float32),
       ),
-      _ZeroLengthCase('Lookahead', sl.Lookahead.Config(3)),
+      _ZeroLengthCase(
+          'Lookahead',
+          sl.Lookahead.Config(3),
+          test_empty_step=False,
+      ),
       _ZeroLengthCase(
           'OverlapAdd',
           sl.OverlapAdd.Config(frame_length=4, frame_step=2, padding='causal'),
@@ -556,6 +583,7 @@ def _make_all_layer_cases() -> tuple[_ZeroLengthCase, ...]:
               monotonic=True,
           ),
           constants_spec={'source': sl.ShapeDType((2, 6, 8), jnp.float32)},
+          test_empty_step=False,
       ),
       _ZeroLengthCase(
           'LocalDotProductSelfAttention',
@@ -617,6 +645,7 @@ def _make_all_layer_cases() -> tuple[_ZeroLengthCase, ...]:
               child_layer=sl.LSTM.Config(8),
               block_size=2,
           ),
+          test_empty_step=False,
       ),
       _ZeroLengthCase(
           'CheckpointGradient',
@@ -967,6 +996,27 @@ class ZeroLengthSequenceTest(test_utils.SequenceLayerTest):
             training=False,
             constants=constants_empty,
         )
+        if case.test_empty_step:
+          y_step_empty, s_step_empty = l.step(
+              x_empty,
+              s0,
+              training=False,
+              constants=constants_empty,
+          )
+          y_step_empty = y_step_empty.mask_invalid()
+          self.assertEqual(y_step_empty.shape[0], x_empty.shape[0])
+          self.assertEqual(y_step_empty.shape[1], 0)
+          self.assertEqual(y_step_empty.channel_shape, y_spec.shape)
+          self.assertEqual(y_step_empty.dtype, y_spec.dtype)
+          self.verify_masked(y_step_empty)
+          _assert_tree_all_finite(self, y_step_empty.values)
+          self.assertEqual(
+              jax.tree.structure(s_step_empty), jax.tree.structure(s0)
+          )
+          for s_out_leaf, s0_leaf in zip(
+              jax.tree.leaves(s_step_empty), jax.tree.leaves(s0), strict=True
+          ):
+            np.testing.assert_array_equal(s_out_leaf, s0_leaf)
         x_flushed = x_empty.pad_time(0, l.input_latency, valid=False)
         if is_stream_synced_constants:
           constants_flushed = {

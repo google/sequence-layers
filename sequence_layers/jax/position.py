@@ -14,7 +14,7 @@
 """Position embeddings and timing signals."""
 
 import dataclasses
-from typing import Literal
+from typing import Literal, override
 
 import flax.linen as nn
 import jax
@@ -29,6 +29,7 @@ __all__ = (
     'AddPositionEmbedding',
     'AddTimingSignal',
     'ApplyRotaryPositionalEncoding',
+    'ConcatTimingSignal',
     'ProvidePositions',
     # go/keep-sorted end
 )
@@ -178,6 +179,173 @@ class AddTimingSignal(
       timing_signal *= scale
     x = x.apply_values(lambda v: v + timing_signal.astype(v.dtype))
     return x
+
+
+class ConcatTimingSignal(types.PreservesType, types.SequenceLayer):
+  """Concatenates sinusoid timing signals to the input inner channels dimension.
+
+  If input channel rank > 1, then the timing signal is tiled over the outer
+  channel dimensions, e.g. (for `channels=4`):
+    - x: `[b, t]` -> `[b, t, 5]`
+    - x: `[b, t, 3]` -> `[b, t, 7]`
+    - x: `[b, t, 3, 6]` -> `[b, t, 3, 10]`
+  """
+
+  @dataclasses.dataclass(frozen=True)
+  class Config(types.SequenceLayerConfig):
+    """Config for ConcatTimingSignal."""
+
+    # Number of sinusoidal timing signal channels to concatenate.
+    channels: int = 8
+    # Minimum timescale for the sinusoidal timing signal.
+    min_timescale: float = 1.0
+    # Maximum timescale for the sinusoidal timing signal.
+    max_timescale: float = 1.0e4
+    # Whether to multiply the timing signal by a learnable scalar scale.
+    trainable_scale: bool = False
+    # Optional sharding for the layer's parameters.
+    sharding: types.Sharding | None = None
+    # The dtype of the layer's parameters.
+    param_dtype: types.DType = jnp.float32
+    # If true, only advances position counter for valid timesteps. If false, the
+    # position is determined by the physical length of the inputs.
+    only_advance_position_for_valid_timesteps: bool = True
+    # An optional name for the layer.
+    name: str | None = None
+
+    def __post_init__(self) -> None:
+      if self.channels <= 0:
+        raise ValueError(f'Expected {self.channels=} > 0.')
+
+    @override
+    def make(self) -> 'ConcatTimingSignal':
+      return ConcatTimingSignal(self, name=self.name)
+
+  config: Config
+
+  @override
+  def setup(self) -> None:
+    if self.config.trainable_scale:
+      self.scale = self.param(
+          'scale',
+          utils.shard_initializer(
+              nn.initializers.ones_init(),
+              self.config.sharding,
+          ),
+          [],
+          self.config.param_dtype,
+      )
+    else:
+      self.scale = None
+
+  @nn.nowrap
+  def _check_inputs(self, input_spec: types.ShapeDType) -> None:
+    if input_spec.dtype not in (
+        jnp.float16,
+        jnp.bfloat16,
+        jnp.float32,
+        jnp.float64,
+    ):
+      raise ValueError(
+          f'{type(self).__name__} requires floating point argument.'
+      )
+
+  @property
+  @override
+  def receptive_field_per_step(self) -> dict[int, types.ReceptiveField]:
+    if self.config.only_advance_position_for_valid_timesteps:
+      return {0: (-np.inf, 0)}
+    else:
+      return {0: (0, 0)}
+
+  @override
+  @nn.nowrap
+  def get_output_shape(
+      self,
+      input_shape: types.ShapeLike,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.Shape:
+    del constants
+    return utils.sequence_broadcast_combine_output_channel_shape(
+        utils.CombinationMode.CONCAT,
+        tuple(input_shape),
+        (self.config.channels,),
+    )
+
+  @override
+  def get_initial_state(
+      self,
+      batch_size: int,
+      input_spec: types.ShapeDType,
+      *,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> types.State:
+    del training, constants
+    self._check_inputs(input_spec)
+    only_advance_for_valid = (
+        self.config.only_advance_position_for_valid_timesteps
+    )
+    return utils.PositionCounterState.initial(
+        batch_size, only_advance_for_valid=only_advance_for_valid
+    )
+
+  def _concat_timing_signal(
+      self, x: types.Sequence, position: jax.Array
+  ) -> types.Sequence:
+    batch_size, time = x.shape[:2]
+    timing_signal = utils.get_timing_signal_1d_pos(
+        position,
+        self.config.channels,
+        min_timescale=self.config.min_timescale,
+        max_timescale=self.config.max_timescale,
+        dtype=self.config.param_dtype,
+    )
+    if self.scale is not None:
+      scale: jax.Array = self.scale
+      timing_signal *= scale
+    timing_signal = jnp.broadcast_to(
+        timing_signal.astype(x.dtype),
+        (batch_size, time, self.config.channels),
+    )
+    return utils.sequence_broadcast_concat(
+        x, types.Sequence(timing_signal, x.mask)
+    )
+
+  @override
+  @types.check_step
+  def step(
+      self,
+      x: types.Sequence,
+      state: types.State,
+      *,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> tuple[types.Sequence, types.State]:
+    del training, constants
+    self._check_inputs(x.channel_spec)
+    position, state = state.advance(x.mask)
+    return self._concat_timing_signal(x, position), state
+
+  @override
+  @types.check_layer
+  def layer(
+      self,
+      x: types.Sequence,
+      *,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> types.Sequence:
+    del training, constants
+    self._check_inputs(x.channel_spec)
+    only_advance_for_valid = (
+        self.config.only_advance_position_for_valid_timesteps
+    )
+    position = utils.PositionCounterState.layer_positions(
+        x.mask, only_advance_for_valid=only_advance_for_valid
+    )
+    return self._concat_timing_signal(x, position)
 
 
 class ApplyRotaryPositionalEncoding(

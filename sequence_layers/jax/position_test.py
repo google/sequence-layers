@@ -27,6 +27,40 @@ from sequence_layers.jax import utils
 from sequence_layers.jax._src import types
 
 
+def _expected_sinusoidal_signal(
+    positions: np.ndarray | jax.Array,
+    channels: int,
+    min_timescale: float,
+    max_timescale: float,
+    scale: float = 1.0,
+) -> np.ndarray:
+  """Computes reference [batch, time, channels] sinusoidal timing signals.
+
+  Args:
+    positions: [batch, time] array of timestep indices.
+    channels: Number of sinusoidal timing channels to generate.
+    min_timescale: Minimum timescale for frequency computation.
+    max_timescale: Maximum timescale for frequency computation.
+    scale: Multiplicative scale factor applied to the signals.
+
+  Returns:
+    An ndarray of shape [batch, time, channels] with sinusoidal timing signals.
+  """
+  positions = np.asarray(positions, dtype=np.float32)
+  num_timescales = channels // 2
+  log_inc = np.log(float(max_timescale) / float(min_timescale)) / max(
+      num_timescales - 1, 1
+  )
+  inv_timescales = min_timescale * np.exp(
+      np.arange(num_timescales, dtype=np.float32) * -log_inc
+  )
+  scaled_time = positions[:, :, np.newaxis] * inv_timescales
+  signal = np.concatenate([np.sin(scaled_time), np.cos(scaled_time)], axis=-1)
+  if channels % 2:
+    signal = np.pad(signal, ((0, 0), (0, 0), (0, 1)))
+  return signal * np.float32(scale)
+
+
 class AddTimingSignalTest(test_utils.SequenceLayerTest):
 
   @parameterized.parameters(
@@ -84,38 +118,43 @@ class AddTimingSignalTest(test_utils.SequenceLayerTest):
       only_advance_position_for_valid_timesteps=True,
   ):
     key = jax.random.PRNGKey(1234)
-    l = position_lib.AddTimingSignal.Config(
+    layer_module = position_lib.AddTimingSignal.Config(
         min_timescale=min_timescale,
         max_timescale=max_timescale,
         trainable_scale=trainable_scale,
         axes=axes,
-        only_advance_position_for_valid_timesteps=only_advance_position_for_valid_timesteps,
+        only_advance_position_for_valid_timesteps=(
+            only_advance_position_for_valid_timesteps
+        ),
         name='add_timing_signal',
     ).make()
 
     batch_size = 8
     x = test_utils.random_sequence(batch_size, 1, *channel_shape)
-    l = self.init_and_bind_layer(key, l, x)
+    layer = self.init_and_bind_layer(key, layer_module, x)
 
-    self.assertEqual(l.block_size, 1)
-    self.assertEqual(l.output_ratio, 1)
-    self.assertEqual(l.name, 'add_timing_signal')
-    self.assertEqual(l.get_output_shape_for_sequence(x), x.shape[2:])
+    self.assertEqual(layer.block_size, 1)
+    self.assertEqual(layer.output_ratio, 1)
+    self.assertEqual(layer.name, 'add_timing_signal')
+    self.assertEqual(layer.get_output_shape_for_sequence(x), x.shape[2:])
 
-    unboxed_variables = flax.core.meta.unbox(l.variables)
+    unboxed_variables = flax.core.meta.unbox(layer.variables)
     if trainable_scale:
-      chex.assert_trees_all_equal_shapes_and_dtypes(
+      chex.assert_trees_all_equal(
           unboxed_variables,
-          {
-              'params': {
-                  'scale': jnp.zeros([]),
-              }
-          },
+          {'params': {'scale': jnp.ones([])}},
       )
+      layer = self.init_and_bind_layer(
+          key, layer_module, x, randomize_weights=True
+      )
+      scale = float(flax.core.meta.unbox(layer.variables)['params']['scale'])
+      self.assertNotAlmostEqual(scale, 1.0)
     else:
       self.assertEmpty(jax.tree_util.tree_leaves(unboxed_variables))
+      scale = 1.0
 
-    for time in range(13 * l.block_size, 15 * l.block_size):
+    target_shape = utils.match_shape_along_axes(channel_shape, axes=axes)
+    for time in range(13 * layer.block_size, 15 * layer.block_size):
       # Test non-contiguous masks to demonstrate that
       # only_advance_position_for_valid_timesteps works.
       x = test_utils.random_sequence(
@@ -124,7 +163,30 @@ class AddTimingSignalTest(test_utils.SequenceLayerTest):
           *channel_shape,
           random_mask=True,
       )
-      self.verify_contract(l, x, training=False, grad_atol=1e-5, grad_rtol=1e-5)
+      self.verify_contract(
+          layer, x, training=False, grad_atol=1e-5, grad_rtol=1e-5
+      )
+      y_raw = layer.layer(x, training=False)
+      positions = utils.PositionCounterState.layer_positions(
+          x.mask,
+          only_advance_for_valid=only_advance_position_for_valid_timesteps,
+      )
+      expected_signal = _expected_sinusoidal_signal(
+          positions,
+          int(np.prod(target_shape)),
+          min_timescale,
+          max_timescale,
+          scale=scale,
+      )
+      expected_signal = expected_signal.reshape(
+          (*positions.shape[:2], *target_shape)
+      )
+      self.assertAllClose(
+          y_raw.values,
+          x.values + expected_signal.astype(x.dtype),
+          atol=1e-5,
+          rtol=1e-5,
+      )
 
   @parameterized.parameters(
       dict(channel_shape=(2, 3), axes=-1, normalized_axes=(1,)),
@@ -224,6 +286,231 @@ class AddTimingSignalTest(test_utils.SequenceLayerTest):
           training=False,
           **test_utils.get_grad_tols(l, x, param_dtype, input_dtype),
       )
+
+
+class ConcatTimingSignalTest(test_utils.SequenceLayerTest):
+
+  @parameterized.parameters(
+      dict(
+          channel_shape=(),
+          channels=4,
+          expected_output_shape=(5,),
+          trainable_scale=False,
+          only_advance_position_for_valid_timesteps=True,
+      ),
+      dict(
+          channel_shape=(2,),
+          channels=4,
+          expected_output_shape=(6,),
+          trainable_scale=True,
+          only_advance_position_for_valid_timesteps=True,
+      ),
+      dict(
+          channel_shape=(2,),
+          channels=5,
+          expected_output_shape=(7,),
+          min_timescale=10.0,
+          max_timescale=1.0e5,
+          trainable_scale=False,
+          only_advance_position_for_valid_timesteps=False,
+      ),
+      dict(
+          channel_shape=(2, 6),
+          channels=4,
+          expected_output_shape=(2, 10),
+          trainable_scale=True,
+          only_advance_position_for_valid_timesteps=True,
+      ),
+      dict(
+          channel_shape=(2, 6),
+          channels=4,
+          expected_output_shape=(2, 10),
+          trainable_scale=False,
+          only_advance_position_for_valid_timesteps=False,
+      ),
+  )
+  def test_basic(
+      self,
+      channel_shape,
+      channels,
+      expected_output_shape,
+      trainable_scale,
+      only_advance_position_for_valid_timesteps,
+      min_timescale=1.0,
+      max_timescale=1.0e4,
+  ):
+    key = jax.random.PRNGKey(1234)
+    layer_module = position_lib.ConcatTimingSignal.Config(
+        channels=channels,
+        min_timescale=min_timescale,
+        max_timescale=max_timescale,
+        trainable_scale=trainable_scale,
+        only_advance_position_for_valid_timesteps=(
+            only_advance_position_for_valid_timesteps
+        ),
+        name='concat_timing_signal',
+    ).make()
+
+    batch_size = 4
+    x = test_utils.random_sequence(batch_size, 1, *channel_shape)
+    layer = self.init_and_bind_layer(key, layer_module, x)
+
+    self.assertEqual(layer.block_size, 1)
+    self.assertEqual(layer.output_ratio, 1)
+    self.assertEqual(layer.name, 'concat_timing_signal')
+    self.assertEqual(
+        layer.get_output_shape_for_sequence(x), expected_output_shape
+    )
+
+    unboxed_variables = flax.core.meta.unbox(layer.variables)
+    if trainable_scale:
+      chex.assert_trees_all_equal(
+          unboxed_variables,
+          {'params': {'scale': jnp.ones([])}},
+      )
+      layer = self.init_and_bind_layer(
+          key, layer_module, x, randomize_weights=True
+      )
+      scale = float(flax.core.meta.unbox(layer.variables)['params']['scale'])
+      self.assertNotAlmostEqual(scale, 1.0)
+    else:
+      self.assertEmpty(jax.tree_util.tree_leaves(unboxed_variables))
+      scale = 1.0
+
+    for time in range(5, 8):
+      x = test_utils.random_sequence(
+          batch_size,
+          time,
+          *channel_shape,
+          random_mask=only_advance_position_for_valid_timesteps,
+      )
+      self.verify_contract(
+          layer, x, training=False, grad_atol=1e-5, grad_rtol=1e-5
+      )
+      y_raw = layer.layer(x, training=False)
+      # Input features are preserved in the leading slice of the final axis,
+      # and scaled sinusoidal timing signals are broadcast-concatenated onto
+      # the trailing slice.
+      input_inner_dim = channel_shape[-1] if channel_shape else 1
+      x_expanded = x.values[..., jnp.newaxis] if not channel_shape else x.values
+      self.assertAllClose(y_raw.values[..., :input_inner_dim], x_expanded)
+      positions = utils.PositionCounterState.layer_positions(
+          x.mask,
+          only_advance_for_valid=only_advance_position_for_valid_timesteps,
+      )
+      raw_signal = _expected_sinusoidal_signal(
+          positions,
+          channels,
+          min_timescale,
+          max_timescale,
+          scale=scale,
+      ).astype(x.dtype)
+      raw_signal = raw_signal.reshape(
+          (*raw_signal.shape[:2], *((1,) * len(channel_shape[:-1])), channels)
+      )
+      expected_signal = np.broadcast_to(
+          raw_signal,
+          (batch_size, time, *channel_shape[:-1], channels),
+      )
+      self.assertAllClose(
+          y_raw.values[..., input_inner_dim:],
+          expected_signal,
+          atol=1e-5,
+          rtol=1e-5,
+      )
+
+  def test_only_advance_position_for_valid_timesteps(self):
+    layer = (
+        position_lib.ConcatTimingSignal.Config(
+            channels=4,
+            only_advance_position_for_valid_timesteps=True,
+            name='concat_timing_signal',
+        )
+        .make()
+        .bind({})
+    )
+
+    x = types.Sequence(
+        jax.random.normal(jax.random.PRNGKey(1234), (3, 3, 2)),
+        jnp.asarray(
+            [[False, True, True], [True, False, True], [True, True, False]]
+        ),
+    ).mask_invalid()
+
+    y = layer.layer(x, training=False).mask_invalid()
+    self.assertSequencesClose(
+        y[0:1, 1:],
+        layer.layer(x[0:1, 1:], training=False),
+    )
+    self.assertSequencesClose(
+        types.Sequence.concatenate_sequences([y[1:2, :1], y[1:2, 2:]]),
+        layer.layer(
+            types.Sequence.concatenate_sequences([x[1:2, :1], x[1:2, 2:]]),
+            training=False,
+        ),
+    )
+    self.assertSequencesClose(
+        y[2:3, :-1],
+        layer.layer(x[2:3, :-1], training=False),
+    )
+
+  @parameterized.product(
+      test_utils.standard_dtype_configs(param=True, input=True),
+      trainable_scale=(False, True),
+  )
+  def test_dtypes(self, param_dtype, input_dtype, trainable_scale):
+    channel_shape = (2, 3)
+    key = jax.random.PRNGKey(1234)
+    layer_module = position_lib.ConcatTimingSignal.Config(
+        channels=4,
+        trainable_scale=trainable_scale,
+        param_dtype=param_dtype,
+        name='concat_timing_signal',
+    ).make()
+
+    batch_size = 2
+    x = test_utils.random_sequence(
+        batch_size, 1, *channel_shape, dtype=input_dtype
+    )
+    layer = self.init_and_bind_layer(
+        key, layer_module, x, randomize_weights=trainable_scale
+    )
+    unboxed_variables = flax.core.meta.unbox(layer.variables)
+    if trainable_scale:
+      chex.assert_trees_all_equal_shapes_and_dtypes(
+          unboxed_variables,
+          {'params': {'scale': jnp.zeros([], dtype=param_dtype)}},
+      )
+    else:
+      self.assertEmpty(jax.tree_util.tree_leaves(unboxed_variables))
+
+    for time in range(6, 8):
+      x = test_utils.random_sequence(
+          batch_size, time, *channel_shape, dtype=input_dtype
+      )
+      self.verify_contract(
+          layer,
+          x,
+          training=False,
+          **test_utils.get_grad_tols(layer, x, param_dtype, input_dtype),
+      )
+
+  def test_invalid_inputs(self):
+    layer = position_lib.ConcatTimingSignal.Config(channels=4).make().bind({})
+    x_valid = test_utils.random_sequence(2, 4, 3)
+    state = layer.get_initial_state(2, x_valid.channel_spec, training=False)
+
+    x_int = test_utils.random_sequence(2, 4, 3, dtype=jnp.int32)
+    with self.assertRaisesRegex(ValueError, 'requires floating point'):
+      layer.get_initial_state(2, x_int.channel_spec, training=False)
+    with self.assertRaisesRegex(ValueError, 'requires floating point'):
+      layer.step(x_int, state, training=False)
+    with self.assertRaisesRegex(ValueError, 'requires floating point'):
+      layer.layer(x_int, training=False)
+
+    for bad_channels in (0, -2):
+      with self.assertRaisesRegex(ValueError, 'channels'):
+        position_lib.ConcatTimingSignal.Config(channels=bad_channels)
 
 
 class ApplyRotaryPositionalEncodingTest(test_utils.SequenceLayerTest):
