@@ -19,7 +19,7 @@ import dataclasses
 import fractions
 import functools
 import math
-from typing import Any, Callable, Sequence as TypingSequence, override
+from typing import Any, Callable, Literal, Sequence as TypingSequence, override
 
 import flax
 from flax import struct
@@ -161,7 +161,8 @@ class MixtureOfExpertsEmits(struct.PyTreeNode):
   # Boolean mask of shape `[..., B, T, top_k]` indicating which selected
   # `(token, expert)` choices were actually dispatched to an expert (always
   # `True` on valid tokens in dropless mode; `False` on choices dropped due to
-  # `capacity_factor` overflow or invalid `mask` positions).
+  # `capacity_factor` / `ep_capacity_factor` overflow or invalid `mask`
+  # positions).
   dispatched_mask: jax.Array
   # Shared boolean validity mask of shape `[..., B, T]` (`True` on valid
   # timesteps, `False` on invalid padding timesteps).
@@ -1130,7 +1131,7 @@ class MixtureOfExperts(_MoEBase):
 
   Comparison with Other MoE Layers:
   - Use `MixtureOfExpertsMLP` when the routed experts are standard two-layer
-    MLPs or gated SwiGLU blocks on rank-3 `[B, T, D]` inputs: it avoids
+    MLPs or gated MLP blocks on rank-3 `[B, T, D]` inputs: it avoids
     materializing per-token gathered weights by executing grouped matmuls
     directly via `jax.lax.ragged_dot`.
   - Use `MixtureOfExperts` when you need sparse top-k routing over an arbitrary
@@ -1716,62 +1717,250 @@ def _constrain_hidden_activations(
   return sharding_lib.shard(x, (None, _axes_to_spec_entry(hidden_axes)))
 
 
-def _routed_mlp_forward(
-    x_values: jax.Array,
-    valid_mask: jax.Array,
-    topk_indices: jax.Array,
-    topk_weights: jax.Array,
+# Internal hook allowing HLO lowering tests on CPU to trace native
+# `jax.lax.ragged_all_to_all` rather than the pure-JAX CPU collective fallback
+# (XLA:CPU lowers `@ragged_all_to_all` to StableHLO, though its runtime lacks a
+# `kRaggedAllToAll` execution thunk).
+_FORCE_NATIVE_RAGGED_ALL_TO_ALL = False
+
+
+def _ragged_all_to_all(
+    operand: jax.Array,
+    output: jax.Array,
+    input_offsets: jax.Array,
+    send_sizes: jax.Array,
+    output_offsets: jax.Array,
+    recv_sizes: jax.Array,
+    *,
+    axis_name: str | tuple[str, ...],
+) -> jax.Array:
+  """Executes `jax.lax.ragged_all_to_all` with a pure-JAX CPU fallback."""
+  if _FORCE_NATIVE_RAGGED_ALL_TO_ALL:
+    return jax.lax.ragged_all_to_all(
+        operand,
+        output,
+        input_offsets,
+        send_sizes,
+        output_offsets,
+        recv_sizes,
+        axis_name=axis_name,
+    )
+
+  num_slices = input_offsets.shape[0]
+  ep_size = jax.lax.axis_size(axis_name)
+  slices_per_device, rem = divmod(num_slices, ep_size)
+  if rem != 0:
+    raise ValueError(
+        f'ragged_all_to_all slice count ({num_slices}) must be divisible by'
+        f' axis_size ({ep_size}) for {axis_name=!r}.'
+    )
+
+  def _native_impl(
+      op: jax.Array,
+      out: jax.Array,
+      in_off: jax.Array,
+      s_sz: jax.Array,
+      out_off: jax.Array,
+      r_sz: jax.Array,
+  ) -> jax.Array:
+    return jax.lax.ragged_all_to_all(
+        op,
+        out,
+        in_off,
+        s_sz,
+        out_off,
+        r_sz,
+        axis_name=axis_name,
+    )
+
+  def _cpu_impl(
+      op: jax.Array,
+      out: jax.Array,
+      in_off: jax.Array,
+      s_sz: jax.Array,
+      out_off: jax.Array,
+      r_sz: jax.Array,
+  ) -> jax.Array:
+    del s_sz  # Implied by `r_sz == all_to_all(s_sz)`.
+    n_in = op.shape[0]
+    m_out = out.shape[0]
+    if n_in == 0 or m_out == 0:
+      return out
+
+    all_operands = jax.lax.all_gather(
+        op, axis_name=axis_name, axis=0, tiled=False
+    )
+    input_offsets_ = jax.lax.all_to_all(
+        in_off,
+        axis_name=axis_name,
+        split_axis=0,
+        concat_axis=0,
+        tiled=True,
+    )
+    output_offsets_ = jax.lax.all_to_all(
+        out_off,
+        axis_name=axis_name,
+        split_axis=0,
+        concat_axis=0,
+        tiled=True,
+    )
+    src_indices = jnp.arange(num_slices, dtype=jnp.int32) // slices_per_device
+    row_m = jnp.arange(m_out, dtype=jnp.int32)
+    in_off_i32 = input_offsets_.astype(jnp.int32)
+    out_off_i32 = output_offsets_.astype(jnp.int32)
+    r_sz_i32 = r_sz.astype(jnp.int32)
+    trailing_ones = (1,) * (op.ndim - 1)
+
+    # Scan strictly over non-differentiable integer/boolean index maps rather
+    # than float activations so `jax.lax.platform_dependent`'s merged branch
+    # `_cond_partial_eval` saves zero per-slice scan residuals on TPU/GPU.
+    def _update_index_map(
+        carry: tuple[jax.Array, jax.Array, jax.Array],
+        slice_info: tuple[jax.Array, jax.Array, jax.Array, jax.Array],
+    ) -> tuple[tuple[jax.Array, jax.Array, jax.Array], None]:
+      cur_src_idx, cur_src_row, cur_covered = carry
+      src_idx, slice_in_off, slice_out_off, sz = slice_info
+      rel = row_m - slice_out_off
+      in_range = jnp.logical_and(rel >= 0, rel < sz)
+      src_row = jnp.clip(slice_in_off + rel, 0, n_in - 1)
+      return (
+          jnp.where(in_range, src_idx, cur_src_idx),
+          jnp.where(in_range, src_row, cur_src_row),
+          jnp.logical_or(cur_covered, in_range),
+      ), None
+
+    init_map = (
+        jnp.zeros((m_out,), dtype=jnp.int32),
+        jnp.zeros((m_out,), dtype=jnp.int32),
+        jnp.zeros((m_out,), dtype=jnp.bool_),
+    )
+    (target_src_idx, target_src_row, covered), _ = jax.lax.scan(
+        _update_index_map,
+        init_map,
+        (src_indices, in_off_i32, out_off_i32, r_sz_i32),
+    )
+    gathered = all_operands[target_src_idx, target_src_row]
+    return jnp.where(
+        covered.reshape((m_out,) + trailing_ones),
+        gathered,
+        out,
+    )
+
+  return jax.lax.platform_dependent(
+      operand,
+      output,
+      input_offsets,
+      send_sizes,
+      output_offsets,
+      recv_sizes,
+      cpu=_cpu_impl,
+      default=_native_impl,
+  )
+
+
+def _resolve_ep_axes(
+    *,
+    dense1_kernel_sharding: types.Sharding | None,
+    dense2_kernel_sharding: types.Sharding | None,
+    dense1_bias_sharding: types.Sharding | None,
+    dense2_bias_sharding: types.Sharding | None,
+    activation_sharding: types.Sharding | None,
+    use_bias: bool,
+    num_experts: int,
+) -> tuple[str, ...]:
+  """Validates and returns active expert-parallel mesh axes (`size > 1`)."""
+  abstract_mesh = jax.sharding.get_abstract_mesh()
+  if abstract_mesh.empty:
+    return ()
+
+  ep_axes_1 = (
+      _extract_active_mesh_axes(dense1_kernel_sharding[0], abstract_mesh)
+      if dense1_kernel_sharding is not None
+      else ()
+  )
+  ep_axes_2 = (
+      _extract_active_mesh_axes(dense2_kernel_sharding[0], abstract_mesh)
+      if dense2_kernel_sharding is not None
+      else ()
+  )
+  if ep_axes_1 != ep_axes_2:
+    raise ValueError(
+        'dense1_kernel_sharding[0] and dense2_kernel_sharding[0] must have'
+        ' matching active expert-parallel mesh axes when'
+        f" parallelism_strategy='ragged_all_to_all', got {ep_axes_1!r} vs"
+        f' {ep_axes_2!r}.'
+    )
+  ep_axes = ep_axes_1
+
+  if use_bias:
+    for bias_field, bias_sharding in (
+        ('dense1_bias_sharding', dense1_bias_sharding),
+        ('dense2_bias_sharding', dense2_bias_sharding),
+    ):
+      if bias_sharding is not None:
+        bias_ep_axes = _extract_active_mesh_axes(
+            bias_sharding[0], abstract_mesh
+        )
+        if bias_ep_axes not in ((), ep_axes):
+          raise ValueError(
+              f'{bias_field}[0] active expert-parallel mesh axes'
+              f' {bias_ep_axes!r} must match kernel expert axes {ep_axes!r}'
+              ' (or be unsharded) when'
+              " parallelism_strategy='ragged_all_to_all'."
+          )
+
+  if ep_axes:
+    ep_shards = math.prod(abstract_mesh.shape[a] for a in ep_axes)
+    if num_experts % ep_shards != 0:
+      raise ValueError(
+          f'num_experts ({num_experts}) must be divisible by'
+          f' expert-parallel mesh shards ({ep_shards}) along {ep_axes!r}.'
+      )
+    batch_axes = (
+        _extract_active_mesh_axes(activation_sharding[0], abstract_mesh)
+        if activation_sharding is not None
+        else ()
+    )
+    time_axes = (
+        _extract_active_mesh_axes(activation_sharding[1], abstract_mesh)
+        if activation_sharding is not None
+        else ()
+    )
+    missing_ep = tuple(a for a in ep_axes if a not in (*batch_axes, *time_axes))
+    if missing_ep:
+      raise ValueError(
+          f'Active expert-parallel mesh axes {ep_axes!r} from'
+          ' dense1_kernel_sharding/dense2_kernel_sharding must partition'
+          ' batch or time in activation_sharding when'
+          " parallelism_strategy='ragged_all_to_all', got"
+          f' {activation_sharding=!r} (missing {missing_ep!r}).'
+      )
+
+  return ep_axes
+
+
+def _apply_sorted_expert_mlp(
+    x_sorted: jax.Array,
+    sorted_local_expert_ids: jax.Array,
+    sorted_valid: jax.Array,
+    group_sizes: jax.Array,
     kernel1: jax.Array,
     kernel2: jax.Array,
     bias1: jax.Array | None,
     bias2: jax.Array | None,
     *,
-    num_experts: int,
-    top_k: int,
+    local_num_experts: int,
     hidden_features: int,
-    features: int,
     gated: bool,
     feature_activation: Callable[[jax.Array], jax.Array] | None,
     gate_activation: Callable[[jax.Array], jax.Array] | None,
     mlp_dtype: types.DType,
-    acc_dtype: types.DType,
     precision: nn.linear.PrecisionLike,
     activation_sharding: types.Sharding | None,
 ) -> jax.Array:
-  """Executes local token sorting and `ragged_dot` expert MLPs on one shard."""
-  batch_size, time, in_features = x_values.shape
-  num_tokens = batch_size * time
-  valid_flat = valid_mask.reshape(num_tokens)
-  x_clean = jnp.where(
-      valid_flat[:, jnp.newaxis],
-      x_values.reshape(num_tokens, in_features),
-      0,
-  )
-  x_clean, kernel1, kernel2, bias1, bias2 = nn.dtypes.promote_dtype(
-      x_clean,
-      kernel1,
-      kernel2,
-      bias1,
-      bias2,
-      dtype=mlp_dtype,
-  )
-
-  num_pairs = num_tokens * top_k
-  x_pairs = jnp.repeat(x_clean, top_k, axis=0)
-  pair_valid = jnp.repeat(valid_flat, top_k, axis=0)
-
-  # Route invalid padding tokens to sentinel group `num_experts` so they sit
-  # after all valid rows and are dropped by `jnp.bincount(..., length=E)`.
-  expert_ids = jnp.where(
-      pair_valid, topk_indices.reshape(num_pairs), num_experts
-  )
-  group_sizes = jnp.bincount(expert_ids, length=num_experts).astype(jnp.int32)
-
-  perm = jnp.argsort(expert_ids)
-  x_sorted = x_pairs[perm]
-  sorted_expert_ids = expert_ids[perm]
-  sorted_valid = (sorted_expert_ids < num_experts)[:, jnp.newaxis]
-  safe_sorted_expert_ids = jnp.minimum(sorted_expert_ids, num_experts - 1)
+  """Evaluates grouped `ragged_dot` MLP on expert-sorted rows."""
+  num_rows = x_sorted.shape[0]
+  safe_local_ids = jnp.minimum(sorted_local_expert_ids, local_num_experts - 1)
 
   h_sorted = _ragged_dot(
       x_sorted,
@@ -1781,12 +1970,12 @@ def _routed_mlp_forward(
       preferred_element_type=mlp_dtype,
   )
   if bias1 is not None:
-    h_sorted = h_sorted + bias1[safe_sorted_expert_ids]
+    h_sorted = h_sorted + bias1[safe_local_ids]
   h_sorted = jnp.where(sorted_valid, h_sorted, 0)
   h_sorted = _constrain_hidden_activations(h_sorted, activation_sharding)
 
   if gated:
-    feature_gate = h_sorted.reshape(num_pairs, hidden_features, 2)
+    feature_gate = h_sorted.reshape(num_rows, hidden_features, 2)
     # Use `jnp.split` (`lax.split`, whose VJP is `lax.concatenate`) rather
     # than `[..., 0]` / `[..., 1]` slicing (whose `lax.pad` VJP triggers an
     # LLVM X86 `v8bf16` instruction-selection crash on non-AVX512-BF16 CPUs).
@@ -1813,57 +2002,333 @@ def _routed_mlp_forward(
       preferred_element_type=mlp_dtype,
   )
   if bias2 is not None:
-    y_sorted = y_sorted + bias2[safe_sorted_expert_ids]
-  y_sorted = jnp.where(sorted_valid, y_sorted, 0)
+    y_sorted = y_sorted + bias2[safe_local_ids]
+  return jnp.where(sorted_valid, y_sorted, 0)
 
-  inv_perm = jnp.argsort(perm)
-  y_pairs = y_sorted[inv_perm].reshape(batch_size, time, top_k, features)
 
-  weighted_y = (
-      y_pairs.astype(acc_dtype)
-      * topk_weights.astype(acc_dtype)[..., jnp.newaxis]
+def _routed_mlp_forward(
+    x_values: jax.Array,
+    valid_mask: jax.Array,
+    topk_indices: jax.Array,
+    topk_weights: jax.Array,
+    kernel1: jax.Array,
+    kernel2: jax.Array,
+    bias1: jax.Array | None,
+    bias2: jax.Array | None,
+    *,
+    num_experts: int,
+    top_k: int,
+    hidden_features: int,
+    features: int,
+    gated: bool,
+    feature_activation: Callable[[jax.Array], jax.Array] | None,
+    gate_activation: Callable[[jax.Array], jax.Array] | None,
+    mlp_dtype: types.DType,
+    acc_dtype: types.DType,
+    precision: nn.linear.PrecisionLike,
+    activation_sharding: types.Sharding | None,
+    ep_axis_name: str | tuple[str, ...] | None = None,
+    ep_capacity_factor: float | None = None,
+) -> tuple[jax.Array, jax.Array]:
+  """Executes local or `ragged_all_to_all` expert MLPs on one `(B, T)` shard."""
+  batch_size, time, in_features = x_values.shape
+  num_tokens = batch_size * time
+  valid_flat = valid_mask.reshape(num_tokens)
+  x_clean = jnp.where(
+      valid_flat[:, jnp.newaxis],
+      x_values.reshape(num_tokens, in_features),
+      0,
   )
-  return jnp.sum(weighted_y, axis=-2)
+  x_clean, kernel1, kernel2, bias1, bias2 = nn.dtypes.promote_dtype(
+      x_clean,
+      kernel1,
+      kernel2,
+      bias1,
+      bias2,
+      dtype=mlp_dtype,
+  )
+
+  num_pairs = num_tokens * top_k
+  x_pairs = jnp.repeat(x_clean, top_k, axis=0)
+  pair_valid = jnp.repeat(valid_flat, top_k, axis=0)
+
+  # Route invalid padding tokens to sentinel group `num_experts` so they sit
+  # after all valid rows and are dropped by `jnp.bincount(..., length=E)`.
+  expert_ids = jnp.where(
+      pair_valid, topk_indices.reshape(num_pairs), num_experts
+  )
+  raw_send_sizes = jnp.bincount(expert_ids, length=num_experts).astype(
+      jnp.int32
+  )
+
+  perm = jnp.argsort(expert_ids)
+  x_sorted = x_pairs[perm]
+  sorted_expert_ids = expert_ids[perm]
+  inv_perm = jnp.argsort(perm)
+
+  if ep_axis_name is None:
+    if ep_capacity_factor is None:
+      sorted_valid = (sorted_expert_ids < num_experts)[:, jnp.newaxis]
+      y_sorted = _apply_sorted_expert_mlp(
+          x_sorted,
+          sorted_expert_ids,
+          sorted_valid,
+          raw_send_sizes,
+          kernel1,
+          kernel2,
+          bias1,
+          bias2,
+          local_num_experts=num_experts,
+          hidden_features=hidden_features,
+          gated=gated,
+          feature_activation=feature_activation,
+          gate_activation=gate_activation,
+          mlp_dtype=mlp_dtype,
+          precision=precision,
+          activation_sharding=activation_sharding,
+      )
+      dispatched_mask = jnp.broadcast_to(
+          valid_mask[..., jnp.newaxis], (batch_size, time, top_k)
+      )
+    else:
+      max_recv_tokens = num_tokens * min(top_k, num_experts)
+      recv_buffer_size = max(
+          1,
+          min(max_recv_tokens, math.ceil(ep_capacity_factor * num_pairs)),
+      )
+      cum_start = jnp.cumsum(raw_send_sizes) - raw_send_sizes
+      effective_sizes = jnp.clip(
+          recv_buffer_size - cum_start, 0, raw_send_sizes
+      )
+      total_dispatched = jnp.sum(effective_sizes)
+      capped_valid = (
+          jnp.arange(recv_buffer_size, dtype=jnp.int32) < total_dispatched
+      )[:, jnp.newaxis]
+      y_capped = _apply_sorted_expert_mlp(
+          x_sorted[:recv_buffer_size],
+          sorted_expert_ids[:recv_buffer_size],
+          capped_valid,
+          effective_sizes,
+          kernel1,
+          kernel2,
+          bias1,
+          bias2,
+          local_num_experts=num_experts,
+          hidden_features=hidden_features,
+          gated=gated,
+          feature_activation=feature_activation,
+          gate_activation=gate_activation,
+          mlp_dtype=mlp_dtype,
+          precision=precision,
+          activation_sharding=activation_sharding,
+      )
+      y_sorted = jnp.pad(y_capped, ((0, num_pairs - recv_buffer_size), (0, 0)))
+      sorted_dispatched = jnp.logical_and(
+          sorted_expert_ids < num_experts,
+          jnp.arange(num_pairs, dtype=jnp.int32) < total_dispatched,
+      )
+      dispatched_mask = sorted_dispatched[inv_perm].reshape(
+          batch_size, time, top_k
+      )
+  else:
+    ep_shards = jax.lax.axis_size(ep_axis_name)
+    local_num_experts = num_experts // ep_shards
+
+    input_offsets = jnp.cumsum(raw_send_sizes) - raw_send_sizes
+    raw_send_sizes_2d = raw_send_sizes.reshape(ep_shards, local_num_experts)
+    input_offsets_2d = input_offsets.reshape(ep_shards, local_num_experts)
+
+    send_meta = jnp.stack([raw_send_sizes_2d, input_offsets_2d], axis=1)
+    recv_meta = jax.lax.all_to_all(
+        send_meta,
+        axis_name=ep_axis_name,
+        split_axis=0,
+        concat_axis=0,
+        tiled=True,
+    )
+    raw_recv_sizes_2d = recv_meta[:, 0, :]
+    combine_output_offsets_2d = recv_meta[:, 1, :]
+
+    max_recv_tokens = ep_shards * num_tokens * min(top_k, local_num_experts)
+    if ep_capacity_factor is None:
+      recv_buffer_size = max(1, max_recv_tokens)
+      recv_sizes_2d = raw_recv_sizes_2d
+    else:
+      recv_buffer_size = max(
+          1,
+          min(max_recv_tokens, math.ceil(ep_capacity_factor * num_pairs)),
+      )
+      # Prioritize incoming slices starting from `ep_idx` so every EP shard
+      # symmetrically prioritizes its own local tokens first under overflow.
+      ep_idx = jax.lax.axis_index(ep_axis_name)
+      shard_iota = jnp.arange(ep_shards, dtype=jnp.int32)
+      rot_idx = (shard_iota + ep_idx) % ep_shards
+      inv_rot_idx = (shard_iota + ep_shards - ep_idx) % ep_shards
+      rotated = raw_recv_sizes_2d[rot_idx].reshape(-1)
+      cum_start = jnp.cumsum(rotated) - rotated
+      capped_rotated = jnp.clip(
+          recv_buffer_size - cum_start, 0, rotated
+      ).reshape(ep_shards, local_num_experts)
+      recv_sizes_2d = capped_rotated[inv_rot_idx]
+
+    local_expert_sizes = jnp.sum(recv_sizes_2d, axis=0)
+    expert_starts = jnp.cumsum(local_expert_sizes) - local_expert_sizes
+    within_expert_offsets = jnp.cumsum(recv_sizes_2d, axis=0) - recv_sizes_2d
+    write_offsets_on_d = expert_starts[jnp.newaxis, :] + within_expert_offsets
+
+    if ep_capacity_factor is None:
+      output_offsets_2d = jax.lax.all_to_all(
+          write_offsets_on_d,
+          axis_name=ep_axis_name,
+          split_axis=0,
+          concat_axis=0,
+          tiled=True,
+      )
+      send_sizes_2d = raw_send_sizes_2d
+    else:
+      reply_meta = jnp.stack([write_offsets_on_d, recv_sizes_2d], axis=1)
+      sender_reply = jax.lax.all_to_all(
+          reply_meta,
+          axis_name=ep_axis_name,
+          split_axis=0,
+          concat_axis=0,
+          tiled=True,
+      )
+      output_offsets_2d = sender_reply[:, 0, :]
+      send_sizes_2d = sender_reply[:, 1, :]
+
+    send_sizes_1d = send_sizes_2d.reshape(num_experts)
+    recv_sizes_1d = recv_sizes_2d.reshape(num_experts)
+    dispatch_in_offsets = jnp.where(send_sizes_1d > 0, input_offsets, 0)
+    dispatch_out_offsets = jnp.where(
+        send_sizes_1d > 0, output_offsets_2d.reshape(num_experts), 0
+    )
+
+    x_routed = _ragged_all_to_all(
+        x_sorted,
+        jnp.zeros((recv_buffer_size, in_features), dtype=x_sorted.dtype),
+        dispatch_in_offsets,
+        send_sizes_1d,
+        dispatch_out_offsets,
+        recv_sizes_1d,
+        axis_name=ep_axis_name,
+    )
+
+    expert_ends = jnp.cumsum(local_expert_sizes)
+    total_received = expert_ends[-1]
+    row_idx = jnp.arange(recv_buffer_size, dtype=jnp.int32)
+    routed_local_expert_ids = jnp.sum(
+        row_idx[:, jnp.newaxis] >= expert_ends[jnp.newaxis, :], axis=-1
+    )
+    routed_valid = (row_idx < total_received)[:, jnp.newaxis]
+
+    y_routed = _apply_sorted_expert_mlp(
+        x_routed,
+        routed_local_expert_ids,
+        routed_valid,
+        local_expert_sizes,
+        kernel1,
+        kernel2,
+        bias1,
+        bias2,
+        local_num_experts=local_num_experts,
+        hidden_features=hidden_features,
+        gated=gated,
+        feature_activation=feature_activation,
+        gate_activation=gate_activation,
+        mlp_dtype=mlp_dtype,
+        precision=precision,
+        activation_sharding=activation_sharding,
+    )
+
+    combine_in_offsets = jnp.where(
+        recv_sizes_1d > 0, write_offsets_on_d.reshape(num_experts), 0
+    )
+    combine_out_offsets = jnp.where(
+        recv_sizes_1d > 0, combine_output_offsets_2d.reshape(num_experts), 0
+    )
+    y_sorted = _ragged_all_to_all(
+        y_routed,
+        jnp.zeros((num_pairs, features), dtype=y_routed.dtype),
+        combine_in_offsets,
+        recv_sizes_1d,
+        combine_out_offsets,
+        send_sizes_1d,
+        axis_name=ep_axis_name,
+    )
+
+    if ep_capacity_factor is None:
+      dispatched_mask = jnp.broadcast_to(
+          valid_mask[..., jnp.newaxis], (batch_size, time, top_k)
+      )
+    else:
+      safe_e = jnp.minimum(sorted_expert_ids, num_experts - 1)
+      within_group_pos = (
+          jnp.arange(num_pairs, dtype=jnp.int32) - input_offsets[safe_e]
+      )
+      sorted_dispatched = jnp.logical_and(
+          sorted_expert_ids < num_experts,
+          within_group_pos < send_sizes_1d[safe_e],
+      )
+      dispatched_mask = sorted_dispatched[inv_perm].reshape(
+          batch_size, time, top_k
+      )
+
+  y_pairs = y_sorted[inv_perm].reshape(batch_size, time, top_k, features)
+  safe_weights = jnp.where(dispatched_mask, topk_weights.astype(acc_dtype), 0)
+  weighted_y = y_pairs.astype(acc_dtype) * safe_weights[..., jnp.newaxis]
+  return jnp.sum(weighted_y, axis=-2), dispatched_mask
 
 
 class MixtureOfExpertsMLP(_MoEBase):
-  """Dropless sparse Mixture of Experts MLP / SwiGLU layer via `ragged_dot`.
+  """Sparse Mixture of Experts MLP layer via `ragged_dot`.
 
   Sorts the `B * T * top_k` selected `(token, expert)` pairs by expert ID
   (sending masked padding timesteps to a sentinel group excluded from
   `group_sizes`) and executes two grouped matrix multiplications using
   `jax.lax.ragged_dot`. Unlike dense einsum MoEs or parameter-gathering
   combinators, expert compute and activation memory scale as `O(B * T * top_k)`
-  without materializing per-token weight copies or dropping overflow tokens,
-  while preserving exact `layer`/`step`, batching, and padding invariance.
+  without materializing per-token weight copies, preserving exact
+  `layer`/`step`,
+  batching, and padding invariance by default (`ep_capacity_factor=None`).
 
   Comparison with Other MoE Layers:
-  - Prefer `MixtureOfExpertsMLP` for standard two-layer MLP or gated SwiGLU
+  - Prefer `MixtureOfExpertsMLP` for standard two-layer gated or non-gated MLP
     experts on rank-3 `[B, T, D]` sequences.
   - Use `MixtureOfExperts` to lift an arbitrary stateless pointwise
     `SequenceLayerConfig` (or non-1D channel shape) across `num_experts`, or
-    when `capacity_factor` token-dropping is desired.
+    when per-expert `capacity_factor` token-dropping is desired.
   - Use `DenseMixtureOfExperts` when experts have heterogeneous architectures,
     recurrent/convolutional state, `output_ratio != 1`, or non-zero latency,
     and all experts should run densely on every sequence.
 
-  Parallelism:
-  - Uses an FSDP + tensor-parallel ("all-gather experts") strategy rather than
-    expert-parallel token `all_to_all`: when `activation_sharding`
-    `(batch_axis, time_axis, hidden_axis)` is set on an active mesh,
-    `jax.shard_map` runs token sorting and `jax.lax.ragged_dot` locally on each
-    `(batch_axis, time_axis)` shard without gathering tokens across data- or
-    sequence-parallel devices, while constraining intermediate activations
-    between `dense1_name` and `dense2_name` along `hidden_axis`.
-  - Expert weights (`dense1_kernel_sharding`, `dense2_kernel_sharding`) are
-    passed into `shard_map` unpartitioned on `(batch_axis, time_axis)`: if
-    sharded across FSDP axes (e.g. `('data', None, 'model')` and
-    `('data', 'model', None)`), XLA all-gathers a layer's expert weights per
-    forward/remat pass and reduce-scatters parameter gradients in backward,
-    keeping `hidden_axis` tensor-parallel across interleaved `(feature, gate)`
-    channels. This requires a single layer's tensor-parallel expert slice to
-    fit in per-device memory; expert-parallel `ragged_all_to_all` token
-    dispatch is not yet implemented.
+  Parallelism (`parallelism_strategy`):
+  - `'all_gather_experts'` (default, FSDP + tensor-parallel): when
+    `activation_sharding` `(batch_axis, time_axis, hidden_axis)` is set on an
+    active mesh, `jax.shard_map` runs token sorting and `jax.lax.ragged_dot`
+    locally on each `(batch_axis, time_axis)` shard while constraining
+    intermediate activations along `hidden_axis`. Expert weights
+    (`dense1_kernel_sharding`, `dense2_kernel_sharding`) enter `shard_map`
+    unpartitioned on `(batch_axis, time_axis)`: if sharded across FSDP axes
+    (e.g. `('data', None, 'model')` and `('data', 'model', None)`), XLA
+    all-gathers a layer's expert weights per forward/remat pass and
+    reduce-scatters parameter gradients in backward.
+  - `'ragged_all_to_all'` (Megablox-style expert parallelism + optional
+  FSDP/TP):
+    keeps expert weights partitioned across the active expert-parallel (EP) mesh
+    axes on axis 0 of `dense1_kernel_sharding` and `dense2_kernel_sharding`
+    (`num_experts // EP` local experts per EP shard, without all-gathering
+    expert weights along EP axes) and routes tokens directly to their owning EP
+    shard's local expert group and back via `jax.lax.ragged_all_to_all`. Active
+    EP axes must partition `batch_axis` or `time_axis` in `activation_sharding`
+    (e.g. `activation_sharding=(('data', 'expert'), None, 'model')` with
+    `dense1_kernel_sharding=('expert', None, 'model')` and
+    `dense2_kernel_sharding=('expert', 'model', None)`). By default
+    (`ep_capacity_factor=None`), allocates an exact dropless receive buffer of
+    `EP * B_local * T_local * min(top_k, E_local)` rows per shard; setting
+    `ep_capacity_factor` caps the receive buffer to
+    `ceil(ep_capacity_factor * B_local * T_local * top_k)` rows and records any
+    dropped overflow choices in `emits['routing'].dispatched_mask`.
 
   Always-active shared experts (as in DeepSeekMoE / Qwen-MoE) can be composed
   by wrapping this layer alongside one or more shared expert layers in
@@ -1988,6 +2453,28 @@ class MixtureOfExpertsMLP(_MoEBase):
     # a global `B * T * top_k` all-gather across data-parallel devices) and
     # constrains the intermediate hidden dimension along `hidden_axis`.
     activation_sharding: types.Sharding | None = None
+    # Distributed execution strategy on an active mesh: `'all_gather_experts'`
+    # (default) passes expert weights unpartitioned along `(batch_axis,
+    # time_axis)` into `jax.shard_map` for FSDP + TP; `'ragged_all_to_all'`
+    # keeps expert weights sharded along active axis-0 mesh axes of
+    # `dense1_kernel_sharding` / `dense2_kernel_sharding` (which must partition
+    # `batch_axis` or `time_axis` in `activation_sharding`) and routes tokens
+    # across expert-parallel shards via `jax.lax.ragged_all_to_all`.
+    parallelism_strategy: Literal['all_gather_experts', 'ragged_all_to_all'] = (
+        'all_gather_experts'
+    )
+    # Optional positive finite scaling factor capping the per-shard
+    # `ragged_all_to_all` receive buffer to
+    # `max(1, min(EP * B_local * T_local * min(top_k, E_local),
+    # ceil(ep_capacity_factor * B_local * T_local * top_k)))` rows when
+    # `parallelism_strategy == 'ragged_all_to_all'`. When `None` (default),
+    # allocates the exact zero-drop worst-case buffer (`supports_step == True`).
+    # When set, overflow choices are dropped and reported in
+    # `emits['routing'].dispatched_mask` (layer-only: `supports_step == False`,
+    # `receptive_field == (-inf, inf)`). On TPU, prefer dyadic factors (e.g.
+    # `1.25`, `1.5`) so `ceil(ep_capacity_factor * B_local * T_local * top_k)`
+    # stays a multiple of 128 and avoids XLA layout-padding temporaries.
+    ep_capacity_factor: float | None = None
     # Whether to mark the stacked expert projection kernels (`dense1_name` and
     # `dense2_name`) as `projectable` in `meta.Partitioned` metadata.
     projectable: bool = True
@@ -2029,6 +2516,28 @@ class MixtureOfExpertsMLP(_MoEBase):
             'dense1_name and dense2_name must be distinct, got'
             f' {self.dense1_name!r}.'
         )
+      if self.parallelism_strategy not in (
+          'all_gather_experts',
+          'ragged_all_to_all',
+      ):
+        raise ValueError(
+            "parallelism_strategy must be 'all_gather_experts' or"
+            f" 'ragged_all_to_all', got {self.parallelism_strategy!r}."
+        )
+      if self.ep_capacity_factor is not None:
+        if self.parallelism_strategy != 'ragged_all_to_all':
+          raise ValueError(
+              'ep_capacity_factor requires parallelism_strategy='
+              f"'ragged_all_to_all', got {self.parallelism_strategy!r}."
+          )
+        if (
+            not math.isfinite(self.ep_capacity_factor)
+            or self.ep_capacity_factor <= 0.0
+        ):
+          raise ValueError(
+              'ep_capacity_factor must be finite and positive when set, got'
+              f' {self.ep_capacity_factor}.'
+          )
       for sharding_field, expected_ndim in (
           ('dense1_kernel_sharding', 3),
           ('dense2_kernel_sharding', 3),
@@ -2062,6 +2571,18 @@ class MixtureOfExpertsMLP(_MoEBase):
   def setup(self) -> None:
     self._validate_pointwise_experts()
     self._setup_moe()
+
+  @property
+  @override
+  def supports_step(self) -> bool:
+    return self.config.ep_capacity_factor is None and super().supports_step
+
+  @functools.cached_property
+  @override
+  def receptive_field_per_step(self) -> dict[int, types.ReceptiveField]:
+    if self.config.ep_capacity_factor is not None:
+      return {0: (-math.inf, math.inf)}
+    return super().receptive_field_per_step
 
   @override
   def _get_expert_output_shape(
@@ -2106,7 +2627,7 @@ class MixtureOfExpertsMLP(_MoEBase):
       topk_weights: jax.Array,
       *,
       acc_dtype: types.DType,
-  ) -> jax.Array:
+  ) -> tuple[jax.Array, jax.Array]:
     if x_values.ndim != 3:
       raise ValueError(
           f'{self.name}: MixtureOfExpertsMLP requires rank-3 [B, T, D] input,'
@@ -2151,9 +2672,25 @@ class MixtureOfExpertsMLP(_MoEBase):
         name=self.config.dense2_name,
     )()
 
-    if batch_size == 0 or time == 0:
-      return jnp.zeros((batch_size, time, features), dtype=jnp.dtype(acc_dtype))
+    ep_axes: tuple[str, ...] = ()
+    if self.config.parallelism_strategy == 'ragged_all_to_all':
+      ep_axes = _resolve_ep_axes(
+          dense1_kernel_sharding=self.config.dense1_kernel_sharding,
+          dense2_kernel_sharding=self.config.dense2_kernel_sharding,
+          dense1_bias_sharding=self.config.dense1_bias_sharding,
+          dense2_bias_sharding=self.config.dense2_bias_sharding,
+          activation_sharding=self.config.activation_sharding,
+          use_bias=self.config.use_bias,
+          num_experts=num_experts,
+      )
 
+    if batch_size == 0 or time == 0:
+      return (
+          jnp.zeros((batch_size, time, features), dtype=jnp.dtype(acc_dtype)),
+          jnp.zeros((batch_size, time, top_k), dtype=jnp.bool_),
+      )
+
+    ep_axis_name = _axes_to_spec_entry(ep_axes)
     mlp_dtype = utils.get_promoted_dtype(
         x_values.dtype,
         self.config.param_dtype,
@@ -2172,6 +2709,8 @@ class MixtureOfExpertsMLP(_MoEBase):
         acc_dtype=acc_dtype,
         precision=self.config.precision,
         activation_sharding=self.config.activation_sharding,
+        ep_axis_name=ep_axis_name,
+        ep_capacity_factor=self.config.ep_capacity_factor,
     )
 
     shard_info = _resolve_batch_and_time_shard_map(
@@ -2182,21 +2721,28 @@ class MixtureOfExpertsMLP(_MoEBase):
     if shard_info is not None:
       abstract_mesh, batch_spec, time_spec, manual_axes = shard_info
       p = jax.sharding.PartitionSpec
+      kernel_spec = (
+          p(ep_axis_name, None, None) if ep_axis_name is not None else p()
+      )
+      bias_spec = p(ep_axis_name, None) if ep_axis_name is not None else p()
       in_specs = (
           p(batch_spec, time_spec, None),
           p(batch_spec, time_spec),
           p(batch_spec, time_spec, None),
           p(batch_spec, time_spec, None),
-          p(),
-          p(),
-          p() if bias1 is not None else None,
-          p() if bias2 is not None else None,
+          kernel_spec,
+          kernel_spec,
+          bias_spec if bias1 is not None else None,
+          bias_spec if bias2 is not None else None,
       )
       return jax.shard_map(
           forward_fn,
           mesh=abstract_mesh,
           in_specs=in_specs,
-          out_specs=p(batch_spec, time_spec, None),
+          out_specs=(
+              p(batch_spec, time_spec, None),
+              p(batch_spec, time_spec, None),
+          ),
           axis_names=manual_axes,
           check_vma=False,
       )(
@@ -2245,7 +2791,7 @@ class MixtureOfExpertsMLP(_MoEBase):
     )
 
     acc_dtype = jnp.result_type(topk_weights.dtype, output_dtype)
-    combined_acc = self._apply_routed_mlp(
+    combined_acc, dispatched_mask = self._apply_routed_mlp(
         x.values,
         valid_mask,
         topk_indices,
@@ -2257,10 +2803,6 @@ class MixtureOfExpertsMLP(_MoEBase):
     if not with_emits:
       return output_seq, (), (), ()
 
-    dispatched_mask = jnp.broadcast_to(
-        valid_mask[..., jnp.newaxis],
-        x.shape[:2] + (self.config.top_k,),
-    )
     routing_emits = MixtureOfExpertsEmits(
         router_logits=logits_clean,
         topk_indices=topk_indices,

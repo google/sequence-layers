@@ -672,6 +672,29 @@ def _make_all_layer_cases() -> tuple[_ZeroLengthCase, ...]:
           ),
       ),
       _ZeroLengthCase(
+          'MixtureOfExpertsMLP_ragged_all_to_all',
+          sl.MixtureOfExpertsMLP.Config(
+              num_experts=4,
+              hidden_features=12,
+              top_k=2,
+              router=sl.Dense.Config(4),
+              features=6,
+              parallelism_strategy='ragged_all_to_all',
+          ),
+      ),
+      _ZeroLengthCase(
+          'MixtureOfExpertsMLP_ep_capacity',
+          sl.MixtureOfExpertsMLP.Config(
+              num_experts=4,
+              hidden_features=12,
+              top_k=2,
+              router=sl.Dense.Config(4),
+              features=6,
+              parallelism_strategy='ragged_all_to_all',
+              ep_capacity_factor=1.25,
+          ),
+      ),
+      _ZeroLengthCase(
           'Parallel',
           sl.Parallel.Config(
               layers=[sl.Dense.Config(6), sl.Dense.Config(6)],

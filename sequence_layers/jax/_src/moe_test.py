@@ -14,6 +14,7 @@
 """Tests for Mixture of Experts (MoE) layers."""
 
 import dataclasses
+import functools
 import math
 from unittest import mock
 
@@ -2110,6 +2111,68 @@ class MixtureOfExpertsMLPTest(test_utils.SequenceLayerTest):
     with self.assertRaisesRegex(ValueError, 'rank-1 channel shape'):
       bound_l.get_output_shape((2, 3))
 
+  def test_invalid_parallelism_strategy_rejected(self):
+    with self.assertRaisesRegex(
+        ValueError,
+        "parallelism_strategy must be 'all_gather_experts' or"
+        " 'ragged_all_to_all'",
+    ):
+      getattr(moe.MixtureOfExpertsMLP, 'Config')(
+          num_experts=2,
+          hidden_features=4,
+          top_k=1,
+          router=dense.Dense.Config(2),
+          parallelism_strategy='invalid_strategy',
+      )
+
+  @parameterized.named_parameters(
+      (
+          'all_gather_experts_with_ep_capacity',
+          'all_gather_experts',
+          1.25,
+          (
+              'ep_capacity_factor requires'
+              " parallelism_strategy='ragged_all_to_all'"
+          ),
+      ),
+      (
+          'zero_ep_capacity',
+          'ragged_all_to_all',
+          0.0,
+          'ep_capacity_factor must be finite and positive',
+      ),
+      (
+          'negative_ep_capacity',
+          'ragged_all_to_all',
+          -0.5,
+          'ep_capacity_factor must be finite and positive',
+      ),
+      (
+          'nan_ep_capacity',
+          'ragged_all_to_all',
+          float('nan'),
+          'ep_capacity_factor must be finite and positive',
+      ),
+      (
+          'inf_ep_capacity',
+          'ragged_all_to_all',
+          float('inf'),
+          'ep_capacity_factor must be finite and positive',
+      ),
+  )
+  def test_invalid_ep_capacity_factor_rejected(
+      self, strategy, ep_capacity_factor, expected_msg
+  ):
+    with self.assertRaisesRegex(ValueError, expected_msg):
+      moe.MixtureOfExpertsMLP.Config(
+          num_experts=2,
+          hidden_features=4,
+          top_k=1,
+          router=dense.Dense.Config(2),
+          parallelism_strategy=strategy,
+          ep_capacity_factor=ep_capacity_factor,
+      )
+
 
 class DenseMixtureOfExpertsTest(test_utils.SequenceLayerTest):
 
@@ -3854,6 +3917,832 @@ class RunExpertsIsolatedTest(test_utils.SequenceLayerTest):
     chex.assert_trees_all_close(
         grad_p_sharded, grad_p_ref, rtol=1e-5, atol=1e-5
     )
+
+  def test_resolve_ep_axes_validation(self):
+    devices = jax.devices()[:4]
+    if len(devices) < 4:
+      self.skipTest('Requires at least 4 JAX devices.')
+
+    # Outside an active mesh, returns empty tuple.
+    self.assertEqual(
+        moe._resolve_ep_axes(
+            dense1_kernel_sharding=('expert', None, None),
+            dense2_kernel_sharding=('expert', None, None),
+            dense1_bias_sharding=None,
+            dense2_bias_sharding=None,
+            activation_sharding=('expert', None, None),
+            use_bias=False,
+            num_experts=4,
+        ),
+        (),
+    )
+
+    mesh = jax.sharding.Mesh(
+        jax.experimental.mesh_utils.create_device_mesh(
+            (2, 2, 1), devices=devices
+        ),
+        ('data', 'expert', 'tiny'),
+    )
+    with sharding_lib.use_mesh(mesh):
+      # Size-1 axis returns empty tuple.
+      self.assertEqual(
+          moe._resolve_ep_axes(
+              dense1_kernel_sharding=('tiny', None, None),
+              dense2_kernel_sharding=('tiny', None, None),
+              dense1_bias_sharding=('tiny', None),
+              dense2_bias_sharding=('tiny', None),
+              activation_sharding=None,
+              use_bias=True,
+              num_experts=3,
+          ),
+          (),
+      )
+      # Valid matching active EP axis with both sharded and unsharded biases.
+      for bias_sharding in (('expert', None), (None, None), None):
+        self.assertEqual(
+            moe._resolve_ep_axes(
+                dense1_kernel_sharding=('expert', None, None),
+                dense2_kernel_sharding=('expert', None, None),
+                dense1_bias_sharding=bias_sharding,
+                dense2_bias_sharding=bias_sharding,
+                activation_sharding=(('data', 'expert'), None, None),
+                use_bias=True,
+                num_experts=4,
+            ),
+            ('expert',),
+        )
+
+      # Mismatched dense1 vs dense2 kernel EP axes.
+      with self.assertRaisesRegex(
+          ValueError,
+          'dense1_kernel_sharding\\[0\\] and dense2_kernel_sharding\\[0\\] must'
+          ' have matching active expert-parallel mesh axes',
+      ):
+        moe._resolve_ep_axes(
+            dense1_kernel_sharding=('expert', None, None),
+            dense2_kernel_sharding=(None, None, None),
+            dense1_bias_sharding=None,
+            dense2_bias_sharding=None,
+            activation_sharding=(('data', 'expert'), None, None),
+            use_bias=False,
+            num_experts=4,
+        )
+
+      # Mismatched bias EP axis when use_bias=True.
+      with self.assertRaisesRegex(
+          ValueError,
+          'dense1_bias_sharding\\[0\\] active expert-parallel mesh axes',
+      ):
+        moe._resolve_ep_axes(
+            dense1_kernel_sharding=('expert', None, None),
+            dense2_kernel_sharding=('expert', None, None),
+            dense1_bias_sharding=('data', None),
+            dense2_bias_sharding=('expert', None),
+            activation_sharding=(('data', 'expert'), None, None),
+            use_bias=True,
+            num_experts=4,
+        )
+      with self.assertRaisesRegex(
+          ValueError,
+          'dense2_bias_sharding\\[0\\] active expert-parallel mesh axes',
+      ):
+        moe._resolve_ep_axes(
+            dense1_kernel_sharding=None,
+            dense2_kernel_sharding=None,
+            dense1_bias_sharding=None,
+            dense2_bias_sharding=('expert', None),
+            activation_sharding=None,
+            use_bias=True,
+            num_experts=4,
+        )
+
+      # Indivisible num_experts % ep_shards != 0.
+      with self.assertRaisesRegex(
+          ValueError,
+          r'num_experts \(3\) must be divisible by expert-parallel mesh shards'
+          r' \(2\)',
+      ):
+        moe._resolve_ep_axes(
+            dense1_kernel_sharding=('expert', None, None),
+            dense2_kernel_sharding=('expert', None, None),
+            dense1_bias_sharding=None,
+            dense2_bias_sharding=None,
+            activation_sharding=(('data', 'expert'), None, None),
+            use_bias=False,
+            num_experts=3,
+        )
+
+      # Active EP axis missing from activation_sharding (batch, time).
+      for bad_act_sharding in (('data', None, None), None):
+        with self.assertRaisesRegex(
+            ValueError,
+            'must partition batch or time in activation_sharding',
+        ):
+          moe._resolve_ep_axes(
+              dense1_kernel_sharding=('expert', None, None),
+              dense2_kernel_sharding=('expert', None, None),
+              dense1_bias_sharding=None,
+              dense2_bias_sharding=None,
+              activation_sharding=bad_act_sharding,
+              use_bias=False,
+              num_experts=4,
+          )
+
+  def test_ragged_all_to_all_helper_semantics_and_autodiff(self):
+    devices = jax.devices()[:2]
+    if len(devices) < 2:
+      self.skipTest('Requires at least 2 JAX devices.')
+
+    mesh = jax.sharding.Mesh(np.asarray(devices), ('x',))
+    p = jax.sharding.PartitionSpec
+    sharding_x = jax.sharding.NamedSharding(mesh, p('x'))
+
+    @functools.partial(
+        jax.shard_map,
+        mesh=mesh,
+        in_specs=(p('x'), p('x'), p('x'), p('x'), p('x'), p('x')),
+        out_specs=p('x'),
+        check_vma=False,
+    )
+    def run_ra2a(
+        operand, output, input_offsets, send_sizes, output_offsets, recv_sizes
+    ):
+      return moe._ragged_all_to_all(
+          operand[0],
+          output[0],
+          input_offsets[0],
+          send_sizes[0],
+          output_offsets[0],
+          recv_sizes[0],
+          axis_name='x',
+      )[jnp.newaxis]
+
+    # 2D vector payload per row + non-zero untouched `output` rows.
+    operand = jnp.array(
+        [
+            [[1.0, 10.0], [2.0, 20.0], [2.5, 25.0]],
+            [[3.0, 30.0], [4.0, 40.0], [9.0, 90.0]],
+        ],
+        dtype=jnp.float32,
+    )
+    output = jnp.array(
+        [
+            [[-1.0, -10.0], [-2.0, -20.0], [-3.0, -30.0], [-4.0, -40.0]],
+            [[-5.0, -50.0], [-6.0, -60.0], [-7.0, -70.0], [-8.0, -80.0]],
+        ],
+        dtype=jnp.float32,
+    )
+    input_offsets = jnp.array([[0, 1], [0, 1]], dtype=jnp.int32)
+    send_sizes = jnp.array([[1, 2], [1, 1]], dtype=jnp.int32)
+    output_offsets = jnp.array([[0, 0], [1, 2]], dtype=jnp.int32)
+    recv_sizes = jnp.array([[1, 1], [2, 1]], dtype=jnp.int32)
+
+    def ref_ra2a(op, out):
+      return (
+          out.at[0, 0]
+          .set(op[0, 0])
+          .at[0, 1]
+          .set(op[1, 0])
+          .at[1, :2]
+          .set(op[0, 1:])
+          .at[1, 2]
+          .set(op[1, 1])
+      )
+
+    args = tuple(
+        jax.device_put(a, sharding_x)
+        for a in (
+            operand,
+            output,
+            input_offsets,
+            send_sizes,
+            output_offsets,
+            recv_sizes,
+        )
+    )
+    op_d, out_d, *meta_d = args
+    actual = jax.jit(run_ra2a)(*args)
+    expected = ref_ra2a(operand, output)
+    np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=1e-6)
+
+    weights = jax.device_put(
+        jnp.arange(1.0, 17.0, dtype=jnp.float32).reshape(2, 4, 2), sharding_x
+    )
+    grad_op, grad_out = jax.jit(
+        jax.grad(
+            lambda op, out: jnp.sum(run_ra2a(op, out, *meta_d) * weights),
+            argnums=(0, 1),
+        )
+    )(op_d, out_d)
+    grad_op_ref, grad_out_ref = jax.grad(
+        lambda op, out: jnp.sum(ref_ra2a(op, out) * weights), argnums=(0, 1)
+    )(operand, output)
+    np.testing.assert_allclose(grad_op, grad_op_ref, rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(grad_out, grad_out_ref, rtol=1e-6, atol=1e-6)
+
+    # Verify vmap (unbatched metadata) and jacrev.
+    batched_op = jax.device_put(
+        jnp.stack([operand, operand * 3.0], axis=0),
+        jax.sharding.NamedSharding(mesh, p(None, 'x', None, None)),
+    )
+    vmap_actual = jax.jit(
+        jax.vmap(
+            lambda op: run_ra2a(op, out_d, *meta_d),
+            in_axes=0,
+        )
+    )(batched_op)
+    vmap_expected = jax.vmap(lambda op: ref_ra2a(op, output))(
+        jnp.stack([operand, operand * 3.0], axis=0)
+    )
+    np.testing.assert_allclose(vmap_actual, vmap_expected, rtol=1e-6, atol=1e-6)
+
+    jac_actual = jax.jit(jax.jacrev(lambda op: run_ra2a(op, out_d, *meta_d)))(
+        op_d
+    )
+    jac_expected = jax.jacrev(lambda op: ref_ra2a(op, output))(operand)
+    np.testing.assert_allclose(jac_actual, jac_expected, rtol=1e-6, atol=1e-6)
+
+    if jax.default_backend() == 'cpu':
+      # Zero-row operand and indivisible slice count branches on CPU fallback.
+      empty_op = jax.device_put(jnp.zeros((2, 0, 2), jnp.float32), sharding_x)
+      zero_meta = jax.device_put(jnp.zeros((2, 2), jnp.int32), sharding_x)
+      empty_res = jax.jit(run_ra2a)(
+          empty_op, out_d, zero_meta, zero_meta, zero_meta, zero_meta
+      )
+      np.testing.assert_array_equal(empty_res, output)
+
+      bad_meta = jax.device_put(jnp.zeros((2, 3), jnp.int32), sharding_x)
+      with self.assertRaisesRegex(ValueError, 'must be divisible by axis_size'):
+        jax.jit(run_ra2a)(op_d, out_d, bad_meta, bad_meta, bad_meta, bad_meta)
+
+  @parameterized.named_parameters(
+      (
+          'pure_ep4_single_local_expert',
+          (4,),
+          ('expert',),
+          4,
+          2,
+          True,
+          True,
+          ('expert', None, None),
+          ('expert', None, None),
+          ('expert', None),
+          ('expert', None),
+          ('expert', None, None),
+      ),
+      (
+          'dp2_ep2_fsdp_ungated_unsharded_bias',
+          (2, 2),
+          ('data', 'expert'),
+          6,
+          2,
+          False,
+          True,
+          ('expert', 'data', None),
+          ('expert', None, 'data'),
+          None,
+          None,
+          (('data', 'expert'), None, None),
+      ),
+      (
+          'ep2_tp2_gated_bias',
+          (2, 2),
+          ('expert', 'model'),
+          4,
+          2,
+          True,
+          True,
+          ('expert', None, 'model'),
+          ('expert', 'model', None),
+          ('expert', 'model'),
+          ('expert', None),
+          ('expert', None, 'model'),
+      ),
+      (
+          'seq_parallel_compound_2d_ep',
+          (2, 2),
+          ('ep0', 'ep1'),
+          4,
+          2,
+          True,
+          False,
+          (('ep0', 'ep1'), None, None),
+          (('ep0', 'ep1'), None, None),
+          None,
+          None,
+          (None, ('ep0', 'ep1'), None),
+      ),
+  )
+  def test_mlp_ragged_all_to_all_sharding_parity(
+      self,
+      mesh_shape,
+      mesh_axes,
+      num_experts,
+      top_k,
+      gated,
+      use_bias,
+      dense1_kernel_sharding,
+      dense2_kernel_sharding,
+      dense1_bias_sharding,
+      dense2_bias_sharding,
+      activation_sharding,
+  ):
+    devices = jax.devices()[:4]
+    if len(devices) < 4:
+      self.skipTest('Requires at least 4 JAX devices.')
+
+    mesh = jax.sharding.Mesh(
+        jax.experimental.mesh_utils.create_device_mesh(
+            mesh_shape, devices=devices
+        ),
+        mesh_axes,
+    )
+    layer = moe.MixtureOfExpertsMLP.Config(
+        num_experts=num_experts,
+        hidden_features=8,
+        top_k=top_k,
+        features=6,
+        router=dense.Dense.Config(
+            num_experts, use_bias=use_bias, name='router'
+        ),
+        gated=gated,
+        feature_activation=None if gated else jax.nn.gelu,
+        gate_activation=jax.nn.silu if gated else None,
+        use_bias=use_bias,
+        renormalize_weights=True,
+        parallelism_strategy='ragged_all_to_all',
+        dense1_kernel_sharding=dense1_kernel_sharding,
+        dense2_kernel_sharding=dense2_kernel_sharding,
+        dense1_bias_sharding=dense1_bias_sharding,
+        dense2_bias_sharding=dense2_bias_sharding,
+        activation_sharding=activation_sharding,
+        name='moe_ep',
+    ).make()
+
+    x = test_utils.random_sequence(4, 8, 6, random_mask=True)
+    init_vars = layer.init(
+        jax.random.PRNGKey(2026),
+        x,
+        training=False,
+        method=layer.layer_with_emits,
+    )
+    bound_ref = layer.bind(init_vars)
+    self.assertTrue(bound_ref.supports_step)
+    self.assertEqual(bound_ref.receptive_field, (0, 0))
+    raw_params = flax.core.meta.unbox(init_vars['params'])
+
+    def loss_fn(p_tree, x_vals):
+      vars_boxed = {
+          'params': flax.core.meta.replace_boxed(init_vars['params'], p_tree)
+      }
+      seq = types.Sequence(x_vals, x.mask)
+      y, emits = layer.bind(vars_boxed).layer_with_emits(seq, training=False)
+      routing = emits['routing']
+      loss = (
+          jnp.sum(y.values**2)
+          + 0.1 * routing.load_balance_loss
+          + 0.01 * routing.z_loss
+      )
+      return loss, (y.values, y.mask, routing)
+
+    (loss_ref, (y_ref, mask_ref, routing_ref)), (grad_p_ref, grad_x_ref) = (
+        jax.value_and_grad(loss_fn, argnums=(0, 1), has_aux=True)(
+            raw_params, x.values
+        )
+    )
+
+    p = jax.sharding.PartitionSpec
+
+    def _put_param(meta_leaf, raw_leaf):
+      spec = (
+          meta_leaf.get_partition_spec()
+          if isinstance(meta_leaf, meta.Partitioned)
+          else p()
+      )
+      return jax.device_put(raw_leaf, jax.sharding.NamedSharding(mesh, spec))
+
+    sharded_params = jax.tree.map(
+        _put_param,
+        init_vars['params'],
+        raw_params,
+        is_leaf=lambda v: isinstance(v, meta.Partitioned),
+    )
+    x_spec = p(activation_sharding[0], activation_sharding[1], None)
+    m_spec = p(activation_sharding[0], activation_sharding[1])
+    sharded_x_vals = jax.device_put(
+        x.values, jax.sharding.NamedSharding(mesh, x_spec)
+    )
+    sharded_mask = jax.device_put(
+        x.mask, jax.sharding.NamedSharding(mesh, m_spec)
+    )
+
+    jac_ref = None
+    vmap_ref = None
+    vmap_x_raw = jnp.stack([x.values, x.values * 0.5], axis=0)
+    if mesh_axes == ('expert', 'model'):
+      jac_ref = jax.jacrev(lambda xv: loss_fn(raw_params, xv)[1][0])(x.values)
+      vmap_ref = jax.vmap(lambda xv: loss_fn(raw_params, xv)[1][0])(vmap_x_raw)
+
+    with sharding_lib.use_mesh(mesh):
+      jitted_fn = jax.jit(
+          jax.value_and_grad(loss_fn, argnums=(0, 1), has_aux=True)
+      )
+      (
+          (loss_sharded, (y_sharded, mask_sharded, routing_sharded)),
+          (grad_p_sharded, grad_x_sharded),
+      ) = jitted_fn(sharded_params, sharded_x_vals)
+
+      if mesh_axes == ('expert', 'model'):
+        assert vmap_ref is not None and jac_ref is not None
+        # Verify init inside active mesh, vmap, jacrev, step_by_step_static,
+        # T=0 physical empty sequence, and all-masked NaN sequence.
+        sharded_key = jax.device_put(
+            jax.random.PRNGKey(2026), jax.sharding.NamedSharding(mesh, p())
+        )
+        mesh_init_params = jax.jit(
+            lambda k, xv, xm: flax.core.meta.unbox(
+                layer.init(k, types.Sequence(xv, xm), training=False)['params']
+            )
+        )(sharded_key, sharded_x_vals, sharded_mask)
+        chex.assert_trees_all_close(
+            mesh_init_params,
+            raw_params,
+            rtol=1e-5,
+            atol=1e-5,
+        )
+
+        sharded_vmap_x = jax.device_put(
+            vmap_x_raw,
+            jax.sharding.NamedSharding(mesh, p(None, 'expert', None, None)),
+        )
+        vmap_sharded = jax.jit(
+            jax.vmap(lambda xv: loss_fn(sharded_params, xv)[1][0])
+        )(sharded_vmap_x)
+        np.testing.assert_allclose(vmap_sharded, vmap_ref, rtol=1e-5, atol=1e-5)
+
+        jac_sharded = jax.jit(
+            jax.jacrev(lambda xv: loss_fn(sharded_params, xv)[1][0])
+        )(sharded_x_vals)
+        np.testing.assert_allclose(jac_sharded, jac_ref, rtol=1e-4, atol=1e-4)
+
+        @jax.jit
+        def _step_sharded(p_tree, xv, xm):
+          bound = layer.bind({
+              'params': flax.core.meta.replace_boxed(
+                  init_vars['params'], p_tree
+              )
+          })
+          y_step, _, emits_step = utils.step_by_step_static(
+              bound, types.Sequence(xv, xm), training=False
+          )
+          return y_step.values, emits_step['routing'].dispatched_mask
+
+        y_step_sharded, disp_step = _step_sharded(
+            sharded_params, sharded_x_vals, sharded_mask
+        )
+        np.testing.assert_allclose(y_step_sharded, y_ref, rtol=1e-5, atol=1e-5)
+        np.testing.assert_array_equal(disp_step, routing_ref.dispatched_mask)
+
+        # Physical zero-length sequence (T == 0) on active EP+TP mesh.
+        empty_xv = jax.device_put(
+            jnp.zeros((4, 0, 6), jnp.float32),
+            jax.sharding.NamedSharding(mesh, x_spec),
+        )
+        empty_xm = jax.device_put(
+            jnp.zeros((4, 0), jnp.bool_),
+            jax.sharding.NamedSharding(mesh, m_spec),
+        )
+        y_empty, emits_empty = jax.jit(
+            lambda p_tree, xv, xm: layer.bind({
+                'params': flax.core.meta.replace_boxed(
+                    init_vars['params'], p_tree
+                )
+            }).layer_with_emits(types.Sequence(xv, xm), training=False)
+        )(sharded_params, empty_xv, empty_xm)
+        self.assertEqual(y_empty.shape, (4, 0, 6))
+        self.assertEqual(
+            emits_empty['routing'].dispatched_mask.shape, (4, 0, 2)
+        )
+
+        # All-masked sequence with unmasked NaNs on active EP+TP mesh.
+        nan_xv = jax.device_put(
+            jnp.full((4, 4, 6), jnp.nan, jnp.float32),
+            jax.sharding.NamedSharding(mesh, x_spec),
+        )
+        zero_xm = jax.device_put(
+            jnp.zeros((4, 4), jnp.bool_),
+            jax.sharding.NamedSharding(mesh, m_spec),
+        )
+        y_nan = jax.jit(
+            lambda p_tree, xv, xm: layer.bind({
+                'params': flax.core.meta.replace_boxed(
+                    init_vars['params'], p_tree
+                )
+            }).layer(types.Sequence(xv, xm), training=False)
+        )(sharded_params, nan_xv, zero_xm)
+        np.testing.assert_array_equal(y_nan.values, jnp.zeros((4, 4, 6)))
+
+    np.testing.assert_allclose(loss_sharded, loss_ref, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(y_sharded, y_ref, rtol=1e-5, atol=1e-5)
+    np.testing.assert_array_equal(mask_sharded, mask_ref)
+    np.testing.assert_array_equal(
+        routing_sharded.dispatched_mask, routing_ref.dispatched_mask
+    )
+    self.assertEqual(float(routing_sharded.dropped_token_fraction), 0.0)
+    np.testing.assert_allclose(grad_x_sharded, grad_x_ref, rtol=1e-5, atol=1e-5)
+    chex.assert_trees_all_close(
+        grad_p_sharded, grad_p_ref, rtol=1e-5, atol=1e-5
+    )
+
+  def test_mlp_ragged_all_to_all_native_hlo_lowering(self):
+    devices = jax.devices()[:4]
+    if len(devices) < 4:
+      self.skipTest('Requires at least 4 JAX devices.')
+
+    mesh = jax.sharding.Mesh(
+        jax.experimental.mesh_utils.create_device_mesh((2, 2), devices=devices),
+        ('expert', 'model'),
+    )
+    layer = moe.MixtureOfExpertsMLP.Config(
+        num_experts=6,
+        hidden_features=8,
+        top_k=2,
+        features=6,
+        router=dense.Dense.Config(6, use_bias=False, name='router'),
+        gated=True,
+        use_bias=True,
+        parallelism_strategy='ragged_all_to_all',
+        dense1_kernel_sharding=('expert', None, 'model'),
+        dense2_kernel_sharding=('expert', 'model', None),
+        dense1_bias_sharding=('expert', 'model'),
+        dense2_bias_sharding=('expert', None),
+        activation_sharding=('expert', None, 'model'),
+        name='moe_hlo',
+    ).make()
+
+    x = test_utils.random_sequence(4, 3, 6)
+    init_vars = layer.init(jax.random.PRNGKey(11), x, training=False)
+    raw_params = flax.core.meta.unbox(init_vars['params'])
+    p = jax.sharding.PartitionSpec
+
+    sharded_params = jax.tree.map(
+        lambda m, r: jax.device_put(
+            r,
+            jax.sharding.NamedSharding(
+                mesh,
+                m.get_partition_spec()
+                if isinstance(m, meta.Partitioned)
+                else p(),
+            ),
+        ),
+        init_vars['params'],
+        raw_params,
+        is_leaf=lambda v: isinstance(v, meta.Partitioned),
+    )
+    sharded_x = jax.device_put(
+        x.values, jax.sharding.NamedSharding(mesh, p('expert', None, None))
+    )
+    sharded_vmap_x = jax.device_put(
+        jnp.stack([x.values, x.values], axis=0),
+        jax.sharding.NamedSharding(mesh, p(None, 'expert', None, None)),
+    )
+
+    def fwd_only(p_tree, xv):
+      vars_boxed = {
+          'params': flax.core.meta.replace_boxed(init_vars['params'], p_tree)
+      }
+      return (
+          layer.bind(vars_boxed)
+          .layer(types.Sequence(xv, x.mask), training=False)
+          .values
+      )
+
+    with (
+        sharding_lib.use_mesh(mesh),
+        mock.patch.object(moe, '_FORCE_NATIVE_RAGGED_ALL_TO_ALL', True),
+    ):
+      fwd_hlo = jax.jit(fwd_only).lower(sharded_params, sharded_x).as_text()
+      self.assertEqual(
+          fwd_hlo.count('stablehlo.custom_call @ragged_all_to_all'), 2
+      )
+      self.assertIn(
+          'replica_groups = dense<[[0, 2], [1, 3]]> : tensor<2x2xi64>', fwd_hlo
+      )
+      # Local expert kernels inside `sdy.manual_computation` have leading size
+      # `num_experts // EP == 3` and are NOT all-gathered along `'expert'`.
+      self.assertIn('tensor<3x6x16xf32>', fwd_hlo)
+      self.assertIn('tensor<3x8x6xf32>', fwd_hlo)
+      self.assertNotIn('stablehlo.all_gather', fwd_hlo)
+      # Intermediate hidden activations are constrained along `'model'`.
+      self.assertRegex(
+          fwd_hlo, r'(sdy\.sharding_constraint|@Sharding).*tensor<24x8xf32>'
+      )
+
+      bwd_hlo = (
+          jax.jit(
+              jax.value_and_grad(
+                  lambda p_tree, xv: jnp.sum(fwd_only(p_tree, xv) ** 2),
+                  argnums=(0, 1),
+              )
+          )
+          .lower(sharded_params, sharded_x)
+          .as_text()
+      )
+      self.assertEqual(
+          bwd_hlo.count('stablehlo.custom_call @ragged_all_to_all'), 4
+      )
+
+      # Verify native `ragged_all_to_all` batching rule lowers cleanly under
+      # both `vmap` and `jacrev`.
+      vmap_hlo = (
+          jax.jit(jax.vmap(lambda xv: fwd_only(sharded_params, xv)))
+          .lower(sharded_vmap_x)
+          .as_text()
+      )
+      self.assertIn('stablehlo.custom_call @ragged_all_to_all', vmap_hlo)
+
+      jac_hlo = (
+          jax.jit(jax.jacrev(lambda xv: fwd_only(sharded_params, xv)))
+          .lower(sharded_x)
+          .as_text()
+      )
+      self.assertIn('stablehlo.custom_call @ragged_all_to_all', jac_hlo)
+
+    # Verify AOT cross-lowering from CPU to `'tpu'` (without
+    # `_FORCE_NATIVE_RAGGED_ALL_TO_ALL`) dispatches to native
+    # `@ragged_all_to_all` via `jax.lax.platform_dependent` in both forward and
+    # backward without baking in the CPU fallback or scan residuals.
+    with sharding_lib.use_mesh(mesh):
+      aot_tpu_fwd_hlo = (
+          jax.jit(fwd_only)
+          .trace(sharded_params, sharded_x)
+          .lower(lowering_platforms=('tpu',))
+          .as_text()
+      )
+      self.assertEqual(
+          aot_tpu_fwd_hlo.count('stablehlo.custom_call @ragged_all_to_all'), 2
+      )
+      self.assertNotIn('stablehlo.all_gather', aot_tpu_fwd_hlo)
+
+      aot_tpu_bwd_hlo = (
+          jax.jit(
+              jax.value_and_grad(
+                  lambda p_tree, xv: jnp.sum(fwd_only(p_tree, xv) ** 2),
+                  argnums=(0, 1),
+              )
+          )
+          .trace(sharded_params, sharded_x)
+          .lower(lowering_platforms=('tpu',))
+          .as_text()
+      )
+      self.assertEqual(
+          aot_tpu_bwd_hlo.count('stablehlo.custom_call @ragged_all_to_all'), 4
+      )
+      self.assertNotIn('stablehlo.all_gather', aot_tpu_bwd_hlo)
+
+  def test_mlp_ep_capacity_factor_overflow_and_metrics(self):
+    devices = jax.devices()[:4]
+    if len(devices) < 4:
+      self.skipTest('Requires at least 4 JAX devices.')
+
+    # Router bias strongly favors Expert 0 (`[100.0, -100.0, -100.0, -100.0]`)
+    # so every valid token across all shards selects Expert 0 on EP shard 0.
+    router_config = dense.Dense.Config(
+        4,
+        kernel_init=flax.linen.initializers.zeros_init(),
+        bias_init=lambda _k, _s, dtype=jnp.float32: jnp.array(
+            [100.0, -100.0, -100.0, -100.0], dtype=dtype
+        ),
+        use_bias=True,
+        name='skewed_router',
+    )
+    dropless_layer = moe.MixtureOfExpertsMLP.Config(
+        num_experts=4,
+        hidden_features=8,
+        top_k=1,
+        features=6,
+        router=router_config,
+        renormalize_weights=True,
+        parallelism_strategy='ragged_all_to_all',
+        dense1_kernel_sharding=('expert', None, None),
+        dense2_kernel_sharding=('expert', None, None),
+        activation_sharding=('expert', None, None),
+        ep_capacity_factor=None,
+        name='moe_dropless',
+    ).make()
+    capped_layer = moe.MixtureOfExpertsMLP.Config(
+        num_experts=4,
+        hidden_features=8,
+        top_k=1,
+        features=6,
+        router=router_config,
+        renormalize_weights=True,
+        parallelism_strategy='ragged_all_to_all',
+        dense1_kernel_sharding=('expert', None, None),
+        dense2_kernel_sharding=('expert', None, None),
+        activation_sharding=('expert', None, None),
+        ep_capacity_factor=0.5,
+        name='moe_capped',
+    ).make()
+
+    # B=4, T=3 (12 valid tokens total).
+    x = test_utils.random_sequence(
+        4, 3, 6, random_mask=False, random_lengths=False
+    )
+    init_vars = capped_layer.init(jax.random.PRNGKey(99), x, training=False)
+    raw_params = flax.core.meta.unbox(init_vars['params'])
+
+    bound_capped_unsharded = capped_layer.bind(init_vars)
+    self.assertFalse(bound_capped_unsharded.supports_step)
+    self.assertEqual(
+        bound_capped_unsharded.receptive_field, (-math.inf, math.inf)
+    )
+    st = bound_capped_unsharded.get_initial_state(
+        4, x.channel_spec, training=False
+    )
+    with self.assertRaisesRegex(ValueError, 'does not support step'):
+      bound_capped_unsharded.step(x[:, :1], st, training=False)
+
+    # 1. Single-device (no mesh, EP=1): num_pairs=12, ep_capacity_factor=0.5 ->
+    # recv_buffer_size = 6; first 6 tokens dispatched, last 6 tokens dropped.
+    y_ref_dropless = dropless_layer.bind(init_vars).layer(x, training=False)
+    y_single_cap, emits_single_cap = bound_capped_unsharded.layer_with_emits(
+        x, training=False
+    )
+    routing_single = emits_single_cap['routing']
+    self.assertEqual(int(jnp.sum(routing_single.dispatched_mask)), 6)
+    self.assertAlmostEqual(
+        float(routing_single.dropped_token_fraction), 0.5, places=6
+    )
+    np.testing.assert_allclose(
+        y_single_cap.values.reshape(12, 6)[:6],
+        y_ref_dropless.values.reshape(12, 6)[:6],
+        rtol=1e-5,
+        atol=1e-5,
+    )
+    np.testing.assert_array_equal(
+        y_single_cap.values.reshape(12, 6)[6:],
+        jnp.zeros((6, 6), dtype=jnp.float32),
+    )
+
+    # 2. Multi-device EP=2 mesh: B_local=2, T=3 -> num_pairs=6 per shard,
+    # recv_buffer_size = ceil(0.5 * 6) = 3 on EP shard 0. All 12 tokens target
+    # Expert 0 on EP shard 0; shard 0 prioritizes its own first 3 local tokens,
+    # dropping its remaining 3 tokens and all 6 tokens from shard 1 (9 / 12 =
+    # 0.75 dropped).
+    mesh = jax.sharding.Mesh(
+        jax.experimental.mesh_utils.create_device_mesh(
+            (2,), devices=devices[:2]
+        ),
+        ('expert',),
+    )
+    p = jax.sharding.PartitionSpec
+    sharded_params = jax.tree.map(
+        lambda m, r: jax.device_put(
+            r,
+            jax.sharding.NamedSharding(
+                mesh,
+                m.get_partition_spec()
+                if isinstance(m, meta.Partitioned)
+                else p(),
+            ),
+        ),
+        init_vars['params'],
+        raw_params,
+        is_leaf=lambda v: isinstance(v, meta.Partitioned),
+    )
+    sharded_x_vals = jax.device_put(
+        x.values, jax.sharding.NamedSharding(mesh, p('expert', None, None))
+    )
+
+    def capped_loss(p_tree, xv):
+      vars_boxed = {
+          'params': flax.core.meta.replace_boxed(init_vars['params'], p_tree)
+      }
+      y, emits = capped_layer.bind(vars_boxed).layer_with_emits(
+          types.Sequence(xv, x.mask), training=False
+      )
+      return jnp.sum(y.values**2), (y.values, emits['routing'])
+
+    with sharding_lib.use_mesh(mesh):
+      (_, (y_ep_cap, routing_ep)), (grad_p_ep, grad_x_ep) = jax.jit(
+          jax.value_and_grad(capped_loss, argnums=(0, 1), has_aux=True)
+      )(sharded_params, sharded_x_vals)
+
+    expected_disp = np.zeros((4, 3, 1), dtype=bool)
+    expected_disp[0, :, 0] = True  # First 3 tokens of shard 0 (B=0, T=0..2).
+    np.testing.assert_array_equal(routing_ep.dispatched_mask, expected_disp)
+    self.assertAlmostEqual(
+        float(routing_ep.dropped_token_fraction), 0.75, places=6
+    )
+    np.testing.assert_allclose(
+        y_ep_cap[0], y_ref_dropless.values[0], rtol=1e-5, atol=1e-5
+    )
+    np.testing.assert_array_equal(y_ep_cap[1:], np.zeros((3, 3, 6)))
+    self.assertTrue(bool(jnp.any(grad_x_ep[0] != 0.0)))
+    np.testing.assert_array_equal(grad_x_ep[1:], np.zeros((3, 3, 6)))
+    for leaf in jax.tree.leaves(grad_p_ep):
+      self.assertTrue(bool(jnp.all(jnp.isfinite(leaf))))
 
 
 if __name__ == '__main__':
