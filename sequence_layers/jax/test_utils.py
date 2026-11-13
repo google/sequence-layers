@@ -529,7 +529,7 @@ def _gradient_receptive_field(
       fn, x_fn=lambda x_: types.Sequence(x_, x.mask), y_fn=jnp.real
   )
   jac_fn_imag_y = functools.partial(
-      fn, x_fn=lambda x_: types.Sequence(x_, x.mask), y_fn=jnp.real
+      fn, x_fn=lambda x_: types.Sequence(x_, x.mask), y_fn=jnp.imag
   )
   jac_fn_real_x_real_y = functools.partial(fn, x_fn=x_real_fn, y_fn=jnp.real)
   jac_fn_imag_x_real_y = functools.partial(fn, x_fn=x_imag_fn, y_fn=jnp.real)
@@ -919,6 +919,11 @@ class SequenceLayerTest(
       grad_rtol = rtol
     if grad_atol is None:
       grad_atol = atol
+    if stream_constants_list is not None and not stream_constants:
+      raise ValueError(
+          'stream_constants must be True when stream_constants_list is'
+          ' provided.'
+      )
 
     self.verify_masked(x)
 
@@ -1029,9 +1034,18 @@ class SequenceLayerTest(
     def _pad(x: types.Sequence, pad_back: int) -> types.Sequence:
       """Pad pad_back steps and masks with padding_invariance_pad_value."""
       pad_val = padding_invariance_pad_value
-      if jnp.issubdtype(x.dtype, jnp.integer) and jnp.isnan(pad_val):
+      if not jnp.issubdtype(x.dtype, jnp.inexact) and jnp.isnan(pad_val):
         pad_val = 0
       return x.pad_time(0, pad_back, valid=False).mask_invalid(pad_val)
+
+    def _invalidate(x: types.Sequence) -> types.Sequence:
+      """Replaces a step constant Sequence with invalid padded garbage."""
+      pad_val = padding_invariance_pad_value
+      if not jnp.issubdtype(x.dtype, jnp.inexact) and jnp.isnan(pad_val):
+        pad_val = 0
+      return types.Sequence(x.values, jnp.zeros_like(x.mask)).mask_invalid(
+          pad_val
+      )
 
     x_padded, constants_padded, stream_constants_padded_list = (
         x,
@@ -1049,11 +1063,15 @@ class SequenceLayerTest(
             )
             for k, v in constants.items()
         }
-      if pad_constants and stream_constants_list is not None:
-        stream_constants_padded_list = (
-            list(stream_constants_list)
-            + stream_constants_list[:-1] * pad_amount
+      if pad_constants and stream_constants_list:
+        padded_step_constants = jax.tree.map(
+            lambda v: (_invalidate(v) if isinstance(v, types.Sequence) else v),
+            stream_constants_list[-1],
+            is_leaf=lambda v: isinstance(v, types.Sequence),
         )
+        stream_constants_padded_list = list(stream_constants_list) + [
+            padded_step_constants
+        ] * (pad_amount // l.block_size)
       y_layer_padded = layer_fn(l, x_padded, constants_padded)
       self.assertSequencesClose(y_layer, y_layer_padded, rtol=rtol, atol=atol)
 
