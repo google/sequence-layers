@@ -1555,12 +1555,6 @@ class MixtureOfExpertsMLPTest(test_utils.SequenceLayerTest):
     ).make()
 
     if gated:
-      # Both GatedUnit and MixtureOfExpertsMLP order channels as (feature, gate)
-      # -> feature_act(feature) * gate_act(gate), but GatedUnit splits
-      # contiguous halves whereas MixtureOfExpertsMLP interleaves
-      # [..., hidden, 2].
-      # TODO(b/582928587): Pass interleave=True to GatedUnit.Config and remove
-      # the weight and gradient de-interleaving below.
       expert_config = combinators.Serial.Config(
           [
               dense.Dense.Config(
@@ -1572,6 +1566,7 @@ class MixtureOfExpertsMLPTest(test_utils.SequenceLayerTest):
               simple.GatedUnit.Config(
                   feature_activation=feature_activation,
                   gate_activation=gate_activation,
+                  interleave=True,
               ),
               dense.Dense.Config(
                   out_dim, use_bias=True, bias_init=bias_init, name='dense2'
@@ -1611,24 +1606,10 @@ class MixtureOfExpertsMLPTest(test_utils.SequenceLayerTest):
     mlp_params = flax.core.meta.unbox(mlp_vars['params'])
 
     gen_init_vars = gen_moe.init(key, x, training=False)
-    if gated:
-      # TODO(b/582928587): Pass mlp_params['dense1'] directly once GatedUnit
-      # supports interleave=True.
-      kf_kg = mlp_params['dense1']['kernel'].reshape(
-          num_experts, in_dim, hidden_dim, 2
-      )
-      bf_bg = mlp_params['dense1']['bias'].reshape(num_experts, hidden_dim, 2)
-      dense1_params = {
-          'kernel': jnp.concatenate([kf_kg[..., 0], kf_kg[..., 1]], axis=-1),
-          'bias': jnp.concatenate([bf_bg[..., 0], bf_bg[..., 1]], axis=-1),
-      }
-    else:
-      dense1_params = mlp_params['dense1']
-
     raw_gen_params = {
         'router': mlp_params['router'],
         'expert': {
-            'dense1': dense1_params,
+            'dense1': mlp_params['dense1'],
             'dense2': mlp_params['dense2'],
         },
     }
@@ -1663,40 +1644,18 @@ class MixtureOfExpertsMLPTest(test_utils.SequenceLayerTest):
     np.testing.assert_allclose(m_loss, g_loss, rtol=1e-5, atol=1e-5)
     self.assertSequencesClose(m_y, g_y, rtol=1e-5, atol=1e-5)
     np.testing.assert_allclose(m_x_grad, g_x_grad, rtol=1e-5, atol=1e-5)
-    if gated:
-      # TODO(b/582928587): Compare dense1 gradients directly once GatedUnit
-      # supports interleave=True.
-      g_feature_k, g_gate_k = jnp.split(
-          g_p_grad['expert']['dense1']['kernel'], 2, axis=-1
-      )
-      expected_k1 = jnp.stack([g_feature_k, g_gate_k], axis=-1).reshape(
-          num_experts, in_dim, 2 * hidden_dim
-      )
-      g_feature_b, g_gate_b = jnp.split(
-          g_p_grad['expert']['dense1']['bias'], 2, axis=-1
-      )
-      expected_b1 = jnp.stack([g_feature_b, g_gate_b], axis=-1).reshape(
-          num_experts, 2 * hidden_dim
-      )
-      np.testing.assert_allclose(
-          m_p_grad['dense1']['kernel'], expected_k1, rtol=1e-5, atol=1e-5
-      )
-      np.testing.assert_allclose(
-          m_p_grad['dense1']['bias'], expected_b1, rtol=1e-5, atol=1e-5
-      )
-    else:
-      np.testing.assert_allclose(
-          m_p_grad['dense1']['kernel'],
-          g_p_grad['expert']['dense1']['kernel'],
-          rtol=1e-5,
-          atol=1e-5,
-      )
-      np.testing.assert_allclose(
-          m_p_grad['dense1']['bias'],
-          g_p_grad['expert']['dense1']['bias'],
-          rtol=1e-5,
-          atol=1e-5,
-      )
+    np.testing.assert_allclose(
+        m_p_grad['dense1']['kernel'],
+        g_p_grad['expert']['dense1']['kernel'],
+        rtol=1e-5,
+        atol=1e-5,
+    )
+    np.testing.assert_allclose(
+        m_p_grad['dense1']['bias'],
+        g_p_grad['expert']['dense1']['bias'],
+        rtol=1e-5,
+        atol=1e-5,
+    )
     np.testing.assert_allclose(
         m_p_grad['dense2']['kernel'],
         g_p_grad['expert']['dense2']['kernel'],
