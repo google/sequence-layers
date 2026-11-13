@@ -1117,7 +1117,7 @@ class ZeroLengthSequenceTest(test_utils.SequenceLayerTest):
         x_zero,
         training=True,
         mutable=list(variables.keys()),
-        rngs={'params': key, 'dropout': key, 'random': key},
+        rngs={'dropout': key, 'random': key},
         method=l_module.layer,
     )
     y_zero = y_zero.mask_invalid()
@@ -1139,7 +1139,7 @@ class ZeroLengthSequenceTest(test_utils.SequenceLayerTest):
           seq,
           training=True,
           mutable=[k for k in variables if k != 'params'],
-          rngs={'params': key, 'dropout': key, 'random': key},
+          rngs={'dropout': key, 'random': key},
           method=l_module.layer,
       )
       return jnp.sum(out.mask_invalid().values)
@@ -1158,7 +1158,7 @@ class ZeroLengthSequenceTest(test_utils.SequenceLayerTest):
         x_empty,
         training=True,
         mutable=list(variables.keys()),
-        rngs={'params': key, 'dropout': key, 'random': key},
+        rngs={'dropout': key, 'random': key},
         method=l_module.layer,
     )
     y_empty = y_empty.mask_invalid()

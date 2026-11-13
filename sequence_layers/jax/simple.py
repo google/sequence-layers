@@ -2637,12 +2637,20 @@ class Dropout(types.PreservesType, types.StatelessPointwise):
     return x.apply_values_masked(self.apply_dropout, training=training)
 
 
-class AddNoise(types.PreservesType, types.StatelessPointwise):
+class AddNoise(types.PreservesType, types.PreservesShape, types.SequenceLayer):
   """Adds noise to inputs from a specified distribution.
 
   The noise distribution is specified by the NoiseSampler interface, and
   Uniform, Normal, and TruncatedNormal samplers are provided due to their common
   use.
+
+  In layer-wise execution, noise is sampled in a single batch from the
+  configured Flax RNG collection. In step-wise execution, get_initial_state
+  splits a per-example PRNG key into the layer state (stored as uint32 key data
+  with leading batch dimension) and step evolves that state on each non-empty
+  step, so consecutive steps draw independent noise without requiring new Flax
+  RNGs on each step. When training_only is True and training is False, state is
+  empty and both layer and step return the input unchanged.
   """
 
   class NoiseSampler(dataclass_repr.DataclassReprMixin, metaclass=abc.ABCMeta):
@@ -2695,12 +2703,17 @@ class AddNoise(types.PreservesType, types.StatelessPointwise):
 
   @dataclasses.dataclass(frozen=True)
   class Config(types.SequenceLayerConfig):
+    """Configuration for AddNoise."""
+
     # A NoiseSampler that is used to generate the noise to add.
     sampler: 'AddNoise.NoiseSampler'
     # If true, only apply noise in training.
     training_only: bool
-    # Flax RNG collection to use.
-    rng_collection: str = 'params'
+    # Flax RNG collection used to sample noise. Any caller-bound RNG collection
+    # name works (e.g. 'random'); defaults to 'dropout' as the standard Flax and
+    # SequenceLayers runtime stochastic stream (reserving 'params' for weight
+    # initialization, which Repeat/nn.scan keeps unsplit across steps).
+    rng_collection: str = 'dropout'
     # An optional name for the layer.
     name: str | None = None
 
@@ -2709,6 +2722,27 @@ class AddNoise(types.PreservesType, types.StatelessPointwise):
 
   config: Config
 
+  @property
+  @override
+  def receptive_field_per_step(self) -> dict[int, types.ReceptiveField]:
+    return {0: (0, 0)}
+
+  @override
+  def get_initial_state(
+      self,
+      batch_size: int,
+      input_spec: types.ChannelSpec,
+      *,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> types.State:
+    del input_spec, constants
+    if self.config.training_only and not training:
+      return ()
+    rng = self.make_rng(self.config.rng_collection)
+    return jax.random.key_data(jax.random.split(rng, batch_size))
+
+  @override
   @nn.compact
   @types.check_layer
   def layer(
@@ -2718,11 +2752,46 @@ class AddNoise(types.PreservesType, types.StatelessPointwise):
       training: bool,
       constants: types.Constants | None = None,
   ) -> types.Sequence:
+    del constants
     if self.config.training_only and not training:
       return x
     rng = self.make_rng(self.config.rng_collection)
     noise = self.config.sampler.sample(types.ShapeDType(x.shape, x.dtype), rng)
     return x.apply_values(lambda v: v + noise)
+
+  @override
+  @types.check_step
+  def step(
+      self,
+      x: types.Sequence,
+      state: types.State,
+      *,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> tuple[types.Sequence, types.State]:
+    del constants
+    if self.config.training_only and not training:
+      return x, state
+    if (
+        not isinstance(state, types.ARRAY_LIKE_TYPES)
+        or state.ndim < 2
+        or state.shape[0] != x.shape[0]
+    ):
+      raise ValueError(
+          'Expected state to be a batched PRNG key data array with leading '
+          f'dimension {x.shape[0]}, got: {state}'
+      )
+    if x.shape[1] == 0:
+      return types.Sequence(x.values, x.mask), jnp.asarray(state)
+    per_example_spec = types.ShapeDType(x.shape[1:], x.dtype)
+
+    def _sample_one(key_data: jax.Array) -> tuple[jax.Array, jax.Array]:
+      next_key, step_key = jax.random.split(jax.random.wrap_key_data(key_data))
+      noise = self.config.sampler.sample(per_example_spec, step_key)
+      return jax.random.key_data(next_key), noise
+
+    state, noise = jax.vmap(_sample_one)(jnp.asarray(state))
+    return x.apply_values(lambda v: v + noise), state
 
 
 class Downsample1D(types.PreservesType, types.PreservesShape, types.Stateless):

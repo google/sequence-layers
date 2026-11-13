@@ -581,12 +581,27 @@ class AddNoiseTest(test_utils.SequenceLayerTest):
     # Sampler with zero stddev will add mean.
     sampler = simple.AddNoise.Normal(1.0, 0.0)
     l = simple.AddNoise.Config(sampler, training_only=True, name='noise').make()
+    self.assertEqual(l.config.rng_collection, 'dropout')
     l = self.init_and_bind_layer(key, l, x)
 
-    # Noise should be applied when training=True.
-    y = l.bind({}, rngs={l.config.rng_collection: key}).layer(x, training=True)
+    # Noise should be applied when training=True using the 'dropout' RNG stream.
+    with self.assertRaisesRegex(flax.errors.InvalidRngError, 'dropout'):
+      l.bind({}).layer(x, training=True)
+    y = l.bind({}, rngs={'dropout': key}).layer(x, training=True)
     y_expected = x.apply_values(lambda v: v + 1.0).mask_invalid()
     self.assertSequencesClose(y, y_expected)
+
+    # Verify 'dropout' is used rather than 'params' when both are provided.
+    stochastic = simple.AddNoise.Config(
+        simple.AddNoise.Normal(0.0, 1.0), training_only=True
+    ).make()
+    y_p1 = stochastic.bind(
+        {}, rngs={'params': jax.random.PRNGKey(1), 'dropout': key}
+    ).layer(x, training=True)
+    y_p2 = stochastic.bind(
+        {}, rngs={'params': jax.random.PRNGKey(2), 'dropout': key}
+    ).layer(x, training=True)
+    self.assertSequencesEqual(y_p1, y_p2)
 
     # Noise should not be applied when training=False.
     y = l.bind({}).layer(x, training=False)
@@ -600,17 +615,397 @@ class AddNoiseTest(test_utils.SequenceLayerTest):
     l = simple.AddNoise.Config(
         sampler, training_only=False, name='noise'
     ).make()
-    l = self.init_and_bind_layer(key, l, x)
+    self.assertEqual(l.config.rng_collection, 'dropout')
+    variables = l.init({'params': key, 'dropout': key}, x, training=False)
+    self.assertEmpty(variables)
 
     y_expected = x.apply_values(lambda v: v + 1.0).mask_invalid()
 
     # Noise should be applied when training=True.
-    y = l.bind({}, rngs={l.config.rng_collection: key}).layer(x, training=True)
+    y = l.bind(variables, rngs={'dropout': key}).layer(x, training=True)
     self.assertSequencesClose(y, y_expected)
 
     # Noise should also be applied when training=False.
-    y = l.bind({}, rngs={l.config.rng_collection: key}).layer(x, training=False)
+    y = l.bind(variables, rngs={'dropout': key}).layer(x, training=False)
     self.assertSequencesClose(y, y_expected)
+
+  @parameterized.parameters(
+      (simple.AddNoise.Uniform(-1.0, 1.0), 'dropout', 1, False, False, False),
+      (simple.AddNoise.Normal(0.0, 1.0), 'noise', 1, True, False, False),
+      (simple.AddNoise.Normal(0.0, 1.0), 'dropout', 3, False, True, True),
+      (
+          simple.AddNoise.TruncatedNormal(0.0, 1.0),
+          'noise',
+          3,
+          True,
+          False,
+          False,
+      ),
+  )
+  def test_noise_step_varies_across_steps_and_batch(
+      self,
+      sampler,
+      rng_collection,
+      step_size,
+      use_typed_key,
+      training_only,
+      training,
+  ):
+    base_key = jax.random.key(42) if use_typed_key else jax.random.PRNGKey(42)
+    init_key, state_key = jax.random.split(base_key)
+    batch_size, channels = 3, 4
+    # Constant input across all batch items and timesteps so any variation in
+    # outputs comes strictly from the sampled noise.
+    x_step = types.Sequence.from_values(
+        jnp.ones((batch_size, step_size, channels), dtype=jnp.float32)
+    )
+    l = simple.AddNoise.Config(
+        sampler=sampler,
+        training_only=training_only,
+        rng_collection=rng_collection,
+        name='noise',
+    ).make()
+    variables = l.init(
+        {'params': init_key, rng_collection: state_key},
+        x_step,
+        training=training,
+    )
+    with self.assertRaisesRegex(flax.errors.InvalidRngError, rng_collection):
+      l.bind(variables).get_initial_state(
+          batch_size, x_step.channel_spec, training=training
+      )
+    s0 = jnp.asarray(
+        l.bind(variables, rngs={rng_collection: state_key}).get_initial_state(
+            batch_size, x_step.channel_spec, training=training
+        )
+    )
+    self.assertEqual(s0.shape, (batch_size, 2))
+    self.assertEqual(s0.dtype, jnp.uint32)
+    # Initial per-example PRNG keys are distinct across batch elements.
+    self.assertNotAllEqual(s0[0], s0[1])
+    self.assertNotAllEqual(s0[1], s0[2])
+    self.assertNotAllEqual(s0[0], s0[2])
+
+    # Shape evaluation works with no RNGs bound.
+    y_spec, emit_spec = utils.get_step_with_emits_output_spec(
+        l.bind(variables), x_step, s0, training=training
+    )
+    self.assertEqual(y_spec.shape, x_step.shape)
+    self.assertEqual(emit_spec, ())
+
+    @jax.jit
+    def jit_step(variables, sequence, state):
+      # Deliberately bind no rngs to verify step relies solely on state.
+      y, next_state = l.bind(variables).step(sequence, state, training=training)
+      return y.mask_invalid(), jnp.asarray(next_state)
+
+    y0, s1 = jit_step(variables, x_step, s0)
+    y1, s2 = jit_step(variables, x_step, s1)
+    y2, s3 = jit_step(variables, x_step, s2)
+
+    # State advances on every step.
+    self.assertNotAllEqual(s0, s1)
+    self.assertNotAllEqual(s1, s2)
+    self.assertNotAllEqual(s2, s3)
+    self.assertNotAllEqual(s0, s2)
+
+    # Noise varies across consecutive steps.
+    self.assertSequencesNotEqual(y0, y1)
+    self.assertSequencesNotEqual(y1, y2)
+    self.assertSequencesNotEqual(y0, y2)
+
+    # Noise varies across batch elements within the same step.
+    self.assertSequencesNotEqual(y0[0:1], y0[1:2])
+    self.assertSequencesNotEqual(y0[1:2], y0[2:3])
+    self.assertSequencesNotEqual(y0[0:1], y0[2:3])
+
+    # Within a multi-frame step, noise also varies across frames.
+    if step_size > 1:
+      self.assertSequencesNotEqual(y0[:, 0:1], y0[:, 1:2])
+      self.assertSequencesNotEqual(y0[:, 1:2], y0[:, 2:3])
+      self.assertSequencesNotEqual(y0[:, 0:1], y0[:, 2:3])
+
+    # Physical zero-length step is a no-op on state and preserves future steps.
+    x_empty = x_step[:, :0]
+    y_empty, s1_after_empty = l.bind(variables).step(
+        x_empty, s1, training=training
+    )
+    self.assertIs(type(y_empty), types.Sequence)
+    self.assertEqual(y_empty.shape, (batch_size, 0, channels))
+    self.assertAllEqual(s1_after_empty, s1)
+    y1_after_empty, s2_after_empty = jit_step(
+        variables, x_step, jnp.asarray(s1_after_empty)
+    )
+    self.assertSequencesEqual(y1_after_empty, y1)
+    self.assertAllEqual(s2_after_empty, s2)
+
+    # Re-running from the same initial state is bit-exact deterministic.
+    y0_again, s1_again = jit_step(variables, x_step, s0)
+    self.assertSequencesEqual(y0, y0_again)
+    self.assertAllEqual(s1, s1_again)
+
+    # step_by_step_static and step_by_step_dynamic match and vary across steps
+    # using state alone without binding any RNG collections on step.
+    x_full = types.Sequence.from_values(
+        jnp.ones((batch_size, step_size * 3, channels), dtype=jnp.float32)
+    )
+    bound_no_rng = l.bind(variables)
+    y_static, s_static, _ = utils.step_by_step_static(
+        bound_no_rng,
+        x_full,
+        training=training,
+        initial_state=s0,
+        blocks_per_step=step_size,
+    )
+    y_dynamic, s_dynamic, _ = utils.step_by_step_dynamic(
+        bound_no_rng,
+        x_full,
+        training=training,
+        initial_state=s0,
+        blocks_per_step=step_size,
+    )
+    self.assertSequencesEqual(y_static, y_dynamic)
+    self.assertAllEqual(s_static, s_dynamic)
+    self.assertAllEqual(s_static, s3)
+    expected_y = types.Sequence.concatenate_sequences([y0, y1, y2])
+    self.assertSequencesEqual(y_static, expected_y)
+
+  def test_noise_step_training_only_inactive(self):
+    x = test_utils.random_sequence(3, 4, 5)
+    bound = (
+        simple.AddNoise.Config(
+            simple.AddNoise.Normal(0.0, 1.0),
+            training_only=True,
+            rng_collection='foo',
+            name='noise',
+        )
+        .make()
+        .bind({})
+    )
+    # Inactive mode does not read rng_collection and keeps empty state.
+    s0 = bound.get_initial_state(x.shape[0], x.channel_spec, training=False)
+    self.assertEqual(s0, ())
+    y, s1 = bound.step(x[:, :2], s0, training=False)
+    self.assertSequencesEqual(y, x[:, :2])
+    self.assertEqual(s1, ())
+
+  def test_noise_step_continuous_batching_and_contract(self):
+    key = jax.random.key(2026)
+    init_key, state1_key, state2_key = jax.random.split(key, 3)
+    batch_size, time, channels = 3, 8, (4, 2)
+    x1 = test_utils.random_sequence(
+        batch_size, time, *channels, low_length=4, high_length=time + 1
+    )
+    x2 = test_utils.random_sequence(
+        batch_size, time, *channels, low_length=4, high_length=time + 1
+    )
+    l = simple.AddNoise.Config(
+        sampler=simple.AddNoise.Normal(0.0, 1.0),
+        training_only=False,
+        rng_collection='noise',
+        name='noise',
+    ).make()
+    variables = l.init(
+        {'params': init_key, 'noise': state1_key}, x1, training=False
+    )
+
+    initial_state1 = jnp.asarray(
+        l.bind(variables, rngs={'noise': state1_key}).get_initial_state(
+            batch_size, x1.channel_spec, training=False
+        )
+    )
+    initial_state2 = jnp.asarray(
+        l.bind(variables, rngs={'noise': state2_key}).get_initial_state(
+            batch_size, x2.channel_spec, training=False
+        )
+    )
+
+    @jax.jit
+    def run_dynamic(variables, sequence, state):
+      bound = l.bind(variables)
+      y, next_state, _ = utils.step_by_step_dynamic(
+          bound, sequence, training=False, initial_state=state, with_emits=False
+      )
+      return y.mask_invalid(), jnp.asarray(next_state)
+
+    # 1. Per-item stepping matches batched stepping bit-for-bit.
+    y1_batched, final_state1 = run_dynamic(variables, x1, initial_state1)
+    y_items = []
+    state_items = []
+    for i in range(batch_size):
+      y_i, state_i = run_dynamic(
+          variables, x1[i : i + 1], initial_state1[i : i + 1]
+      )
+      y_items.append(y_i)
+      state_items.append(state_i)
+    y_from_items = types.Sequence(
+        jnp.concatenate([y_i.values for y_i in y_items], axis=0),
+        jnp.concatenate([y_i.mask for y_i in y_items], axis=0),
+    )
+    state_from_items = jnp.concatenate(state_items, axis=0)
+    self.assertSequencesEqual(y1_batched, y_from_items)
+    self.assertAllEqual(final_state1, state_from_items)
+
+    # 2. Garbage-padded batching invariance in step mode with non-zero noise.
+    x1_garbage = test_utils.pad_batch_axis_with_garbage(x1)
+    initial_state1_garbage = jnp.pad(
+        initial_state1, [(1, 1), (0, 0)], constant_values=jnp.uint32(0xFFFFFFFF)
+    )
+    y1_garbage, final_state1_garbage = run_dynamic(
+        variables, x1_garbage, initial_state1_garbage
+    )
+    self.assertSequencesEqual(
+        y1_batched,
+        test_utils.strip_batch_axis_of_garbage(y1_garbage),
+    )
+    self.assertAllEqual(
+        final_state1,
+        test_utils.strip_batch_axis_of_garbage(final_state1_garbage),
+    )
+
+    # 3. Continuous batching: step x1 partially, stitch x2 into the batch, and
+    # verify both trajectories match running x1 and x2 independently.
+    y2_batched, _ = run_dynamic(variables, x2, initial_state2)
+    split_point = 3
+    y1_part1, state1_part1 = run_dynamic(
+        variables, x1[:, :split_point], initial_state1
+    )
+    x1_rest = x1[:, split_point:].pad_time(0, split_point, valid=False)
+    x_stitched = types.Sequence(
+        jnp.concatenate([x1_rest.values, x2.values], axis=0),
+        jnp.concatenate([x1_rest.mask, x2.mask], axis=0),
+    )
+    state_stitched = jnp.concatenate([state1_part1, initial_state2], axis=0)
+    y_stitched, _ = run_dynamic(variables, x_stitched, state_stitched)
+    y1_continuous = types.Sequence.concatenate_sequences(
+        [y1_part1, y_stitched[:batch_size]]
+    )[:, :-split_point]
+    y2_continuous = y_stitched[batch_size:]
+    self.assertSequencesEqual(y1_batched, y1_continuous)
+    self.assertSequencesEqual(y2_batched, y2_continuous)
+
+    # 4. Step padding invariance with non-zero noise and NaN invalid frames.
+    x1_padded = x1.pad_time(0, 4, valid=False).mask_invalid(jnp.nan)
+    y1_padded, _ = run_dynamic(variables, x1_padded, initial_state1)
+    self.assertSequencesEqual(y1_batched, y1_padded)
+
+    # 5. Step gradients with non-zero stochastic noise match between static and
+    # dynamic stepping and do not leak through invalid timesteps.
+    def loss_static(x_values):
+      x_sequence = types.Sequence(x_values, x1.mask)
+      y, _, _ = utils.step_by_step_static(
+          l.bind(variables),
+          x_sequence,
+          training=True,
+          initial_state=initial_state1,
+          with_emits=False,
+      )
+      return jnp.sum(y.mask_invalid().values)
+
+    def loss_dynamic(x_values):
+      x_sequence = types.Sequence(x_values, x1.mask)
+      y, _, _ = utils.step_by_step_dynamic(
+          l.bind(variables),
+          x_sequence,
+          training=True,
+          initial_state=initial_state1,
+          with_emits=False,
+      )
+      return jnp.sum(y.mask_invalid().values)
+
+    value_static, x_grad_static = jax.value_and_grad(loss_static)(x1.values)
+    value_dynamic, x_grad_dynamic = jax.value_and_grad(loss_dynamic)(x1.values)
+    self.assertAllClose(value_static, value_dynamic, atol=1e-5, rtol=1e-5)
+    self.assertAllClose(x_grad_static, x_grad_dynamic, atol=1e-5, rtol=1e-5)
+    self.assertTrue(bool(jnp.all(jnp.isfinite(x_grad_static))))
+    self.assertAllEqual(
+        types.Sequence(x_grad_static, x1.mask).mask_invalid().values,
+        x_grad_static,
+    )
+
+    # 6. Full SequenceLayer contract with zero-stddev deterministic noise when
+    # active (both training_only=False and training_only=True with training).
+    contract_key = jax.random.PRNGKey(1234)
+    deterministic_always = (
+        simple.AddNoise.Config(
+            sampler=simple.AddNoise.Normal(0.25, 0.0),
+            training_only=False,
+        )
+        .make()
+        .bind({}, rngs={'dropout': contract_key})
+    )
+    y_contract = self.verify_contract(deterministic_always, x1, training=False)
+    self.assertSequencesClose(
+        y_contract, x1.apply_values(lambda v: v + 0.25).mask_invalid()
+    )
+
+    deterministic_train = (
+        simple.AddNoise.Config(
+            sampler=simple.AddNoise.Normal(0.25, 0.0),
+            training_only=True,
+        )
+        .make()
+        .bind({}, rngs={'dropout': contract_key})
+    )
+    y_train_contract = self.verify_contract(
+        deterministic_train, x1, training=True
+    )
+    self.assertSequencesClose(
+        y_train_contract, x1.apply_values(lambda v: v + 0.25).mask_invalid()
+    )
+
+  def test_noise_in_repeat_combinator(self):
+    key = jax.random.key(99)
+    init_key, state_key = jax.random.split(key)
+    batch_size, channels, num_repeats = 2, 4, 3
+    x_step = types.Sequence.from_values(
+        jnp.ones((batch_size, 1, channels), dtype=jnp.float32)
+    )
+    repeated = combinators.Repeat.Config(
+        simple.AddNoise.Config(
+            sampler=simple.AddNoise.Normal(0.0, 1.0),
+            training_only=False,
+            rng_collection='noise',
+        ),
+        num_repeats=num_repeats,
+    ).make()
+    variables = repeated.init(
+        {'params': init_key, 'noise': state_key}, x_step, training=False
+    )
+    s0 = jnp.asarray(
+        repeated.bind(variables, rngs={'noise': state_key}).get_initial_state(
+            batch_size, x_step.channel_spec, training=False
+        )
+    )
+    self.assertEqual(s0.shape, (batch_size, num_repeats, 2))
+    self.assertEqual(s0.dtype, jnp.uint32)
+    # Each repeat layer and batch item gets a distinct initial PRNG key.
+    self.assertNotAllEqual(s0[:, 0, :], s0[:, 1, :])
+    self.assertNotAllEqual(s0[:, 1, :], s0[:, 2, :])
+    self.assertNotAllEqual(s0[0], s0[1])
+
+    y0, s1 = repeated.bind(variables).step(x_step, s0, training=False)
+    y1, s2 = repeated.bind(variables).step(x_step, s1, training=False)
+    self.assertSequencesNotEqual(y0.mask_invalid(), y1.mask_invalid())
+    self.assertNotAllEqual(s0, s1)
+    self.assertNotAllEqual(s1, s2)
+
+  def test_noise_invalid_state(self):
+    x = test_utils.random_sequence(2, 4, 5)
+    layer = (
+        simple.AddNoise.Config(
+            simple.AddNoise.Normal(0.0, 1.0), training_only=False
+        )
+        .make()
+        .bind({})
+    )
+    for bad_state in (
+        (),
+        jnp.zeros((2,), dtype=jnp.uint32),
+        jnp.zeros((3, 2), dtype=jnp.uint32),
+    ):
+      with self.assertRaises(ValueError):
+        layer.step(x[:, :1], bad_state, training=False)
 
 
 class SliceTest(test_utils.SequenceLayerTest):
