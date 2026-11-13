@@ -3155,6 +3155,61 @@ class CheckpointGradientTest(test_utils.SequenceLayerTest):
         },
     )
 
+  def test_large_constant_init_lowered_in_avals(self):
+    key = jax.random.PRNGKey(0)
+    config = combinators.Serial.Config([
+        combinators.CheckpointGradient.Config(
+            dense.Dense.Config(
+                1024,
+                kernel_init=jax.nn.initializers.zeros,
+                name='zero_proj',
+            ),
+            share_scope=True,
+            name='block',
+        )
+    ])
+    x = test_utils.random_sequence(1, 2, 1024)
+    for method in ('layer', 'layer_with_emits'):
+      init_fn = jax.jit(
+          lambda seq, m=method: config.make().init(
+              key, seq, training=True, method=m
+          )
+      )
+      lowered = init_fn.lower(x)
+      self.assertLen(lowered.in_avals[0], 1)
+
+    variables = jax.jit(
+        lambda seq: config.make().init(key, seq, training=True, method='layer')
+    )(x)
+    self.assertIn('block', variables['params'])
+
+    def loss_fn(v):
+      out = config.make().apply(v, x, training=True, method='layer')
+      assert isinstance(out, types.Sequence)
+      return jnp.sum(out.values)
+
+    grads = jax.grad(loss_fn)(variables)
+    self.assertEqual(
+        flax.core.meta.unbox(grads['params']['block']['kernel']).shape,
+        (1024, 1024),
+    )
+
+    state = config.make().apply(
+        variables,
+        1,
+        x.channel_spec,
+        training=True,
+        method='get_initial_state',
+    )
+    for step_method in ('step', 'step_with_emits'):
+      step_init_fn = jax.jit(
+          lambda seq, st, m=step_method: config.make().init(
+              key, seq, st, training=True, method=m
+          )
+      )
+      step_lowered = step_init_fn.lower(x[:, :1], state)
+      self.assertLen(step_lowered.in_avals[0], 2)
+
 
 class ParallelChannelsTest(
     test_utils.SequenceLayerTest, parameterized.TestCase

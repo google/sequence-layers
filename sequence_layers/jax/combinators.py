@@ -2196,6 +2196,13 @@ class CheckpointGradient(WrapperMixin, types.Emitting):
       training: bool,
       constants: types.Constants | None = None,
   ) -> types.Sequence:
+    # Skip `nn.checkpoint` during parameter initialization: `init` is never
+    # differentiated, and tracing `jax.checkpoint` during `init` enables eager
+    # constant folding that hoists >1 MB constant-initialized weights (e.g.
+    # zeros_init) into `const_args`, breaking `Lowered.in_avals`.
+    if self.is_initializing():
+      return self.child_layer.layer(x, training=training, constants=constants)
+
     @functools.partial(
         nn.checkpoint,
         prevent_cse=self.config.prevent_cse,
@@ -2217,6 +2224,11 @@ class CheckpointGradient(WrapperMixin, types.Emitting):
       training: bool,
       constants: types.Constants | None = None,
   ) -> tuple[types.Sequence, types.Emits]:
+    if self.is_initializing():
+      return self.child_layer.layer_with_emits(
+          x, training=training, constants=constants
+      )
+
     @functools.partial(
         nn.checkpoint,
         prevent_cse=self.config.prevent_cse,
@@ -2241,6 +2253,11 @@ class CheckpointGradient(WrapperMixin, types.Emitting):
       training: bool,
       constants: types.Constants | None = None,
   ) -> tuple[types.Sequence, types.State]:
+    if self.is_initializing():
+      return self.child_layer.step(
+          x, state, training=training, constants=constants
+      )
+
     @functools.partial(
         nn.checkpoint,
         prevent_cse=self.config.prevent_cse,
@@ -2264,6 +2281,11 @@ class CheckpointGradient(WrapperMixin, types.Emitting):
       training: bool,
       constants: types.Constants | None = None,
   ) -> tuple[types.Sequence, types.State, types.Emits]:
+    if self.is_initializing():
+      return self.child_layer.step_with_emits(
+          x, state, training=training, constants=constants
+      )
+
     @functools.partial(
         nn.checkpoint,
         prevent_cse=self.config.prevent_cse,
