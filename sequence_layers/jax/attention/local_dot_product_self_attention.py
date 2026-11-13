@@ -603,7 +603,10 @@ class LocalDotProductSelfAttention(types.Emitting):
     if self.config.num_sink_embeddings > 0:
       # TODO(b/414834251): Maybe compute this before query network.
       sink_key_logits = jnp.einsum(
-          'BTNH,KNH->BNTK', x_queries.values, self._sink_key_embeddings
+          'BTNH,KNH->BNTK',
+          x_queries.values,
+          self._sink_key_embeddings,
+          precision=self.config.precision,
       )
     elif self.config.use_sink_scalars:
       sink_key_logits = jnp.tile(
@@ -750,7 +753,10 @@ class LocalDotProductSelfAttention(types.Emitting):
     if self.config.num_sink_embeddings > 0:
       # TODO(b/414834251): Maybe compute this before query network.
       sink_key_logits = jnp.einsum(
-          'BTNH,KNH->BNTK', queries.values, self._sink_key_embeddings
+          'BTNH,KNH->BNTK',
+          queries.values,
+          self._sink_key_embeddings,
+          precision=self.config.precision,
       )
     elif self.config.use_sink_scalars:
       sink_key_logits = jnp.tile(
@@ -774,7 +780,8 @@ class LocalDotProductSelfAttention(types.Emitting):
     context_vectors, probabilities = common.local_dot_product_attention(
         queries=queries.values,
         keys=keys.values,
-        keys_mask=keys.mask,
+        # The mask could differ based on key_network / value_network.
+        keys_mask=utils.combine_mask(keys.mask, values.mask),
         values=values.values,
         block_size=self.config.block_size,
         max_past_horizon=self.config.max_past_horizon,
@@ -795,9 +802,11 @@ class LocalDotProductSelfAttention(types.Emitting):
         sink_value_embeddings=self._sink_value_embeddings,
         experimental_accumulate_logits_in_float32=self.config.experimental_accumulate_logits_in_float32,
     )
-    emits = common.SelfAttentionEmits(types.Sequence(probabilities, x.mask))
+    emits = common.SelfAttentionEmits(
+        types.Sequence(probabilities, queries.mask)
+    )
 
     # Context vectors contain invalid data in padding regions.
-    context_vectors = types.Sequence(context_vectors, x.mask)
+    context_vectors = types.Sequence(context_vectors, queries.mask)
 
     return context_vectors, emits

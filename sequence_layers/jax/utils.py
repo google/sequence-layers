@@ -2397,7 +2397,9 @@ class PositionCounterState(struct.PyTreeNode):
           f' {mask.shape=}.'
       )
     if only_advance_for_valid:
-      return jnp.maximum(0, jnp.cumsum(mask.astype(dtype), axis=1) - 1)
+      return jnp.maximum(
+          0, jnp.cumsum(mask.astype(dtype), axis=1, dtype=dtype) - 1
+      )
     return jnp.arange(mask.shape[1], dtype=dtype)[jnp.newaxis, :]
 
   def advance(
@@ -2428,11 +2430,11 @@ class PositionCounterState(struct.PyTreeNode):
       if mask.shape[0] != batch_size:
         mask = jnp.broadcast_to(mask, (batch_size, mask.shape[1]))
       mask_int = mask.astype(dtype)
-      step_cumsum = jnp.cumsum(mask_int, axis=1)
+      step_cumsum = jnp.cumsum(mask_int, axis=1, dtype=dtype)
       positions = jnp.maximum(
           0, self.position[:, jnp.newaxis] + step_cumsum - 1
       )
-      next_position = self.position + jnp.sum(mask_int, axis=1)
+      next_position = self.position + jnp.sum(mask_int, axis=1, dtype=dtype)
       return positions, self.replace(position=next_position)
     return self.advance_steps(mask.shape[1])
 
@@ -2465,4 +2467,6 @@ class PositionCounterState(struct.PyTreeNode):
         self.position[:, jnp.newaxis]
         + jnp.arange(num_steps, dtype=dtype)[jnp.newaxis, :]
     )
-    return positions, self.replace(position=self.position + num_steps)
+    return positions, self.replace(
+        position=self.position + jnp.asarray(num_steps, dtype=dtype)
+    )

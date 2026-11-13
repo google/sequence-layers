@@ -2030,6 +2030,29 @@ class PositionCounterStateTest(test_utils.SequenceLayerTest):
     with self.assertRaisesRegex(ValueError, 'stacked states'):
       stacked.advance_steps(1)
 
+  @parameterized.parameters(False, True)
+  def test_preserves_int32_dtype_under_x64(self, only_advance_for_valid: bool):
+    with jax.enable_x64(True):
+      mask = jnp.array(
+          [[False, True, False, True], [True, False, True, False]],
+          dtype=jnp.bool_,
+      )
+      layer_pos = utils.PositionCounterState.layer_positions(
+          mask, only_advance_for_valid=only_advance_for_valid, dtype=jnp.int32
+      )
+      self.assertEqual(layer_pos.dtype, jnp.int32)
+
+      state = utils.PositionCounterState.initial(
+          batch_size=2,
+          only_advance_for_valid=only_advance_for_valid,
+          dtype=jnp.int32,
+      )
+      self.assertEqual(state.position.dtype, jnp.int32)
+      for start, end in ((0, 0), (0, 2), (2, 4)):
+        pos, state = state.advance(mask[:, start:end])
+        self.assertEqual(pos.dtype, jnp.int32)
+        self.assertEqual(state.position.dtype, jnp.int32)
+
 
 if __name__ == '__main__':
   test_utils.main()

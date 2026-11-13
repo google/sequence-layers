@@ -1205,7 +1205,6 @@ def multi_key_value_dot_product_attention(
       qk_dtype, values[0].dtype, dtype=compute_dtype
   )
   queries = _scale_query(queries.astype(q_dtype), per_dim_scale, query_scale)
-  keys = _scale_key(keys, per_dim_key_scale)
 
   queries = queries.astype(qk_dtype)
   grouped_queries = None
@@ -1219,7 +1218,7 @@ def multi_key_value_dot_product_attention(
   )
   logit_buffers = []
   for keys_i in keys:
-    keys_i = keys_i.astype(qk_dtype)
+    keys_i = _scale_key(keys_i.astype(qk_dtype), per_dim_key_scale)
     if grouped_queries is None:
       logits_i = jnp.einsum(
           'BiNH,BjNH->BNij',

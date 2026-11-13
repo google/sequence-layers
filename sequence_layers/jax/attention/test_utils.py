@@ -47,6 +47,10 @@ def assert_param_dtypes_inits_shapes(
     params['per_dim_scale'] = jnp.zeros(
         (config.units_per_head,), dtype=config.param_dtype
     )
+  if getattr(config, 'per_dim_key_scale', False):
+    params['per_dim_key_scale'] = jnp.zeros(
+        (config.units_per_head,), dtype=config.param_dtype
+    )
 
   if num_sink_embeddings > 0:
     params['sink_key_embeddings'] = jnp.zeros(

@@ -314,15 +314,17 @@ class DotProductAttentionHelperTest(test_utils.SequenceLayerTest):
 
   @parameterized.product(
       use_per_dim_scale=(False, True),
+      use_per_dim_key_scale=(False, True),
       zero_fully_masked=(True, False),
   )
   def test_multi_key_value_dot_product_attention(
       self,
       use_per_dim_scale: bool,
+      use_per_dim_key_scale: bool,
       zero_fully_masked: bool,
   ):
     batch, query_time, kv_time, num_heads, units_per_head = 3, 10, 12, 7, 11
-    k1, k2, k3, k4, k5 = jax.random.split(jax.random.PRNGKey(42), 5)
+    k1, k2, k3, k4, k5, k6, k7 = jax.random.split(jax.random.PRNGKey(42), 7)
     queries = jax.random.normal(
         k1, (batch, query_time, num_heads, units_per_head)
     )
@@ -331,63 +333,90 @@ class DotProductAttentionHelperTest(test_utils.SequenceLayerTest):
     valid_mask = (
         jax.random.uniform(k5, (batch, num_heads, query_time, kv_time)) > 0.5
     )
+    cotangent = jax.random.normal(
+        k7, (batch, query_time, num_heads, units_per_head)
+    )
 
     if use_per_dim_scale:
       per_dim_scale = jax.random.normal(k4, [units_per_head])
     else:
       per_dim_scale = None
 
-    expected_context_vectors, expected_probabilities = (
-        common.dot_product_attention(
-            queries,
-            keys,
-            values,
-            valid_mask,
-            logit_bias=None,
-            training=False,
-            attention_logits_soft_cap=None,
-            attention_probabilities_dropout=None,
-            per_dim_scale=per_dim_scale,
-            per_dim_key_scale=None,
-            query_scale=None,
-            precision=None,
-            get_logits_fn=None,
-            zero_fully_masked=zero_fully_masked,
-            compute_dtype=None,
-            num_sink_positions=0,
-            sink_key_logits=None,
-            sink_value_embeddings=None,
-        )
-    )
+    if use_per_dim_key_scale:
+      per_dim_key_scale = jax.random.normal(k6, [units_per_head])
+    else:
+      per_dim_key_scale = None
 
-    keys1, keys2 = jnp.split(keys, 2, axis=1)
-    values1, values2 = jnp.split(values, 2, axis=1)
+    def ref_loss(q, k, v, q_scale_vec, k_scale_vec):
+      ctx, probs = common.dot_product_attention(
+          q,
+          k,
+          v,
+          valid_mask,
+          logit_bias=None,
+          training=False,
+          attention_logits_soft_cap=None,
+          attention_probabilities_dropout=None,
+          per_dim_scale=q_scale_vec,
+          per_dim_key_scale=k_scale_vec,
+          query_scale=None,
+          precision=jax.lax.Precision.HIGHEST,
+          get_logits_fn=None,
+          zero_fully_masked=zero_fully_masked,
+          compute_dtype=None,
+          num_sink_positions=0,
+          sink_key_logits=None,
+          sink_value_embeddings=None,
+      )
+      return jnp.sum(ctx * cotangent), (ctx, probs)
+
     valid_mask1, valid_mask2 = jnp.split(valid_mask, 2, axis=3)
 
-    context_vectors, (probabilities1, probabilities2) = (
-        common.multi_key_value_dot_product_attention(
-            queries,
-            (
-                (keys1, values1, valid_mask1),
-                (keys2, values2, valid_mask2),
-            ),
-            logit_bias=None,
-            training=False,
-            attention_logits_soft_cap=None,
-            attention_probabilities_dropout=None,
-            per_dim_scale=per_dim_scale,
-            per_dim_key_scale=None,
-            query_scale=None,
-            precision=None,
-            get_logits_fn=None,
-            zero_fully_masked=zero_fully_masked,
-            compute_dtype=None,
+    def multi_kv_loss(q, k, v, q_scale_vec, k_scale_vec):
+      k1_buf, k2_buf = jnp.split(k, 2, axis=1)
+      v1_buf, v2_buf = jnp.split(v, 2, axis=1)
+      ctx, (probs1, probs2) = common.multi_key_value_dot_product_attention(
+          q,
+          (
+              (k1_buf, v1_buf, valid_mask1),
+              (k2_buf, v2_buf, valid_mask2),
+          ),
+          logit_bias=None,
+          training=False,
+          attention_logits_soft_cap=None,
+          attention_probabilities_dropout=None,
+          per_dim_scale=q_scale_vec,
+          per_dim_key_scale=k_scale_vec,
+          query_scale=None,
+          precision=jax.lax.Precision.HIGHEST,
+          get_logits_fn=None,
+          zero_fully_masked=zero_fully_masked,
+          compute_dtype=None,
+      )
+      probs = jnp.concatenate([probs1, probs2], axis=-1)
+      return jnp.sum(ctx * cotangent), (ctx, probs)
+
+    grad_argnums: list[int] = [0, 1, 2]
+    if use_per_dim_scale:
+      grad_argnums.append(3)
+    if use_per_dim_key_scale:
+      grad_argnums.append(4)
+
+    (_, (expected_context_vectors, expected_probabilities)), expected_grads = (
+        jax.value_and_grad(ref_loss, argnums=tuple(grad_argnums), has_aux=True)(
+            queries, keys, values, per_dim_scale, per_dim_key_scale
         )
     )
-    probabilities = jnp.concatenate([probabilities1, probabilities2], axis=-1)
+    (_, (context_vectors, probabilities)), actual_grads = jax.value_and_grad(
+        multi_kv_loss, argnums=tuple(grad_argnums), has_aux=True
+    )(queries, keys, values, per_dim_scale, per_dim_key_scale)
 
     self.assertAllClose(context_vectors, expected_context_vectors)
     self.assertAllClose(probabilities, expected_probabilities)
+    for actual_grad, expected_grad in zip(
+        actual_grads, expected_grads, strict=True
+    ):
+      self.assertAllClose(actual_grad, expected_grad, atol=1e-5, rtol=1e-5)
 
   @parameterized.product(
       num_kv_heads=(1, 2, 4, 8),
@@ -2937,6 +2966,159 @@ class LocalDotProductAttentionHelperTest(test_utils.SequenceLayerTest):
           sink_key_logits=None,
           sink_value_embeddings=None,
       )
+
+  def test_zero_fully_masked_with_sinks_raises(self):
+    batch, time, num_heads, units_per_head, num_sinks = 2, 5, 2, 4, 1
+    queries = jnp.ones((batch, time, num_heads, units_per_head))
+    keys_mask = jnp.ones((batch, time), dtype=jnp.bool_)
+    sink_key_logits = jnp.zeros((batch, num_heads, time, num_sinks))
+    sink_value_embeddings = jnp.zeros((num_sinks, num_heads, units_per_head))
+    with self.assertRaisesRegex(
+        ValueError, 'zero_fully_masked and sink_key_logits are incompatible.'
+    ):
+      common.local_dot_product_attention(
+          queries,
+          queries,
+          keys_mask,
+          queries,
+          block_size=2,
+          max_past_horizon=2,
+          max_future_horizon=0,
+          training=False,
+          attention_logits_soft_cap=None,
+          attention_probabilities_dropout=None,
+          per_dim_scale=None,
+          per_dim_key_scale=None,
+          query_scale=None,
+          precision=None,
+          get_logits_fn=None,
+          zero_fully_masked=True,
+          compute_dtype=None,
+          num_sink_positions=num_sinks,
+          sink_key_logits=sink_key_logits,
+          sink_value_embeddings=sink_value_embeddings,
+      )
+
+  @parameterized.parameters(
+      (1, 3, 0, False),
+      (2, 3, 2, False),
+      (4, 2, 3, True),
+      (5, 3, 0, True),
+  )
+  def test_matches_dot_product_attention_forward_and_gradients(
+      self,
+      block_size: int,
+      max_past_horizon: int,
+      max_future_horizon: int,
+      use_sinks: bool,
+  ):
+    batch, time, num_heads, units_per_head = 2, 11, 3, 4
+    num_sinks = 2 if use_sinks else 0
+    k1, k2, k3, k4, k5, k6, k7, k8, k9 = jax.random.split(
+        jax.random.PRNGKey(17), 9
+    )
+    queries = jax.random.normal(k1, (batch, time, num_heads, units_per_head))
+    keys = jax.random.normal(k2, (batch, time, num_heads, units_per_head))
+    values = jax.random.normal(k3, (batch, time, num_heads, units_per_head))
+    keys_mask = jax.random.uniform(k4, (batch, time)) > 0.3
+    per_dim_scale = jax.random.normal(k5, (units_per_head,))
+    per_dim_key_scale = jax.random.normal(k6, (units_per_head,))
+    cotangent = jax.random.normal(k7, (batch, time, num_heads, units_per_head))
+    sink_key_logits = (
+        jax.random.normal(k8, (batch, num_heads, time, num_sinks))
+        if use_sinks
+        else None
+    )
+    sink_value_embeddings = (
+        jax.random.normal(k9, (num_sinks, num_heads, units_per_head))
+        if use_sinks
+        else None
+    )
+
+    visibility_mask = common.self_attention_layer_visibility_mask(
+        max_past_horizon, max_future_horizon, time
+    )
+    valid_mask = keys_mask[:, jnp.newaxis, jnp.newaxis, :]
+    if visibility_mask is not None:
+      valid_mask = jnp.logical_and(visibility_mask, valid_mask)
+
+    def ref_loss(q, k, v, q_scale, k_scale, s_logits, s_values):
+      ctx, _ = common.dot_product_attention(
+          queries=q,
+          keys=k,
+          values=v,
+          logit_visibility_mask=valid_mask,
+          logit_bias=None,
+          training=False,
+          attention_logits_soft_cap=30.0,
+          attention_probabilities_dropout=None,
+          per_dim_scale=q_scale,
+          per_dim_key_scale=k_scale,
+          query_scale=None,
+          precision=jax.lax.Precision.HIGHEST,
+          get_logits_fn=None,
+          zero_fully_masked=not use_sinks,
+          compute_dtype=None,
+          num_sink_positions=num_sinks,
+          sink_key_logits=s_logits,
+          sink_value_embeddings=s_values,
+      )
+      return jnp.sum(ctx * cotangent), ctx
+
+    def local_loss(q, k, v, q_scale, k_scale, s_logits, s_values):
+      ctx, _ = common.local_dot_product_attention(
+          queries=q,
+          keys=k,
+          keys_mask=keys_mask,
+          values=v,
+          block_size=block_size,
+          max_past_horizon=max_past_horizon,
+          max_future_horizon=max_future_horizon,
+          training=False,
+          attention_logits_soft_cap=30.0,
+          attention_probabilities_dropout=None,
+          per_dim_scale=q_scale,
+          per_dim_key_scale=k_scale,
+          query_scale=None,
+          precision=jax.lax.Precision.HIGHEST,
+          get_logits_fn=None,
+          zero_fully_masked=not use_sinks,
+          compute_dtype=None,
+          num_sink_positions=num_sinks,
+          sink_key_logits=s_logits,
+          sink_value_embeddings=s_values,
+      )
+      return jnp.sum(ctx * cotangent), ctx
+
+    argnums = (0, 1, 2, 3, 4, 5, 6) if use_sinks else (0, 1, 2, 3, 4)
+    (_, expected_ctx), expected_grads = jax.value_and_grad(
+        ref_loss, argnums=argnums, has_aux=True
+    )(
+        queries,
+        keys,
+        values,
+        per_dim_scale,
+        per_dim_key_scale,
+        sink_key_logits,
+        sink_value_embeddings,
+    )
+    (_, actual_ctx), actual_grads = jax.value_and_grad(
+        local_loss, argnums=argnums, has_aux=True
+    )(
+        queries,
+        keys,
+        values,
+        per_dim_scale,
+        per_dim_key_scale,
+        sink_key_logits,
+        sink_value_embeddings,
+    )
+
+    self.assertAllClose(actual_ctx, expected_ctx, atol=1e-6, rtol=1e-6)
+    for actual_grad, expected_grad in zip(
+        actual_grads, expected_grads, strict=True
+    ):
+      self.assertAllClose(actual_grad, expected_grad, atol=1e-5, rtol=1e-5)
 
   def test_mask_dataclass_reprs(self):
     self.assertEqual(repr(common.SegmentMask()), 'SegmentMask()')

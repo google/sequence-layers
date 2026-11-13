@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-from typing import Literal
+from typing import Any, Literal
 from absl.testing import parameterized
 import jax
 import jax.numpy as jnp
@@ -506,6 +506,7 @@ class LocalDotProductSelfAttentionTest(test_utils.SequenceLayerTest):
         relative_position_embedding=None,
         precision=jax.lax.Precision.HIGHEST,
         per_dim_scale=True,
+        per_dim_key_scale=True,
         use_kv_cache_ringbuffer=True,
         name='local_dot_product_self_attention',
     ).make()
@@ -805,6 +806,245 @@ class LocalDotProductSelfAttentionTest(test_utils.SequenceLayerTest):
       l_rel.init(
           key, 2, x.channel_spec, training=False, method=l_rel.get_initial_state
       )
+
+  @parameterized.parameters(
+      dict(num_sink_embeddings=1, use_sink_scalars=False),
+      dict(num_sink_embeddings=0, use_sink_scalars=True),
+  )
+  def test_zero_fully_masked_with_sinks_raises(
+      self, num_sink_embeddings: int, use_sink_scalars: bool
+  ):
+    key = jax.random.PRNGKey(1234)
+    l = local_dot_product_self_attention.LocalDotProductSelfAttention.Config(
+        num_heads=2,
+        units_per_head=4,
+        block_size=2,
+        max_past_horizon=2,
+        max_future_horizon=0,
+        zero_fully_masked=True,
+        num_sink_embeddings=num_sink_embeddings,
+        use_sink_scalars=use_sink_scalars,
+    ).make()
+    x = test_utils.random_sequence(2, 4, 3)
+    with self.assertRaisesRegex(
+        ValueError, 'zero_fully_masked and sink_key_logits are incompatible.'
+    ):
+      self.init_and_bind_layer(key, l, x)
+
+  @parameterized.named_parameters(
+      (
+          'basic_p3_f0_b3',
+          dict(max_past_horizon=3, max_future_horizon=0, block_size=3),
+      ),
+      (
+          'basic_p2_f3_b3',
+          dict(max_past_horizon=2, max_future_horizon=3, block_size=3),
+      ),
+      (
+          'basic_p5_f2_b2',
+          dict(max_past_horizon=5, max_future_horizon=2, block_size=2),
+      ),
+      (
+          'basic_p3_f2_b7',
+          dict(max_past_horizon=3, max_future_horizon=2, block_size=7),
+      ),
+      (
+          'sink_embeddings',
+          dict(
+              max_past_horizon=3,
+              max_future_horizon=2,
+              block_size=3,
+              num_sink_embeddings=2,
+          ),
+      ),
+      (
+          'sink_scalars',
+          dict(
+              max_past_horizon=3,
+              max_future_horizon=2,
+              block_size=3,
+              use_sink_scalars=True,
+          ),
+      ),
+      (
+          'rope_valid_only',
+          dict(
+              max_past_horizon=3,
+              max_future_horizon=2,
+              block_size=3,
+              query_network=position.ApplyRotaryPositionalEncoding.Config(
+                  max_wavelength=10000,
+                  only_advance_position_for_valid_timesteps=True,
+              ),
+              key_network=position.ApplyRotaryPositionalEncoding.Config(
+                  max_wavelength=10000,
+                  only_advance_position_for_valid_timesteps=True,
+              ),
+          ),
+      ),
+      (
+          'rope_all_timesteps',
+          dict(
+              max_past_horizon=3,
+              max_future_horizon=2,
+              block_size=3,
+              query_network=position.ApplyRotaryPositionalEncoding.Config(
+                  max_wavelength=10000,
+                  only_advance_position_for_valid_timesteps=False,
+              ),
+              key_network=position.ApplyRotaryPositionalEncoding.Config(
+                  max_wavelength=10000,
+                  only_advance_position_for_valid_timesteps=False,
+              ),
+          ),
+      ),
+      (
+          'txl_rpe',
+          dict(
+              max_past_horizon=3,
+              max_future_horizon=0,
+              block_size=3,
+              use_txl_rpe=True,
+          ),
+      ),
+      (
+          'ringbuffer',
+          dict(
+              max_past_horizon=3,
+              max_future_horizon=2,
+              block_size=3,
+              use_kv_cache_ringbuffer=True,
+          ),
+      ),
+      (
+          'zero_fully_masked',
+          dict(
+              max_past_horizon=3,
+              max_future_horizon=2,
+              block_size=3,
+              zero_fully_masked=True,
+          ),
+      ),
+      (
+          'mask_changing_value_network',
+          dict(
+              max_past_horizon=3,
+              max_future_horizon=2,
+              block_size=3,
+              value_network=test_utils.MaskTimestepsLayer.Config(),
+          ),
+      ),
+      (
+          'mask_changing_query_network',
+          dict(
+              max_past_horizon=3,
+              max_future_horizon=2,
+              block_size=3,
+              query_network=test_utils.MaskTimestepsLayer.Config(),
+          ),
+      ),
+  )
+  def test_layer_step_gradient_equivalence_float64(
+      self, config_overrides: dict[str, Any]
+  ):
+    overrides = dict(config_overrides)
+    use_txl_rpe = overrides.pop('use_txl_rpe', False)
+    with jax.enable_x64(True):
+      if use_txl_rpe:
+        overrides['relative_position_embedding'] = (
+            transformer_xl_relative_position_embedding.TransformerXLRelativePositionEmbedding.Config(
+                num_heads=4,
+                units_per_head=4,
+                max_backward=3,
+                max_forward=0,
+                position_bias_dim=8,
+                param_dtype=jnp.float64,
+            )
+        )
+      key = jax.random.PRNGKey(1234)
+      l = local_dot_product_self_attention.LocalDotProductSelfAttention.Config(
+          num_heads=4,
+          units_per_head=4,
+          use_bias=True,
+          per_dim_scale=True,
+          per_dim_key_scale=True,
+          attention_logits_soft_cap=50.0,
+          param_dtype=jnp.float64,
+          compute_dtype=jnp.float64,
+          precision=jax.lax.Precision.HIGHEST,
+          **overrides,
+      ).make()
+      x_init = test_utils.random_sequence(2, 1, 8, dtype=jnp.float64)
+      l = self.init_and_bind_layer(key, l, x_init)
+      # Populate zero-initialized scale parameters with non-zero values so
+      # per_dim_scale and per_dim_key_scale gradients and scaling are exercised.
+      vars_unfrozen: dict[str, Any] = dict(l.variables)
+      params: dict[str, Any] = dict(vars_unfrozen['params'])
+      for idx, param_name in enumerate(list(params.keys())):
+        if isinstance(params[param_name], jax.Array):
+          params[param_name] = (
+              jax.random.normal(
+                  jax.random.fold_in(key, idx),
+                  params[param_name].shape,
+                  dtype=jnp.float64,
+              )
+              * 0.5
+          )
+      vars_unfrozen['params'] = params
+      l = l.bind(vars_unfrozen)
+
+      for random_mask in [False, True]:
+        x = test_utils.random_sequence(
+            2,
+            17,
+            8,
+            dtype=jnp.float64,
+            random_mask=random_mask,
+            low_length=5,
+            high_length=14 if not random_mask else None,
+        )
+        with self.subTest(f'random_mask_{random_mask}'):
+          self.verify_contract(
+              l,
+              x,
+              training=False,
+              test_2x_step=not bool(overrides.get('use_kv_cache_ringbuffer')),
+              atol=1e-12,
+              rtol=1e-12,
+              grad_atol=1e-12,
+              grad_rtol=1e-12,
+          )
+
+  @parameterized.parameters(
+      (3, 0, 3),
+      (2, 3, 3),
+  )
+  def test_layer_step_gradient_equivalence_long_sequence(
+      self,
+      max_past_horizon: int,
+      max_future_horizon: int,
+      block_size: int,
+  ):
+    key = jax.random.PRNGKey(1234)
+    l = local_dot_product_self_attention.LocalDotProductSelfAttention.Config(
+        num_heads=2,
+        units_per_head=4,
+        block_size=block_size,
+        max_past_horizon=max_past_horizon,
+        max_future_horizon=max_future_horizon,
+        per_dim_scale=True,
+        per_dim_key_scale=True,
+        attention_logits_soft_cap=50.0,
+        precision=jax.lax.Precision.HIGHEST,
+    ).make()
+    x = test_utils.random_sequence(2, 64, 8, low_length=40, high_length=60)
+    l = self.init_and_bind_layer(key, l, x)
+    self.verify_contract(
+        l,
+        x,
+        training=False,
+        **test_utils.get_grad_tols(l, x, jnp.float32, jnp.float32),
+    )
 
 
 if __name__ == '__main__':
