@@ -586,7 +586,7 @@ class DotProductAttentionTest(test_utils.SequenceLayerTest):
     # Check that repeated step matched the layer function.
     state = l.get_initial_state(
         2,
-        types.ShapeDType((2, 10, 32), jnp.float32),
+        x.channel_spec,
         training=False,
         constants=constants,
     )

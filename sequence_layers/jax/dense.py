@@ -34,6 +34,21 @@ __all__ = (
 )
 
 
+def _validate_and_promote_dense_dtype(
+    layer_name: str,
+    input_dtype: types.DType,
+    param_dtype: types.DType,
+    compute_dtype: types.DType | None,
+) -> types.DType:
+  """Validates numeric input dtype and returns promoted inexact output dtype."""
+  if not (utils.is_inexact(input_dtype) or utils.is_integral(input_dtype)):
+    raise ValueError(
+        f'{layer_name} requires a numeric (floating-point, complex, or integer)'
+        f' input dtype, got {input_dtype=}.'
+    )
+  return utils.get_promoted_dtype(input_dtype, param_dtype, dtype=compute_dtype)
+
+
 class Dense(types.Stateless, utils.EinsumCommon):
   """A basic dense layer."""
 
@@ -73,6 +88,12 @@ class Dense(types.Stateless, utils.EinsumCommon):
     # Optional quantization provider for quantization aware training.
     quantization_provider: types.QuantizationProviderT | None = None
 
+    def __post_init__(self):
+      if self.features <= 0:
+        raise ValueError(
+            f'Expected positive integer `features`, got {self.features=}.'
+        )
+
     def make(self) -> 'Dense':
       return Dense(self, name=self.name)
 
@@ -89,8 +110,12 @@ class Dense(types.Stateless, utils.EinsumCommon):
       *,
       constants: types.Constants | None = None,
   ) -> types.DType:
-    return utils.get_promoted_dtype(
-        input_dtype, self.config.param_dtype, dtype=self.config.compute_dtype
+    del constants
+    return _validate_and_promote_dense_dtype(
+        type(self).__name__,
+        input_dtype,
+        self.config.param_dtype,
+        self.config.compute_dtype,
     )
 
   @nn.nowrap
@@ -100,11 +125,12 @@ class Dense(types.Stateless, utils.EinsumCommon):
       constants: types.Constants | None = None,
   ) -> types.Shape:
     del constants
-    if not input_shape:
+    input_shape = tuple(input_shape)
+    if not input_shape or input_shape[-1] <= 0:
       raise ValueError(
           f'Dense requires at least rank 3 input. Got: {input_shape=}'
       )
-    return tuple(input_shape[:-1]) + (self.config.features,)
+    return input_shape[:-1] + (self.config.features,)
 
   @nn.compact
   @types.check_layer
@@ -115,9 +141,6 @@ class Dense(types.Stateless, utils.EinsumCommon):
       constants: types.Constants | None = None,
   ) -> types.Sequence:
     del constants
-
-    if x.ndim < 3:
-      raise ValueError(f'Dense requires at least rank 3 input. Got: {x.shape=}')
 
     # Preserve masked state if no bias or activation are in use.
     apply_fn = (
@@ -191,6 +214,11 @@ class DenseShaped(types.Stateless, utils.EinsumCommon):
     def __post_init__(self):
       # Use hashable types for sequences.
       object.__setattr__(self, 'output_shape', tuple(self.output_shape))
+      if any(d <= 0 for d in self.output_shape):
+        raise ValueError(
+            'Expected positive output_shape dimensions, got'
+            f' {self.output_shape}.'
+        )
 
     def make(self) -> 'DenseShaped':
       return DenseShaped(self, name=self.name)
@@ -204,8 +232,12 @@ class DenseShaped(types.Stateless, utils.EinsumCommon):
       *,
       constants: types.Constants | None = None,
   ) -> types.DType:
-    return utils.get_promoted_dtype(
-        input_dtype, self.config.param_dtype, dtype=self.config.compute_dtype
+    del constants
+    return _validate_and_promote_dense_dtype(
+        type(self).__name__,
+        input_dtype,
+        self.config.param_dtype,
+        self.config.compute_dtype,
     )
 
   @nn.nowrap
@@ -214,7 +246,7 @@ class DenseShaped(types.Stateless, utils.EinsumCommon):
       input_shape: types.ShapeLike,
       constants: types.Constants | None = None,
   ) -> types.Shape:
-    del constants
+    del input_shape, constants
     return tuple(self.config.output_shape)
 
   @nn.compact
@@ -348,6 +380,11 @@ class EinsumDense(types.Stateless, utils.EinsumCommon):
     def __post_init__(self):
       # Use hashable types for sequences.
       object.__setattr__(self, 'output_shape', tuple(self.output_shape))
+      if any(d is not None and d <= 0 for d in self.output_shape):
+        raise ValueError(
+            'Expected positive output_shape dimensions, got'
+            f' {self.output_shape}.'
+        )
 
     def make(self) -> 'EinsumDense':
       return EinsumDense(self, name=self.name)
@@ -417,8 +454,12 @@ class EinsumDense(types.Stateless, utils.EinsumCommon):
       *,
       constants: types.Constants | None = None,
   ) -> types.DType:
-    return utils.get_promoted_dtype(
-        input_dtype, self.config.param_dtype, dtype=self.config.compute_dtype
+    del constants
+    return _validate_and_promote_dense_dtype(
+        type(self).__name__,
+        input_dtype,
+        self.config.param_dtype,
+        self.config.compute_dtype,
     )
 
   @nn.nowrap

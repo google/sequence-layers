@@ -14,6 +14,7 @@
 """Normalization layers."""
 
 import abc
+from collections.abc import Sequence
 import dataclasses
 from typing import Callable
 
@@ -48,32 +49,50 @@ def _guard_against_excess_precision(x: jax.Array) -> jax.Array:
   return jax.lax.reduce_precision(x, finfo.nexp, finfo.nmant)
 
 
+def _validate_floating_dtype(
+    input_dtype: types.DType, layer_name: str
+) -> types.DType:
+  """Validates that input_dtype is a real floating-point dtype."""
+  if not utils.is_floating(input_dtype):
+    raise ValueError(
+        f'{layer_name} requires a floating-point input dtype, got'
+        f' {input_dtype=}.'
+    )
+  return input_dtype
+
+
 def _validate_and_normalize_axes(
     axes: int | list[int] | tuple[int, ...],
-    input_shape: types.Shape,
+    input_shape: Sequence[int | None],
 ) -> tuple[int, ...]:
   """Normalizes user-provided axes and checks batch/time are not specified."""
-  # If axis is left unspecified, normalize all dimensions.
-  if isinstance(axes, int):
-    axes = (axes,)
-  else:
-    normalized_axes = set()
-    for axis in axes:
-      if axis < 0:
-        axis += len(input_shape)
-      if axis < 0 or axis > len(input_shape) - 1:
-        raise ValueError(
-            f'Axis out of range {axis=} for {axes=} with {input_shape=}.'
-        )
-      normalized_axes.add(axis)
-    axes = tuple(sorted(normalized_axes))
-  for axis in axes:
+  raw_axes = (axes,) if isinstance(axes, int) else tuple(axes)
+  if not raw_axes:
+    raise ValueError(f'Normalization axes must not be empty. Got: {axes}')
+  normalized_axes = set()
+  for axis in raw_axes:
+    if axis < 0:
+      axis += len(input_shape)
+    if axis < 0 or axis > len(input_shape) - 1:
+      raise ValueError(
+          f'Axis out of range {axis=} for {axes=} with {input_shape=}.'
+      )
+    if axis in normalized_axes:
+      raise ValueError(f'Duplicate normalization axis {axis} in {axes=}.')
+    normalized_axes.add(axis)
+  resolved = tuple(sorted(normalized_axes))
+  for axis in resolved:
     if axis in (0, 1):
       raise ValueError(
           'Normalizing over the batch or time dimension is '
           f'not allowed. Got: {axes}'
       )
-  return axes
+    if input_shape[axis] is not None and input_shape[axis] <= 0:
+      raise ValueError(
+          f'Normalization axis {axis} must have positive size, got'
+          f' {input_shape=}.'
+      )
+  return resolved
 
 
 def _zero_gradient_helper(
@@ -152,6 +171,8 @@ class L2Normalize(types.PreservesType, types.StatelessPointwise):
     name: str | None = None
 
     def __post_init__(self):
+      if self.epsilon < 0:
+        raise ValueError(f'{self.epsilon=} must be non-negative.')
       # Use hashable types for sequences.
       if not isinstance(self.axis, int):
         object.__setattr__(self, 'axis', tuple(self.axis))
@@ -160,6 +181,28 @@ class L2Normalize(types.PreservesType, types.StatelessPointwise):
       return L2Normalize(self, name=self.name)
 
   config: Config
+
+  @nn.nowrap
+  def get_output_shape(
+      self,
+      input_shape: types.ShapeLike,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.Shape:
+    del constants
+    input_shape = tuple(input_shape)
+    _validate_and_normalize_axes(self.config.axis, (None, None) + input_shape)
+    return input_shape
+
+  @nn.nowrap
+  def get_output_dtype(
+      self,
+      input_dtype: types.DType,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.DType:
+    del constants
+    return _validate_floating_dtype(input_dtype, type(self).__name__)
 
   @nn.compact
   @types.check_layer
@@ -219,6 +262,8 @@ class LayerNormalization(types.PreservesType, types.StatelessPointwise):
     name: str | None = None
 
     def __post_init__(self):
+      if self.epsilon < 0:
+        raise ValueError(f'{self.epsilon=} must be non-negative.')
       # Use hashable types for sequences.
       if not isinstance(self.axis, int):
         object.__setattr__(self, 'axis', tuple(self.axis))
@@ -227,6 +272,28 @@ class LayerNormalization(types.PreservesType, types.StatelessPointwise):
       return LayerNormalization(self, name=self.name)
 
   config: Config
+
+  @nn.nowrap
+  def get_output_shape(
+      self,
+      input_shape: types.ShapeLike,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.Shape:
+    del constants
+    input_shape = tuple(input_shape)
+    _validate_and_normalize_axes(self.config.axis, (None, None) + input_shape)
+    return input_shape
+
+  @nn.nowrap
+  def get_output_dtype(
+      self,
+      input_dtype: types.DType,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.DType:
+    del constants
+    return _validate_floating_dtype(input_dtype, type(self).__name__)
 
   @nn.compact
   @types.check_layer
@@ -381,6 +448,8 @@ class RMSNormalization(types.PreservesType, types.StatelessPointwise):
     name: str | None = None
 
     def __post_init__(self):
+      if self.epsilon < 0:
+        raise ValueError(f'{self.epsilon=} must be non-negative.')
       # Use hashable types for sequences.
       if not isinstance(self.axis, int):
         object.__setattr__(self, 'axis', tuple(self.axis))
@@ -389,6 +458,28 @@ class RMSNormalization(types.PreservesType, types.StatelessPointwise):
       return RMSNormalization(self, name=self.name)
 
   config: Config
+
+  @nn.nowrap
+  def get_output_shape(
+      self,
+      input_shape: types.ShapeLike,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.Shape:
+    del constants
+    input_shape = tuple(input_shape)
+    _validate_and_normalize_axes(self.config.axis, (None, None) + input_shape)
+    return input_shape
+
+  @nn.nowrap
+  def get_output_dtype(
+      self,
+      input_dtype: types.DType,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.DType:
+    del constants
+    return _validate_floating_dtype(input_dtype, type(self).__name__)
 
   @nn.compact
   @types.check_layer
@@ -477,10 +568,36 @@ class BatchNormalization(types.PreservesType, types.StatelessPointwise):
     # An optional name for the layer.
     name: str | None = None
 
+    def __post_init__(self):
+      if self.epsilon < 0:
+        raise ValueError(f'{self.epsilon=} must be non-negative.')
+
     def make(self) -> 'BatchNormalization':
       return BatchNormalization(self, name=self.name)
 
   config: Config
+
+  @nn.nowrap
+  def get_output_shape(
+      self,
+      input_shape: types.ShapeLike,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.Shape:
+    del constants
+    input_shape = tuple(input_shape)
+    _validate_and_normalize_axes([self.config.axis], (None, None) + input_shape)
+    return input_shape
+
+  @nn.nowrap
+  def get_output_dtype(
+      self,
+      input_dtype: types.DType,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.DType:
+    del constants
+    return _validate_floating_dtype(input_dtype, type(self).__name__)
 
   @types.check_step
   def step(
@@ -744,6 +861,12 @@ class GroupNormalization(types.PreservesType, types.StatelessPointwise):
     # An optional name for the layer.
     name: str | None = None
 
+    def __post_init__(self):
+      if self.num_groups <= 0:
+        raise ValueError(f'{self.num_groups=} must be positive.')
+      if self.epsilon < 0:
+        raise ValueError(f'{self.epsilon=} must be non-negative.')
+
     def make(self) -> 'GroupNormalization':
       if self.num_groups <= 0:
         raise ValueError(f'{self.num_groups=} must be positive.')
@@ -758,6 +881,36 @@ class GroupNormalization(types.PreservesType, types.StatelessPointwise):
   @property
   def receptive_field_per_step(self) -> dict[int, types.ReceptiveField]:
     return {0: (-np.inf, 0 if self.config.cumulative else np.inf)}
+
+  @nn.nowrap
+  def get_output_shape(
+      self,
+      input_shape: types.ShapeLike,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.Shape:
+    del constants
+    input_shape = tuple(input_shape)
+    (axis,) = _validate_and_normalize_axes(
+        [self.config.axis], (None, None) + input_shape
+    )
+    axis_size = input_shape[axis - 2]
+    if axis_size % self.config.num_groups != 0:
+      raise ValueError(
+          f'Input channel shape ({input_shape}) axis={axis} must be'
+          f' divisible by {self.config.num_groups}'
+      )
+    return input_shape
+
+  @nn.nowrap
+  def get_output_dtype(
+      self,
+      input_dtype: types.DType,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.DType:
+    del constants
+    return _validate_floating_dtype(input_dtype, type(self).__name__)
 
   def get_initial_state(
       self,
@@ -1070,6 +1223,8 @@ class InstanceNormalization(types.PreservesType, types.StatelessPointwise):
     name: str | None = None
 
     def __post_init__(self):
+      if self.epsilon < 0:
+        raise ValueError(f'{self.epsilon=} must be non-negative.')
       # Use hashable types for sequences.
       if not isinstance(self.axis, int):
         object.__setattr__(self, 'axis', tuple(self.axis))
@@ -1088,7 +1243,9 @@ class InstanceNormalization(types.PreservesType, types.StatelessPointwise):
     return {0: (-np.inf, 0 if self.config.cumulative else np.inf)}
 
   @nn.nowrap
-  def _normalize_axes(self, input_shape: types.Shape) -> tuple[int, ...]:
+  def _normalize_axes(
+      self, input_shape: Sequence[int | None]
+  ) -> tuple[int, ...]:
     axis_arg = (
         [self.config.axis]
         if isinstance(self.config.axis, int)
@@ -1101,6 +1258,28 @@ class InstanceNormalization(types.PreservesType, types.StatelessPointwise):
           f' got {self.config.axis=}.'
       )
     return axes
+
+  @nn.nowrap
+  def get_output_shape(
+      self,
+      input_shape: types.ShapeLike,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.Shape:
+    del constants
+    input_shape = tuple(input_shape)
+    self._normalize_axes((None, None) + input_shape)
+    return input_shape
+
+  @nn.nowrap
+  def get_output_dtype(
+      self,
+      input_dtype: types.DType,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.DType:
+    del constants
+    return _validate_floating_dtype(input_dtype, type(self).__name__)
 
   @nn.nowrap
   def _prepare_inputs_and_shapes(

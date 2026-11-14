@@ -2584,6 +2584,7 @@ class MixtureOfExpertsMLP(_MoEBase):
       return {0: (-math.inf, math.inf)}
     return super().receptive_field_per_step
 
+  @nn.nowrap
   @override
   def _get_expert_output_shape(
       self,
@@ -2592,7 +2593,7 @@ class MixtureOfExpertsMLP(_MoEBase):
       constants: types.Constants | None,
   ) -> types.Shape:
     del constants
-    if len(input_shape) != 1:
+    if len(input_shape) != 1 or input_shape[0] <= 0:
       raise ValueError(
           f'{self.name}: MixtureOfExpertsMLP requires rank-1 channel shape'
           f' (rank-3 sequence [B, T, D]), got {input_shape=}.'
@@ -2600,6 +2601,7 @@ class MixtureOfExpertsMLP(_MoEBase):
     features = self.config.features or input_shape[0]
     return (features,)
 
+  @nn.nowrap
   @override
   def _get_expert_output_dtype(
       self,
@@ -2608,6 +2610,11 @@ class MixtureOfExpertsMLP(_MoEBase):
       constants: types.Constants | None,
   ) -> types.DType:
     del constants
+    if not utils.is_floating(jnp.dtype(input_dtype)):
+      raise ValueError(
+          f'{self.name}: MixtureOfExpertsMLP requires a floating-point input'
+          f' dtype, got {input_dtype=}.'
+      )
     dtype = utils.get_promoted_dtype(
         input_dtype, self.config.param_dtype, dtype=self.config.compute_dtype
     )

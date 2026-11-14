@@ -165,6 +165,21 @@ class GmmAttention(types.PreservesType, types.Emitting):
       return ()
 
   @nn.nowrap
+  def get_output_dtype(
+      self,
+      input_dtype: types.DType,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.DType:
+    del constants
+    if not utils.is_floating(input_dtype):
+      raise ValueError(
+          f'{type(self).__name__} requires a floating-point input dtype, got'
+          f' {input_dtype=}.'
+      )
+    return input_dtype
+
+  @nn.nowrap
   def get_output_shape(
       self,
       input_shape: types.ShapeLike,

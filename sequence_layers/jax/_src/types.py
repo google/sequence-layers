@@ -1242,12 +1242,12 @@ def _check_step_common(layer: Steppable, x: Sequence) -> None:
 
 
 def _check_output_spec(
-    layer: Steppable, x: Sequence, y: Sequence, constants: Constants | None
-):
-  """Checks the layer output matches get_output_spec."""
-  expected_output_spec = layer.get_output_spec(
-      x.channel_spec, constants=constants
-  )
+    layer: Steppable,
+    x: Sequence,
+    y: Sequence,
+    expected_output_spec: ChannelSpec,
+) -> None:
+  """Checks the layer output matches expected_output_spec."""
   if y.dtype != expected_output_spec.dtype:
     logging.warning(
         '%s produced output (%s) for input (%s) whose dtype does not match'
@@ -1280,19 +1280,31 @@ def _check_output_ratio(layer: Steppable, x: Sequence, y: Sequence):
 _FnT = TypeVar('_FnT', bound=Callable[..., Any])
 
 
+def _check_is_sequence(layer: Steppable, x: Any) -> None:
+  if not isinstance(x, Sequence):
+    raise ValueError(
+        f'{layer.__class__.__name__} expected a Sequence input, got'
+        f' {type(x).__name__}.'
+    )
+
+
 def check_layer(layer_fn: _FnT) -> _FnT:
   """A decorator that validates layer inputs and outputs."""
 
   @functools.wraps(layer_fn)
   def check_layer_fn(
-      self,
+      self: Steppable,
       x: Sequence,
       *,
       training: bool,
       constants: Constants | None = None,
   ) -> Sequence:
+    _check_is_sequence(self, x)
+    expected_output_spec = self.get_output_spec(
+        x.channel_spec, constants=constants
+    )
     y = layer_fn(self, x, training=training, constants=constants)
-    _check_output_spec(self, x, y, constants)
+    _check_output_spec(self, x, y, expected_output_spec)
 
     return y
 
@@ -1304,16 +1316,20 @@ def check_layer_with_emits(layer_with_emits_fn: _FnT) -> _FnT:
 
   @functools.wraps(layer_with_emits_fn)
   def check_layer_with_emits_fn(
-      self,
+      self: Steppable,
       x: Sequence,
       *,
       training: bool,
       constants: Constants | None = None,
   ) -> tuple[Sequence, Emits]:
+    _check_is_sequence(self, x)
+    expected_output_spec = self.get_output_spec(
+        x.channel_spec, constants=constants
+    )
     y, emits = layer_with_emits_fn(
         self, x, training=training, constants=constants
     )
-    _check_output_spec(self, x, y, constants)
+    _check_output_spec(self, x, y, expected_output_spec)
 
     return y, emits
 
@@ -1325,19 +1341,22 @@ def check_step(step_fn: _FnT) -> _FnT:
 
   @functools.wraps(step_fn)
   def check_step_fn(
-      self,
+      self: Steppable,
       x: Sequence,
       state: State,
       *,
       training: bool,
       constants: Constants | None = None,
   ) -> tuple[Sequence, State]:
-
+    _check_is_sequence(self, x)
     _check_step_common(self, x)
+    expected_output_spec = self.get_output_spec(
+        x.channel_spec, constants=constants
+    )
 
     # TODO(rryan): Validate state pytree does not change.
     y, state = step_fn(self, x, state, training=training, constants=constants)
-    _check_output_spec(self, x, y, constants)
+    _check_output_spec(self, x, y, expected_output_spec)
     _check_output_ratio(self, x, y)
 
     return y, state
@@ -1357,13 +1376,17 @@ def check_step_with_emits(step_with_emits_fn: _FnT) -> _FnT:
       training: bool,
       constants: Constants | None = None,
   ) -> tuple[Sequence, State, Emits]:
+    _check_is_sequence(self, x)
     _check_step_common(self, x)
+    expected_output_spec = self.get_output_spec(
+        x.channel_spec, constants=constants
+    )
 
     # TODO(rryan): Validate state pytree does not change.
     y, state, emits = step_with_emits_fn(
         self, x, state, training=training, constants=constants
     )
-    _check_output_spec(self, x, y, constants)
+    _check_output_spec(self, x, y, expected_output_spec)
     _check_output_ratio(self, x, y)
 
     return y, state, emits

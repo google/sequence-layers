@@ -100,10 +100,36 @@ def _reduce_window(
   )
 
 
+def _validate_positive_tuple(
+    values: int | TypingSequence[int], name: str
+) -> None:
+  vals = (values,) if isinstance(values, int) else tuple(values)
+  if any(v <= 0 for v in vals):
+    raise ValueError(f'Expected positive {name}, got {vals}.')
+
+
 class BasePooling(
     types.PreservesType, types.SequenceLayer, metaclass=abc.ABCMeta
 ):
   """Shared base logic for pooling layers."""
+
+  @nn.nowrap
+  def _validate_shape(self, input_shape: types.Shape) -> None:
+    min_channel_rank = len(self._pool_size) - 1
+    if len(input_shape) < min_channel_rank:
+      raise ValueError(
+          f'{type(self).__name__} requires input rank >='
+          f' {min_channel_rank + 2}, got channel shape {input_shape}.'
+      )
+
+  @nn.nowrap
+  def _validate_dtype(self, input_dtype: types.DType) -> types.DType:
+    if not (utils.is_floating(input_dtype) or utils.is_integral(input_dtype)):
+      raise ValueError(
+          f'{type(self).__name__} requires floating-point or integer input'
+          f' dtype, got {input_dtype=}.'
+      )
+    return input_dtype
 
   @property
   @abc.abstractmethod
@@ -344,12 +370,25 @@ class BasePooling(
 
   @override
   @nn.nowrap
+  def get_output_dtype(
+      self,
+      input_dtype: types.DType,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.DType:
+    del constants
+    return self._validate_dtype(input_dtype)
+
+  @override
+  @nn.nowrap
   def get_output_shape(
       self,
       input_shape: types.ShapeLike,
       *,
       constants: types.Constants | None = None,
   ) -> types.Shape:
+    input_shape = tuple(input_shape)
+    self._validate_shape(input_shape)
     output_shape = list(input_shape)
     for i in range(1, len(self._pool_size)):
       spatial_output_size = utils.convolution_padding_output_size(
@@ -526,6 +565,9 @@ class MinPooling1D(Pooling1DMixin, BaseMinPooling):
 
     def __post_init__(self):
       object.__setattr__(self, 'padding', types.validate_padding(self.padding))
+      _validate_positive_tuple((self.pool_size,), 'pool_size')
+      _validate_positive_tuple((self.strides,), 'strides')
+      _validate_positive_tuple((self.dilation_rate,), 'dilation_rate')
 
     def make(self) -> 'MinPooling1D':
       return MinPooling1D(self, name=self.name)
@@ -549,6 +591,9 @@ class MaxPooling1D(Pooling1DMixin, BaseMaxPooling):
 
     def __post_init__(self):
       object.__setattr__(self, 'padding', types.validate_padding(self.padding))
+      _validate_positive_tuple((self.pool_size,), 'pool_size')
+      _validate_positive_tuple((self.strides,), 'strides')
+      _validate_positive_tuple((self.dilation_rate,), 'dilation_rate')
 
     def make(self) -> 'MaxPooling1D':
       return MaxPooling1D(self, name=self.name)
@@ -575,6 +620,9 @@ class AveragePooling1D(Pooling1DMixin, BaseAveragePooling):
 
     def __post_init__(self):
       object.__setattr__(self, 'padding', types.validate_padding(self.padding))
+      _validate_positive_tuple((self.pool_size,), 'pool_size')
+      _validate_positive_tuple((self.strides,), 'strides')
+      _validate_positive_tuple((self.dilation_rate,), 'dilation_rate')
 
     def make(self) -> 'AveragePooling1D':
       return AveragePooling1D(self, name=self.name)
@@ -629,6 +677,9 @@ class MinPooling2D(Pooling2DMixin, BaseMinPooling):
       object.__setattr__(
           self, 'dilation_rate', utils.normalize_ntuple(self.dilation_rate, 2)
       )
+      _validate_positive_tuple(self.pool_size, 'pool_size')
+      _validate_positive_tuple(self.strides, 'strides')
+      _validate_positive_tuple(self.dilation_rate, 'dilation_rate')
 
     def make(self) -> 'MinPooling2D':
       return MinPooling2D(self, name=self.name)
@@ -683,6 +734,9 @@ class MaxPooling2D(Pooling2DMixin, BaseMaxPooling):
       object.__setattr__(
           self, 'dilation_rate', utils.normalize_ntuple(self.dilation_rate, 2)
       )
+      _validate_positive_tuple(self.pool_size, 'pool_size')
+      _validate_positive_tuple(self.strides, 'strides')
+      _validate_positive_tuple(self.dilation_rate, 'dilation_rate')
 
     def make(self) -> 'MaxPooling2D':
       return MaxPooling2D(self, name=self.name)
@@ -741,6 +795,9 @@ class AveragePooling2D(Pooling2DMixin, BaseAveragePooling):
       object.__setattr__(
           self, 'dilation_rate', utils.normalize_ntuple(self.dilation_rate, 2)
       )
+      _validate_positive_tuple(self.pool_size, 'pool_size')
+      _validate_positive_tuple(self.strides, 'strides')
+      _validate_positive_tuple(self.dilation_rate, 'dilation_rate')
 
     def make(self) -> 'AveragePooling2D':
       return AveragePooling2D(self, name=self.name)
@@ -784,7 +841,9 @@ class MinPooling3D(Pooling3DMixin, BaseMinPooling):
           self,
           'spatial_padding',
           tuple(
-              types.validate_padding(s) if isinstance(s, str) else s
+              types.validate_padding(s)
+              if isinstance(s, str)
+              else types.validate_explicit_padding(s)
               for s in self.spatial_padding
           ),
       )
@@ -797,6 +856,9 @@ class MinPooling3D(Pooling3DMixin, BaseMinPooling):
       object.__setattr__(
           self, 'dilation_rate', utils.normalize_ntuple(self.dilation_rate, 3)
       )
+      _validate_positive_tuple(self.pool_size, 'pool_size')
+      _validate_positive_tuple(self.strides, 'strides')
+      _validate_positive_tuple(self.dilation_rate, 'dilation_rate')
 
     def make(self) -> 'MinPooling3D':
       return MinPooling3D(self, name=self.name)
@@ -840,7 +902,9 @@ class MaxPooling3D(Pooling3DMixin, BaseMaxPooling):
           self,
           'spatial_padding',
           tuple(
-              types.validate_padding(s) if isinstance(s, str) else s
+              types.validate_padding(s)
+              if isinstance(s, str)
+              else types.validate_explicit_padding(s)
               for s in self.spatial_padding
           ),
       )
@@ -853,6 +917,9 @@ class MaxPooling3D(Pooling3DMixin, BaseMaxPooling):
       object.__setattr__(
           self, 'dilation_rate', utils.normalize_ntuple(self.dilation_rate, 3)
       )
+      _validate_positive_tuple(self.pool_size, 'pool_size')
+      _validate_positive_tuple(self.strides, 'strides')
+      _validate_positive_tuple(self.dilation_rate, 'dilation_rate')
 
     def make(self) -> 'MaxPooling3D':
       return MaxPooling3D(self, name=self.name)
@@ -900,7 +967,9 @@ class AveragePooling3D(Pooling3DMixin, BaseAveragePooling):
           self,
           'spatial_padding',
           tuple(
-              types.validate_padding(s) if isinstance(s, str) else s
+              types.validate_padding(s)
+              if isinstance(s, str)
+              else types.validate_explicit_padding(s)
               for s in self.spatial_padding
           ),
       )
@@ -913,6 +982,9 @@ class AveragePooling3D(Pooling3DMixin, BaseAveragePooling):
       object.__setattr__(
           self, 'dilation_rate', utils.normalize_ntuple(self.dilation_rate, 3)
       )
+      _validate_positive_tuple(self.pool_size, 'pool_size')
+      _validate_positive_tuple(self.strides, 'strides')
+      _validate_positive_tuple(self.dilation_rate, 'dilation_rate')
 
     def make(self) -> 'AveragePooling3D':
       return AveragePooling3D(self, name=self.name)

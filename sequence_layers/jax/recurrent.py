@@ -109,6 +109,12 @@ class LSTM(types.SequenceLayer):
     # An optional name for the layer.
     name: str | None = None
 
+    def __post_init__(self):
+      if self.units <= 0:
+        raise ValueError(
+            f'Expected positive integer `units`, got {self.units=}.'
+        )
+
     def make(self) -> 'LSTM':
       return LSTM(self, name=self.name)
 
@@ -121,6 +127,13 @@ class LSTM(types.SequenceLayer):
       *,
       constants: types.Constants | None = None,
   ) -> types.Shape:
+    del constants
+    input_shape = tuple(input_shape)
+    if len(input_shape) != 1 or input_shape[0] <= 0:
+      raise ValueError(
+          'LSTM requires rank 3 input with positive channels, got:'
+          f' {(None, None) + input_shape}'
+      )
     return (self.config.units,)
 
   @nn.nowrap
@@ -130,6 +143,12 @@ class LSTM(types.SequenceLayer):
       *,
       constants: types.Constants | None = None,
   ) -> types.DType:
+    del constants
+    if not utils.is_inexact(input_dtype):
+      raise ValueError(
+          'LSTM requires floating-point or complex input dtype, got'
+          f' {input_dtype=}.'
+      )
     return utils.get_promoted_dtype(
         input_dtype, self.config.param_dtype, dtype=self.config.compute_dtype
     )
@@ -327,9 +346,12 @@ class GRU(types.SequenceLayer):
       *,
       constants: types.Constants | None = None,
   ) -> types.Shape:
-    if len(input_shape) != 1:
+    del constants
+    input_shape = tuple(input_shape)
+    if len(input_shape) != 1 or input_shape[0] <= 0:
       raise ValueError(
-          f'GRU requires rank 3 input, got: {(None, None) + tuple(input_shape)}'
+          'GRU requires rank 3 input with positive channels, got:'
+          f' {(None, None) + input_shape}'
       )
     return (self.config.units,)
 
@@ -340,6 +362,12 @@ class GRU(types.SequenceLayer):
       *,
       constants: types.Constants | None = None,
   ) -> types.DType:
+    del constants
+    if not utils.is_inexact(input_dtype):
+      raise ValueError(
+          'GRU requires floating-point or complex input dtype, got'
+          f' {input_dtype=}.'
+      )
     return utils.get_promoted_dtype(
         input_dtype, self.config.param_dtype, dtype=self.config.compute_dtype
     )
@@ -628,6 +656,18 @@ class RGLRU(types.SequenceLayer):
     name: str | None = None
 
     def __post_init__(self):
+      if self.units <= 0:
+        raise ValueError(
+            f'Expected positive integer `units`, got {self.units=}.'
+        )
+      if self.num_heads <= 0:
+        raise ValueError(
+            f'Expected positive integer `num_heads`, got {self.num_heads=}.'
+        )
+      if self.min_rad < 0.0 or self.min_rad > 0.999:
+        raise ValueError(
+            f'Expected `min_rad` in [0.0, 0.999], got {self.min_rad=}.'
+        )
       if not self.only_real:
         if self.units % 2 != 0:
           raise ValueError(
@@ -673,6 +713,13 @@ class RGLRU(types.SequenceLayer):
       *,
       constants: types.Constants | None = None,
   ) -> types.Shape:
+    del constants
+    input_shape = tuple(input_shape)
+    if len(input_shape) != 1 or input_shape[0] != self.config.units:
+      raise ValueError(
+          f'RGLRU requires rank 3 input with channel size {self.config.units=},'
+          f' got channel shape {input_shape}.'
+      )
     return (self.config.units,)
 
   @nn.nowrap
@@ -682,6 +729,11 @@ class RGLRU(types.SequenceLayer):
       *,
       constants: types.Constants | None = None,
   ) -> types.DType:
+    del constants
+    if not utils.is_floating(input_dtype):
+      raise ValueError(
+          f'RGLRU requires a floating-point input dtype, got {input_dtype=}.'
+      )
     return utils.get_promoted_dtype(
         input_dtype, self.config.param_dtype, dtype=self.config.compute_dtype
     )
@@ -989,6 +1041,20 @@ class CumulativeSumAcrossTime(
   def receptive_field_per_step(self) -> dict[int, types.ReceptiveField]:
     return {0: (-np.inf, 0)}
 
+  @nn.nowrap
+  def get_output_dtype(
+      self,
+      input_dtype: types.DType,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.DType:
+    del constants
+    if jnp.dtype(input_dtype) == jnp.bool_:
+      raise ValueError(
+          'CumulativeSumAcrossTime does not support boolean input dtype.'
+      )
+    return input_dtype
+
   @types.check_layer
   def layer(
       self,
@@ -1023,6 +1089,8 @@ class CumulativeSumAcrossTime(
       constants: types.Constants | None = None,
   ) -> tuple[types.Sequence, types.State]:
     del training, constants
+    if x.shape[1] == 0:
+      return types.Sequence(x.values, x.mask), state
     running_sum = state
     x_valid = x.mask_invalid(0.0)
     running_sum_expanded = jnp.expand_dims(running_sum, axis=1)
@@ -1060,6 +1128,20 @@ class CumulativeAverageAcrossTime(
   @property
   def receptive_field_per_step(self) -> dict[int, types.ReceptiveField]:
     return {0: (-np.inf, 0)}
+
+  @nn.nowrap
+  def get_output_dtype(
+      self,
+      input_dtype: types.DType,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.DType:
+    del constants
+    if jnp.dtype(input_dtype) == jnp.bool_:
+      raise ValueError(
+          'CumulativeAverageAcrossTime does not support boolean input dtype.'
+      )
+    return input_dtype
 
   @types.check_layer
   def layer(
@@ -1104,6 +1186,8 @@ class CumulativeAverageAcrossTime(
       constants: types.Constants | None = None,
   ) -> tuple[types.Sequence, types.State]:
     del training, constants
+    if x.shape[1] == 0:
+      return types.Sequence(x.values, x.mask), state
     running_sum, running_count = state
 
     x_valid = x.mask_invalid(0.0)

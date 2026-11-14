@@ -390,8 +390,12 @@ class BlockwiseDotProductSelfAttention(types.Emitting):
       *,
       constants: types.Constants | None = None,
   ) -> types.DType:
-    return utils.get_promoted_dtype(
-        input_dtype, self.config.param_dtype, dtype=self.config.compute_dtype
+    del constants
+    return common.get_attention_output_dtype(
+        type(self).__name__,
+        input_dtype,
+        self.config.param_dtype,
+        self.config.compute_dtype,
     )
 
   @nn.nowrap

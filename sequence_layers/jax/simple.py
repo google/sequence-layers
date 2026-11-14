@@ -278,11 +278,7 @@ class Affine(types.PreservesType, types.Stateless):
       training: bool,
       constants: types.Constants | None = None,
   ) -> types.Sequence:
-    del training
-    # This will validate the shapes by the call to broadcast_shapes.
-    # Throws a ValueError when the shapes do not match.
-    _ = self.get_output_shape(x.shape[2:])
-
+    del training, constants
     if self.config.use_scale:
       x = x.apply_values(lambda v: v * self.scale.astype(v.dtype))
     if self.config.use_bias:
@@ -401,6 +397,21 @@ class Mod(StatelessPointwiseBroadcasting):
   def _broadcast_parameter(self) -> np.ndarray:
     return _to_array(self.config.divisor)
 
+  @nn.nowrap
+  def get_output_dtype(
+      self,
+      input_dtype: types.DType,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.DType:
+    del constants
+    if not (utils.is_floating(input_dtype) or utils.is_integral(input_dtype)):
+      raise ValueError(
+          'Mod requires a real floating-point or integer input dtype, got'
+          f' {input_dtype=}.'
+      )
+    return input_dtype
+
   @types.check_layer
   def layer(
       self,
@@ -460,6 +471,28 @@ class Minimum(StatelessPointwiseBroadcasting):
     return x.apply_values(lambda v: jnp.minimum(v, parameter.astype(v.dtype)))
 
 
+def _require_floating_dtype(
+    input_dtype: types.DType, layer_name: str
+) -> types.DType:
+  if not utils.is_floating(input_dtype):
+    raise ValueError(
+        f'{layer_name} requires a floating-point input dtype, got'
+        f' {input_dtype=}.'
+    )
+  return input_dtype
+
+
+def _require_inexact_dtype(
+    input_dtype: types.DType, layer_name: str
+) -> types.DType:
+  if not utils.is_inexact(input_dtype):
+    raise ValueError(
+        f'{layer_name} requires floating-point or complex input dtype, got'
+        f' {input_dtype=}.'
+    )
+  return input_dtype
+
+
 class _ReduceChannels(
     types.PreservesType, types.Stateless, metaclass=abc.ABCMeta
 ):
@@ -515,6 +548,11 @@ class _ReduceChannels(
             f'Reduction axis {a} is invalid for input shape {input_shape}.'
             ' The batch and time dimensions cannot be reduced over.'
         )
+    if len(set(axis)) != len(axis):
+      raise ValueError(
+          f'Duplicate reduction axes {self.config.axis} for input shape'
+          f' {input_shape}.'
+      )
     return tuple(axis)
 
   @nn.nowrap
@@ -539,7 +577,7 @@ class _ReduceChannels(
       training: bool,
       constants: types.Constants | None = None,
   ) -> types.Sequence:
-    del training
+    del training, constants
     axis = self._validate_axis(x.channel_shape)
     return x.apply_values_masked(
         self._reduce_fn, axis=axis, keepdims=self.config.keepdims
@@ -555,6 +593,16 @@ class Mean(_ReduceChannels):
 
     def make(self) -> 'Mean':
       return Mean(self, name=self.name)
+
+  @nn.nowrap
+  def get_output_dtype(
+      self,
+      input_dtype: types.DType,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.DType:
+    del constants
+    return _require_inexact_dtype(input_dtype, type(self).__name__)
 
   @property
   def _reduce_fn(self) -> Callable[..., jax.Array]:
@@ -600,6 +648,18 @@ class Sum(_ReduceChannels):
 
     def make(self) -> 'Sum':
       return Sum(self, name=self.name)
+
+  @nn.nowrap
+  def get_output_dtype(
+      self,
+      input_dtype: types.DType,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.DType:
+    del constants
+    if jnp.dtype(input_dtype) == jnp.bool_:
+      raise ValueError('Sum does not support boolean input dtype.')
+    return input_dtype
 
   @property
   def _reduce_fn(self) -> Callable[..., jax.Array]:
@@ -697,17 +757,8 @@ class _BaseGatedUnit(types.PreservesType, types.Stateless):
       training: bool,
       constants: types.Constants | None = None,
   ) -> types.Sequence:
-    if x.ndim < 3:
-      raise ValueError(
-          f'Input ({x.values.shape=}) to {self} must have at least 1 channel'
-          ' dimension.'
-      )
+    del training, constants
     channels = x.values.shape[-1]
-    if channels % 2 != 0:
-      raise ValueError(
-          f'Final dimension of input ({x.values.shape=}) to {self} must have an'
-          ' even number of channels.'
-      )
     if self.config.interleave:
       feature_gate = x.values.reshape(*x.values.shape[:-1], channels // 2, 2)
       feature, gate = jnp.split(feature_gate, 2, axis=-1)
@@ -729,10 +780,12 @@ class _BaseGatedUnit(types.PreservesType, types.Stateless):
       *,
       constants: types.Constants | None = None,
   ) -> types.Shape:
-    if not input_shape:
+    del constants
+    input_shape = tuple(input_shape)
+    if not input_shape or input_shape[-1] <= 0:
       raise ValueError(
-          f'Input ({input_shape=}) to {self} must have at least 1 channel'
-          ' dimension.'
+          f'{type(self).__name__} requires at least rank 3 input with positive'
+          f' channels, got {input_shape=}.'
       )
     channels = input_shape[-1]
     if channels % 2 != 0:
@@ -740,7 +793,27 @@ class _BaseGatedUnit(types.PreservesType, types.Stateless):
           f'Final dimension of input ({input_shape=}) to {self} must have an'
           ' even number of channels.'
       )
-    return tuple(input_shape[:-1]) + (channels // 2,)
+    return input_shape[:-1] + (channels // 2,)
+
+  @nn.nowrap
+  def get_output_dtype(
+      self,
+      input_dtype: types.DType,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.DType:
+    del constants
+    if (
+        self.config.feature_activation is not None
+        or self.config.gate_activation is not None
+    ):
+      return _require_inexact_dtype(input_dtype, type(self).__name__)
+    if jnp.dtype(input_dtype) == jnp.bool_:
+      raise ValueError(
+          f'{type(self).__name__} does not support boolean inputs, got'
+          f' {input_dtype=}.'
+      )
+    return input_dtype
 
 
 class GatedUnit(_BaseGatedUnit):
@@ -860,12 +933,19 @@ class GradientClipping(types.PreservesType, types.StatelessPointwise):
 
   @dataclasses.dataclass(frozen=True)
   class Config(types.SequenceLayerConfig):
+    """Config for GradientClipping."""
+
     clip_value: float
     # An optional name for the layer.
     name: str | None = None
 
+    def __post_init__(self):
+      if self.clip_value <= 0:
+        raise ValueError(
+            f'Expected positive `clip_value`, got {self.clip_value=}.'
+        )
+
     def make(self) -> 'GradientClipping':
-      assert self.clip_value > 0
       return GradientClipping(self, name=self.name)
 
   config: Config
@@ -1252,6 +1332,7 @@ class Snake(types.StatelessPointwiseFunctor):
       constants: types.Constants | None = None,
   ) -> types.DType:
     del constants
+    _require_floating_dtype(input_dtype, type(self).__name__)
     return utils.get_promoted_dtype(input_dtype, self.config.param_dtype)
 
   @nn.compact
@@ -1302,6 +1383,18 @@ class Tanh(types.PreservesType, types.StatelessPointwiseFunctor):
     return False
 
   @nn.nowrap
+  def get_output_dtype(
+      self,
+      input_dtype: types.DType,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.DType:
+    del constants
+    if self.config.in_at_least_fp32:
+      return _require_floating_dtype(input_dtype, type(self).__name__)
+    return _require_inexact_dtype(input_dtype, type(self).__name__)
+
+  @nn.nowrap
   def fn(
       self,
       values: types.ValuesT,
@@ -1325,6 +1418,21 @@ class Relu(types.PreservesType, types.StatelessPointwiseFunctor):
   @property
   def mask_required(self):
     return False
+
+  @nn.nowrap
+  def get_output_dtype(
+      self,
+      input_dtype: types.DType,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.DType:
+    del constants
+    if not (utils.is_floating(input_dtype) or utils.is_integral(input_dtype)):
+      raise ValueError(
+          'Relu requires floating-point or integer input dtype, got'
+          f' {input_dtype=}.'
+      )
+    return input_dtype
 
   @nn.nowrap
   def fn(
@@ -1352,6 +1460,16 @@ class LeakyRelu(types.PreservesType, types.StatelessPointwiseFunctor):
   @property
   def mask_required(self):
     return False
+
+  @nn.nowrap
+  def get_output_dtype(
+      self,
+      input_dtype: types.DType,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.DType:
+    del constants
+    return _require_floating_dtype(input_dtype, type(self).__name__)
 
   @nn.nowrap
   def fn(
@@ -1392,6 +1510,16 @@ class PRelu(types.PreservesType, types.StatelessPointwiseFunctor):
     return False
 
   @nn.nowrap
+  def get_output_dtype(
+      self,
+      input_dtype: types.DType,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.DType:
+    del constants
+    return _require_floating_dtype(input_dtype, type(self).__name__)
+
+  @nn.nowrap
   def fn(
       self,
       values: types.ValuesT,
@@ -1420,6 +1548,16 @@ class Elu(types.PreservesType, types.StatelessPointwiseFunctor):
   config: Config
 
   @nn.nowrap
+  def get_output_dtype(
+      self,
+      input_dtype: types.DType,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.DType:
+    del constants
+    return _require_floating_dtype(input_dtype, type(self).__name__)
+
+  @nn.nowrap
   def fn(
       self,
       values: types.ValuesT,
@@ -1443,6 +1581,16 @@ class Exp(types.PreservesType, types.StatelessPointwiseFunctor):
   config: Config
 
   @nn.nowrap
+  def get_output_dtype(
+      self,
+      input_dtype: types.DType,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.DType:
+    del constants
+    return _require_inexact_dtype(input_dtype, type(self).__name__)
+
+  @nn.nowrap
   def fn(
       self,
       values: types.ValuesT,
@@ -1463,6 +1611,16 @@ class Log(types.PreservesType, types.StatelessPointwiseFunctor):
       return Log(self, name=self.name)
 
   config: Config
+
+  @nn.nowrap
+  def get_output_dtype(
+      self,
+      input_dtype: types.DType,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.DType:
+    del constants
+    return _require_inexact_dtype(input_dtype, type(self).__name__)
 
   @nn.nowrap
   def fn(
@@ -1501,6 +1659,17 @@ class Power(types.StatelessPointwiseFunctor):
       constants: types.Constants | None = None,
   ) -> types.DType:
     del constants
+    if jnp.dtype(input_dtype) == jnp.bool_:
+      raise ValueError('Power does not support boolean input dtype.')
+    if isinstance(self.config.power, complex):
+      if (
+          self.config.power.imag != 0
+          or self.config.power.real < 0
+          or not float(self.config.power.real).is_integer()
+      ):
+        _require_inexact_dtype(input_dtype, type(self).__name__)
+    elif self.config.power < 0 or not float(self.config.power).is_integer():
+      _require_inexact_dtype(input_dtype, type(self).__name__)
     return jnp.result_type(input_dtype, self.config.power)
 
   @nn.nowrap
@@ -1528,6 +1697,16 @@ class Sigmoid(types.PreservesType, types.StatelessPointwiseFunctor):
   config: Config
 
   @nn.nowrap
+  def get_output_dtype(
+      self,
+      input_dtype: types.DType,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.DType:
+    del constants
+    return _require_floating_dtype(input_dtype, type(self).__name__)
+
+  @nn.nowrap
   def fn(
       self,
       values: types.ValuesT,
@@ -1550,6 +1729,16 @@ class Softplus(types.PreservesType, types.StatelessPointwiseFunctor):
       return Softplus(self, name=self.name)
 
   config: Config
+
+  @nn.nowrap
+  def get_output_dtype(
+      self,
+      input_dtype: types.DType,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.DType:
+    del constants
+    return _require_floating_dtype(input_dtype, type(self).__name__)
 
   @nn.nowrap
   def fn(
@@ -1579,17 +1768,47 @@ class Softmax(types.PreservesType, types.StatelessPointwiseFunctor):
   config: Config
 
   @nn.nowrap
+  def _validate_axis(self, input_shape: types.ShapeLike) -> int:
+    ndim = len(input_shape) + 2
+    axis = (
+        self.config.axis if self.config.axis >= 0 else ndim + self.config.axis
+    )
+    if axis < 2 or axis >= ndim:
+      raise ValueError(
+          'Softmax axis must refer to a channels dimension (got'
+          f' axis={self.config.axis} for channel shape={input_shape}).'
+      )
+    return axis
+
+  @nn.nowrap
+  def get_output_shape(
+      self,
+      input_shape: types.ShapeLike,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.Shape:
+    del constants
+    input_shape = tuple(input_shape)
+    self._validate_axis(input_shape)
+    return input_shape
+
+  @nn.nowrap
+  def get_output_dtype(
+      self,
+      input_dtype: types.DType,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.DType:
+    del constants
+    return _require_floating_dtype(input_dtype, type(self).__name__)
+
+  @nn.nowrap
   def fn(
       self,
       values: types.ValuesT,
       mask: types.MaskT,
   ) -> tuple[types.ValuesT, types.MaskT]:
-    axis = self.config.axis
-    if (axis if axis >= 0 else values.ndim + axis) < 2:
-      raise ValueError(
-          'The softmax cannot be applied on the batch or time dimension (got'
-          f' {axis=} for shape={values.shape})'
-      )
+    axis = self._validate_axis(values.shape[2:])
     softmax_fn = utils.maybe_in_at_least_fp32(self.config.in_at_least_fp32)(
         functools.partial(jax.nn.softmax, axis=axis)
     )
@@ -1613,6 +1832,16 @@ class Swish(types.PreservesType, types.StatelessPointwiseFunctor):
   @property
   def mask_required(self):
     return False
+
+  @nn.nowrap
+  def get_output_dtype(
+      self,
+      input_dtype: types.DType,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.DType:
+    del constants
+    return _require_floating_dtype(input_dtype, type(self).__name__)
 
   @nn.nowrap
   def fn(
@@ -1642,6 +1871,16 @@ class Gelu(types.PreservesType, types.StatelessPointwiseFunctor):
   @property
   def mask_required(self):
     return False
+
+  @nn.nowrap
+  def get_output_dtype(
+      self,
+      input_dtype: types.DType,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.DType:
+    del constants
+    return _require_floating_dtype(input_dtype, type(self).__name__)
 
   @nn.nowrap
   def fn(
@@ -1689,6 +1928,7 @@ class Slice(types.PreservesType, types.Stateless):
   config: Config
 
   def _validate_slice_for_input_shape(self, input_shape: types.ShapeLike):
+    input_shape = tuple(input_shape)
     # None (jnp.newaxis) dimensions are expansions.
     non_none_dimensions = sum(1 for s in self.config.slices if s is not None)
     if non_none_dimensions != len(input_shape):
@@ -1696,6 +1936,27 @@ class Slice(types.PreservesType, types.Stateless):
           'Slice has wrong size for input: input_shape=%s slices=%s'
           % (input_shape, self.config.slices)
       )
+    input_index = 0
+    for slice_i in self.config.slices:
+      if isinstance(slice_i, tuple):
+        if len(slice_i) > 3:
+          raise ValueError(f'Invalid slice tuple: {slice_i}')
+        if len(slice_i) == 3 and slice_i[2] == 0:
+          raise ValueError(f'Slice step cannot be zero: {slice_i}')
+        input_index += 1
+      elif isinstance(slice_i, int):
+        dim = input_shape[input_index]
+        if slice_i < -dim or slice_i >= dim:
+          raise ValueError(
+              f'Slice index {slice_i} out of bounds for dimension size {dim}.'
+          )
+        input_index += 1
+      elif slice_i is None:
+        pass
+      else:
+        raise NotImplementedError(
+            f'Unsupported slice type: {type(slice_i)}, {slice_i}'
+        )
 
   def get_output_shape(
       self,
@@ -1785,7 +2046,7 @@ class Flatten(types.PreservesType, types.Stateless):
   ) -> types.Sequence:
     del training
     batch_size, time = x.values.shape[:2]
-    num_elements = np.prod(x.channel_shape)
+    num_elements = math.prod(x.channel_shape)
     return x.apply_values_masked(jnp.reshape, [batch_size, time, num_elements])
 
 
@@ -1794,11 +2055,17 @@ class OneHot(types.Stateless):
 
   @dataclasses.dataclass(frozen=True)
   class Config(types.SequenceLayerConfig):
+    """Config for OneHot."""
+
     depth: int
     # The dtype of the layer's computations.
     compute_dtype: types.DType = jnp.float32
     # An optional name for the layer.
     name: str | None = None
+
+    def __post_init__(self):
+      if self.depth <= 0:
+        raise ValueError(f'Expected positive `depth`, got {self.depth=}.')
 
     def make(self) -> 'OneHot':
       return OneHot(self, name=self.name)
@@ -1841,7 +2108,6 @@ class OneHot(types.Stateless):
       constants: types.Constants | None = None,
   ) -> types.Sequence:
     del training
-    self._validate(x.dtype)
     # "0" is mapped to "[1] + [0] * (depth - 1)", so mask status is not
     # preserved.
     return x.apply_values(
@@ -1875,6 +2141,16 @@ class Embedding(types.Stateless):
     name: str | None = None
     embedding_param_name: str = 'embedding'
     projectable: bool = True
+
+    def __post_init__(self):
+      if self.dimension <= 0:
+        raise ValueError(
+            f'Expected positive `dimension`, got {self.dimension=}.'
+        )
+      if self.num_embeddings <= 0:
+        raise ValueError(
+            f'Expected positive `num_embeddings`, got {self.num_embeddings=}.'
+        )
 
     def make(self) -> 'Embedding':
       return Embedding(self, name=self.name)
@@ -1932,7 +2208,6 @@ class Embedding(types.Stateless):
       training: bool,
       constants: types.Constants | None = None,
   ) -> types.Sequence:
-    self._validate(x.dtype)
     embedding = self.embedding
     (embedding,) = nn.dtypes.promote_dtype(
         embedding, dtype=self.config.compute_dtype, inexact=False
@@ -2026,6 +2301,8 @@ class EmbeddingTranspose(types.Stateless):
       *,
       constants: types.Constants | None = None,
   ) -> types.DType:
+    del constants
+    _require_inexact_dtype(input_dtype, type(self).__name__)
     return utils.get_promoted_dtype(
         input_dtype,
         self.config.param_dtype or self.embedding.config.param_dtype,
@@ -2040,6 +2317,7 @@ class EmbeddingTranspose(types.Stateless):
       *,
       constants: types.Constants | None = None,
   ) -> types.Shape:
+    input_shape = tuple(input_shape)
     if (
         not input_shape
         or input_shape[-1] != self.config.embedding.config.dimension
@@ -2175,6 +2453,11 @@ class Reshape(types.PreservesType, types.Stateless):
     def __post_init__(self):
       # Use hashable types for sequences.
       object.__setattr__(self, 'output_shape', tuple(self.output_shape))
+      if any(d <= 0 for d in self.output_shape):
+        raise ValueError(
+            'Expected positive `output_shape` dimensions, got'
+            f' {self.output_shape=}.'
+        )
 
     def make(self) -> 'Reshape':
       return Reshape(self, name=self.name)
@@ -2209,7 +2492,6 @@ class Reshape(types.PreservesType, types.Stateless):
       training: bool,
       constants: types.Constants | None = None,
   ) -> types.Sequence:
-    self._validate_output_shape(x.channel_shape)
     return x.apply_values_masked(
         lambda v: jnp.reshape(v, v.shape[:2] + self.config.output_shape)
     )
@@ -2248,6 +2530,11 @@ class GlobalReshape(types.PreservesType, types.Stateless):
     def __post_init__(self):
       # Use hashable types for sequences.
       object.__setattr__(self, 'output_shape', tuple(self.output_shape))
+      if not self.output_shape or any(d < 0 for d in self.output_shape):
+        raise ValueError(
+            'GlobalReshape requires non-empty non-negative `output_shape`, got'
+            f' {self.output_shape=}.'
+        )
 
     def make(self) -> 'GlobalReshape':
       return GlobalReshape(self, name=self.name)
@@ -2427,7 +2714,7 @@ class SwapAxes(_BaseTranspose):
     if 0 in axes or 1 in axes:
       raise ValueError("Can't move batch or time dimension.")
     axis1, axis2 = axes
-    if axis1 < 1 or axis1 >= ndim or axis2 < 1 or axis2 >= ndim:
+    if axis1 < 2 or axis1 >= ndim or axis2 < 2 or axis2 >= ndim:
       raise ValueError(
           f'Out of bound axis (got {axis1=} {axis2=} for {ndim=}).'
       )
@@ -2484,6 +2771,20 @@ class MoveAxis(_BaseTranspose):
 
     if 0 in source or 1 in source or 0 in destination or 1 in destination:
       raise ValueError("Can't move batch or time dimension.")
+    if any(a < 2 or a >= ndim for a in source) or any(
+        a < 2 or a >= ndim for a in destination
+    ):
+      raise ValueError(
+          f'Out of bound MoveAxis axes (got {source=} {destination=} for'
+          f' {ndim=}).'
+      )
+    if len(set(source)) != len(source) or len(set(destination)) != len(
+        destination
+    ):
+      raise ValueError(
+          'MoveAxis source and destination must not contain duplicates (got'
+          f' {source=} {destination=}).'
+      )
 
     perm = [i for i in range(ndim) if i not in source]
     for dest, src in sorted(zip(destination, source, strict=True)):
@@ -2548,11 +2849,18 @@ class Dropout(types.PreservesType, types.StatelessPointwise):
 
   @dataclasses.dataclass(frozen=True)
   class Config(types.SequenceLayerConfig):
+    """Config for Dropout."""
+
     rate: float = 0.0
     broadcast_dims: TypingSequence[int] = ()
     rng_collection: str = 'dropout'
     # An optional name for the layer.
     name: str | None = None
+
+    def __post_init__(self):
+      object.__setattr__(self, 'broadcast_dims', tuple(self.broadcast_dims))
+      if not 0.0 <= self.rate <= 1.0:
+        raise ValueError(f'Dropout rate must be in [0, 1], got {self.rate=}.')
 
     def make(self) -> 'Dropout':
       return Dropout(self, name=self.name)
@@ -2743,6 +3051,17 @@ class AddNoise(types.PreservesType, types.PreservesShape, types.SequenceLayer):
     return jax.random.key_data(jax.random.split(rng, batch_size))
 
   @override
+  @nn.nowrap
+  def get_output_dtype(
+      self,
+      input_dtype: types.DType,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.DType:
+    del constants
+    return _require_floating_dtype(input_dtype, type(self).__name__)
+
+  @override
   @nn.compact
   @types.check_layer
   def layer(
@@ -2812,6 +3131,10 @@ class Downsample1D(types.PreservesType, types.PreservesShape, types.Stateless):
     # An optional name for the layer.
     name: str | None = None
 
+    def __post_init__(self):
+      if self.rate <= 0:
+        raise ValueError(f'Expected positive `rate`, got {self.rate=}.')
+
     def make(self) -> 'Downsample1D':
       return Downsample1D(self, name=self.name)
 
@@ -2850,6 +3173,10 @@ class Upsample1D(types.PreservesType, types.PreservesShape, types.Stateless):
     rate: int
     # An optional name for the layer.
     name: str | None = None
+
+    def __post_init__(self):
+      if self.rate <= 0:
+        raise ValueError(f'Expected positive `rate`, got {self.rate=}.')
 
     def make(self) -> 'Upsample1D':
       return Upsample1D(self, name=self.name)
@@ -2892,7 +3219,10 @@ class Upsample2D(types.PreservesType, types.Stateless):
     name: str | None = None
 
     def __post_init__(self):
-      object.__setattr__(self, 'rate', utils.normalize_2tuple(self.rate))
+      rate = utils.normalize_2tuple(self.rate)
+      object.__setattr__(self, 'rate', rate)
+      if any(r <= 0 for r in rate):
+        raise ValueError(f'Expected positive `rate`, got {rate=}.')
 
     def make(self) -> 'Upsample2D':
       return Upsample2D(self, name=self.name)
@@ -2918,10 +3248,12 @@ class Upsample2D(types.PreservesType, types.Stateless):
       *,
       constants: types.Constants | None = None,
   ) -> types.Shape:
-    if len(input_shape) != 2:
+    del constants
+    input_shape = tuple(input_shape)
+    if len(input_shape) != 2 or input_shape[0] < 0 or input_shape[1] <= 0:
       raise ValueError(
-          'Upsample2D requires rank 4 input got:'
-          f' {(None, None) + tuple(input_shape)}'
+          'Upsample2D requires rank 4 input with positive channels, got:'
+          f' {(None, None) + input_shape}'
       )
 
     return (
@@ -3105,6 +3437,7 @@ class Argmax(types.Stateless):
       training: bool,
       constants: types.Constants | None = None,
   ) -> types.Sequence:
+    del training, constants
     return x.apply_values(jnp.argmax, axis=-1)
 
   @nn.nowrap
@@ -3114,7 +3447,14 @@ class Argmax(types.Stateless):
       *,
       constants: types.Constants | None = None,
   ) -> types.Shape:
-    return tuple(input_shape[:-1])
+    del constants
+    input_shape = tuple(input_shape)
+    if not input_shape or input_shape[-1] <= 0:
+      raise ValueError(
+          'Argmax requires at least rank 3 input, got channel shape'
+          f' {input_shape}.'
+      )
+    return input_shape[:-1]
 
   @nn.nowrap
   def get_output_dtype(
@@ -3123,6 +3463,12 @@ class Argmax(types.Stateless):
       *,
       constants: types.Constants | None = None,
   ) -> types.DType:
+    del constants
+    if not (utils.is_floating(input_dtype) or utils.is_integral(input_dtype)):
+      raise ValueError(
+          'Argmax requires floating-point or integer input dtype, got'
+          f' {input_dtype=}.'
+      )
     return jnp.int32
 
 
@@ -3310,6 +3656,10 @@ class Squeeze(types.PreservesType, types.Stateless):
     # An optional name for the layer.
     name: str | None = None
 
+    def __post_init__(self):
+      if self.axis is not None and not isinstance(self.axis, int):
+        object.__setattr__(self, 'axis', tuple(self.axis))
+
     def make(self) -> 'Squeeze':
 
       axis = self.axis
@@ -3324,15 +3674,31 @@ class Squeeze(types.PreservesType, types.Stateless):
   config: Config
 
   def _validate_axis(self, input_shape: types.ShapeLike) -> tuple[int, ...]:
+    input_shape = tuple(input_shape)
     axis = self.config.axis
-
-    if isinstance(axis, int):
-      return (axis,)
 
     if axis is None:
       return tuple(a + 2 for a, n in enumerate(input_shape) if n == 1)
 
-    return tuple(axis)
+    ndim = 2 + len(input_shape)
+    raw_axes = (axis,) if isinstance(axis, int) else tuple(axis)
+    resolved = []
+    for a in raw_axes:
+      norm_a = a + ndim if a < 0 else a
+      if norm_a < 2 or norm_a >= ndim:
+        raise ValueError(
+            f'Squeeze axis {a} out of bounds for input channel shape'
+            f' {input_shape}.'
+        )
+      if input_shape[norm_a - 2] != 1:
+        raise ValueError(
+            f'Cannot squeeze axis {a} with size {input_shape[norm_a - 2]} != 1'
+            f' for channel shape {input_shape}.'
+        )
+      resolved.append(norm_a)
+    if len(set(resolved)) != len(resolved):
+      raise ValueError(f'Duplicate axes in Squeeze: {self.config.axis}.')
+    return tuple(resolved)
 
   @nn.nowrap
   def get_output_shape(
@@ -3342,11 +3708,11 @@ class Squeeze(types.PreservesType, types.Stateless):
       constants: types.Constants | None = None,
   ) -> types.Shape:
     del constants
-    axis = self._validate_axis(input_shape)
-    return jax.eval_shape(
-        lambda v: jnp.squeeze(v, axis=axis),
-        types.ShapeDType((0, 1) + tuple(input_shape), jnp.float32),
-    ).shape[2:]
+    input_shape = tuple(input_shape)
+    squeezed = set(self._validate_axis(input_shape))
+    return tuple(
+        d for i, d in enumerate(input_shape) if (i + 2) not in squeezed
+    )
 
   @types.check_layer
   def layer(

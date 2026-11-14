@@ -25,6 +25,7 @@ import jax.numpy as jnp
 import numpy as np
 from sequence_layers.jax import convolution
 from sequence_layers.jax import signal
+from sequence_layers.jax import utils
 from sequence_layers.jax._src import types
 
 __all__ = (
@@ -77,6 +78,14 @@ class Frame(types.PreservesType, types.SequenceLayer):
     name: str | None = None
 
     def __post_init__(self):
+      if self.frame_length <= 0:
+        raise ValueError(
+            'frame_length must be positive, got: %d' % self.frame_length
+        )
+      if self.frame_step <= 0:
+        raise ValueError(
+            'frame_step must be positive, got: %d' % self.frame_step
+        )
       if isinstance(self.padding, str):
         object.__setattr__(
             self, 'padding', types.validate_padding(self.padding)
@@ -374,6 +383,16 @@ class OverlapAdd(types.PreservesType, types.SequenceLayer):
     name: str | None = None
 
     def __post_init__(self):
+      if self.frame_length <= 0:
+        raise ValueError(
+            'frame_length must be positive, got: %d' % self.frame_length
+        )
+      if self.frame_step <= 0:
+        raise ValueError(
+            'frame_step must be positive, got: %d' % self.frame_step
+        )
+      if self.frame_length < self.frame_step:
+        raise ValueError('frame_length must be at least frame_step.')
       object.__setattr__(self, 'padding', types.validate_padding(self.padding))
 
       if self.padding not in (
@@ -473,8 +492,6 @@ class OverlapAdd(types.PreservesType, types.SequenceLayer):
       training: bool,
       constants: types.Constants | None = None,
   ) -> types.Sequence:
-    self._validate_input_shape(x.channel_spec.shape)
-
     if self.config.frame_length > 1:
       x = x.mask_invalid()
 
@@ -533,7 +550,6 @@ class OverlapAdd(types.PreservesType, types.SequenceLayer):
       training: bool,
       constants: types.Constants | None = None,
   ) -> tuple[types.Sequence, types.State]:
-
     if self.config.frame_length > 1:
       x = x.mask_invalid()
 
@@ -687,6 +703,11 @@ class FFTBase(types.Stateless, metaclass=abc.ABCMeta):
         self._axis, (None, None) + tuple(input_shape)
     )
     axis -= 2
+    if input_shape[axis] <= 0:
+      raise ValueError(
+          f'Expected positive input size along FFT axis {self._axis}, got'
+          f' {input_shape[axis]}.'
+      )
     input_shape[axis] = self._get_output_length(input_shape[axis])
     return tuple(input_shape)
 
@@ -698,10 +719,7 @@ class FFTBase(types.Stateless, metaclass=abc.ABCMeta):
       training: bool,
       constants: types.Constants | None = None,
   ) -> types.Sequence:
-    del training
-    if x.ndim <= 2:
-      raise ValueError('FFT requires an input of rank at least 3.')
-
+    del training, constants
     axis = _validate_and_normalize_axis(self._axis, x.shape)
     fft_fn = self._get_fft_fn()
     return fft_fn(x, axis=axis)
@@ -718,10 +736,30 @@ class FFT(types.PreservesType, FFTBase):
     # An optional name for the layer.
     name: str | None = None
 
+    def __post_init__(self):
+      _validate(self.fft_length, self.padding)
+
     def make(self) -> 'FFT':
       return FFT(self, name=self.name)
 
   config: Config
+
+  def setup(self) -> None:
+    _validate(self.config.fft_length, self.config.padding)
+
+  @nn.nowrap
+  def get_output_dtype(
+      self,
+      input_dtype: types.DType,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.DType:
+    del constants
+    if not jnp.issubdtype(jnp.dtype(input_dtype), jnp.complexfloating):
+      raise ValueError(
+          f'FFT requires a complex input dtype, got: {input_dtype}'
+      )
+    return input_dtype
 
   @property
   def _axis(self) -> int:
@@ -754,6 +792,8 @@ class IFFT(types.PreservesType, FFTBase):
 
   @dataclasses.dataclass(frozen=True)
   class Config(types.SequenceLayerConfig):
+    """Config for IFFT."""
+
     fft_length: int | None = None
     frame_length: int | None = None
     axis: int = -1
@@ -761,10 +801,38 @@ class IFFT(types.PreservesType, FFTBase):
     # An optional name for the layer.
     name: str | None = None
 
+    def __post_init__(self):
+      _validate(self.fft_length, self.padding)
+      if self.frame_length is not None and self.frame_length <= 0:
+        raise ValueError(
+            f'frame_length must be positive, got: {self.frame_length}'
+        )
+
     def make(self) -> 'IFFT':
       return IFFT(self, name=self.name)
 
   config: Config
+
+  def setup(self) -> None:
+    _validate(self.config.fft_length, self.config.padding)
+    if self.config.frame_length is not None and self.config.frame_length <= 0:
+      raise ValueError(
+          f'frame_length must be positive, got: {self.config.frame_length}'
+      )
+
+  @nn.nowrap
+  def get_output_dtype(
+      self,
+      input_dtype: types.DType,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.DType:
+    del constants
+    if not jnp.issubdtype(jnp.dtype(input_dtype), jnp.complexfloating):
+      raise ValueError(
+          f'IFFT requires a complex input dtype, got: {input_dtype}'
+      )
+    return input_dtype
 
   @property
   def _axis(self) -> int:
@@ -803,10 +871,16 @@ class RFFT(FFTBase):
     # An optional name for the layer.
     name: str | None = None
 
+    def __post_init__(self):
+      _validate(self.fft_length, self.padding)
+
     def make(self) -> 'RFFT':
       return RFFT(self, name=self.name)
 
   config: Config
+
+  def setup(self) -> None:
+    _validate(self.config.fft_length, self.config.padding)
 
   @property
   def _axis(self) -> int:
@@ -846,7 +920,7 @@ class RFFT(FFTBase):
       *,
       constants: types.Constants | None = None,
   ) -> types.DType:
-    match input_dtype:
+    match jnp.dtype(input_dtype):
       case jnp.bfloat16:
         return jnp.complex64
       case jnp.float16:
@@ -1109,12 +1183,21 @@ class IRFFT(FFTBase):
 
   @dataclasses.dataclass(frozen=True)
   class Config(types.SequenceLayerConfig):
+    """Config for IRFFT."""
+
     fft_length: int | None = None
     frame_length: int | None = None
     axis: int = -1
     padding: FFTPaddingString = _DEFAULT_FFT_PADDING
     # An optional name for the layer.
     name: str | None = None
+
+    def __post_init__(self):
+      _validate(self.fft_length, self.padding)
+      if self.frame_length is not None and self.frame_length <= 0:
+        raise ValueError(
+            f'frame_length must be positive, got: {self.frame_length}'
+        )
 
     def make(self) -> 'IRFFT':
       return IRFFT(self, name=self.name)
@@ -1135,6 +1218,10 @@ class IRFFT(FFTBase):
 
   def setup(self) -> None:
     _validate(self.config.fft_length, self.config.padding)
+    if self.config.frame_length is not None and self.config.frame_length <= 0:
+      raise ValueError(
+          f'frame_length must be positive, got: {self.config.frame_length}'
+      )
 
   @nn.nowrap
   def get_output_dtype(
@@ -1143,7 +1230,7 @@ class IRFFT(FFTBase):
       *,
       constants: types.Constants | None = None,
   ) -> types.DType:
-    match input_dtype:
+    match jnp.dtype(input_dtype):
       case jnp.complex64:
         return jnp.float32
       case jnp.complex128:
@@ -1153,7 +1240,14 @@ class IRFFT(FFTBase):
 
   @nn.nowrap
   def _get_fft_length(self, input_size: int) -> int:
-    return self.config.fft_length or (input_size - 1) * 2
+    if self.config.fft_length is not None:
+      return self.config.fft_length
+    if input_size < 2:
+      raise ValueError(
+          'IRFFT with fft_length=None requires at least 2 frequency bins, got:'
+          f' {input_size}'
+      )
+    return (input_size - 1) * 2
 
   @nn.nowrap
   def _get_output_length(self, input_size: int) -> int:
@@ -1216,6 +1310,13 @@ class STFT(types.SequenceLayer):
     name: str | None = None
 
     def __post_init__(self):
+      if self.frame_length <= 0:
+        raise ValueError(
+            f'frame_length must be positive, got: {self.frame_length}'
+        )
+      if self.frame_step <= 0:
+        raise ValueError(f'frame_step must be positive, got: {self.frame_step}')
+      _validate(self.fft_length, self.fft_padding)
       object.__setattr__(
           self, 'time_padding', types.validate_padding(self.time_padding)
       )
@@ -1430,9 +1531,24 @@ class InverseSTFT(types.SequenceLayer):
     name: str | None = None
 
     def __post_init__(self):
+      if self.frame_length <= 0:
+        raise ValueError(
+            f'frame_length must be positive, got: {self.frame_length}'
+        )
+      if self.frame_step <= 0:
+        raise ValueError(f'frame_step must be positive, got: {self.frame_step}')
+      if self.frame_length < self.frame_step:
+        raise ValueError('frame_length must be at least frame_step.')
+      _validate(self.fft_length, self.fft_padding)
       object.__setattr__(
           self, 'time_padding', types.validate_padding(self.time_padding)
       )
+      if self.time_padding not in (
+          types.PaddingMode.CAUSAL.value,
+          types.PaddingMode.VALID.value,
+          types.PaddingMode.SEMICAUSAL_FULL.value,
+      ):
+        raise ValueError(f'Unsupported padding mode: {self.time_padding}')
 
     def make(self) -> 'InverseSTFT':
       return InverseSTFT(self, name=self.name)
@@ -1622,11 +1738,6 @@ class InverseSTFT(types.SequenceLayer):
       training: bool,
       constants: types.Constants | None = None,
   ) -> tuple[types.Sequence, types.State]:
-    if x.ndim < 3:
-      raise ValueError(
-          f'Expected [b, t, num_frequency_bins, ...] input, but got {x.shape=}'
-      )
-
     irfft, _ = self.irfft.step(x, (), training=training, constants=constants)
     irfft = self._apply_window(irfft)
     ola, state = self.overlap_add.step(
@@ -1642,11 +1753,6 @@ class InverseSTFT(types.SequenceLayer):
       training: bool,
       constants: types.Constants | None = None,
   ) -> types.Sequence:
-    if x.ndim < 3:
-      raise ValueError(
-          f'Expected [b, t, num_frequency_bins, ...] input, but got {x.shape=}'
-      )
-
     irfft = self.irfft.layer(x, training=training, constants=constants)
     irfft = self._apply_window(irfft)
     ola = self.overlap_add.layer(irfft, training=training, constants=constants)
@@ -1677,6 +1783,31 @@ class LinearToMelSpectrogram(types.PreservesType, types.Stateless):
     # An optional name for the layer.
     name: str | None = None
 
+    def __post_init__(self):
+      if self.num_mel_bins <= 0:
+        raise ValueError(
+            f'num_mel_bins must be positive. Got: {self.num_mel_bins}'
+        )
+      if self.sample_rate <= 0.0:
+        raise ValueError(
+            f'sample_rate must be positive. Got: {self.sample_rate}'
+        )
+      if self.lower_edge_hertz < 0.0:
+        raise ValueError(
+            'lower_edge_hertz must be non-negative. Got:'
+            f' {self.lower_edge_hertz}'
+        )
+      if self.lower_edge_hertz >= self.upper_edge_hertz:
+        raise ValueError(
+            f'lower_edge_hertz ({self.lower_edge_hertz}) >='
+            f' upper_edge_hertz ({self.upper_edge_hertz})'
+        )
+      if self.upper_edge_hertz > self.sample_rate / 2.0:
+        raise ValueError(
+            'upper_edge_hertz must not exceed Nyquist frequency'
+            f' ({self.sample_rate / 2.0}), got {self.upper_edge_hertz}'
+        )
+
     def make(self) -> 'LinearToMelSpectrogram':
       return LinearToMelSpectrogram(self, name=self.name)
 
@@ -1689,11 +1820,28 @@ class LinearToMelSpectrogram(types.PreservesType, types.Stateless):
       *,
       constants: types.Constants | None = None,
   ) -> types.Shape:
-    if not input_shape:
+    input_shape = tuple(input_shape)
+    if not input_shape or input_shape[-1] < 2:
       raise ValueError(
-          f'{self} requires input with at least rank 1, got: {input_shape}'
+          f'{self} requires input with at least 1 channel axis and >= 2'
+          f' spectrogram bins, got: {input_shape}'
       )
-    return tuple(input_shape[:-1]) + (self.config.num_mel_bins,)
+    return input_shape[:-1] + (self.config.num_mel_bins,)
+
+  @nn.nowrap
+  def get_output_dtype(
+      self,
+      input_dtype: types.DType,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.DType:
+    del constants
+    if not utils.is_floating(input_dtype):
+      raise ValueError(
+          'LinearToMelSpectrogram requires a floating-point input dtype, got:'
+          f' {input_dtype}'
+      )
+    return input_dtype
 
   @types.check_layer
   def layer(
@@ -1748,6 +1896,10 @@ class Delay(types.PreservesShape, types.PreservesType, types.SequenceLayer):
     delay_layer_output: bool = True
     # An optional name for the layer.
     name: str | None = None
+
+    def __post_init__(self):
+      if self.length < 0:
+        raise ValueError(f'Expected nonnegative delay length. Got: {self}')
 
     def make(self) -> 'Delay':
       return Delay(self, name=self.name)
@@ -1855,6 +2007,10 @@ class Lookahead(types.PreservesShape, types.PreservesType, types.SequenceLayer):
     # An optional name for the layer.
     name: str | None = None
 
+    def __post_init__(self):
+      if self.length < 0:
+        raise ValueError(f'Expected nonnegative lookahead length. Got: {self}')
+
     def make(self) -> 'Lookahead':
       return Lookahead(self, name=self.name)
 
@@ -1902,7 +2058,8 @@ class Lookahead(types.PreservesShape, types.PreservesType, types.SequenceLayer):
   ) -> tuple[types.Sequence, types.State]:
     if not self.config.length:
       return x, state
-    assert x.shape[1] > 0
+    if x.shape[1] == 0:
+      return types.Sequence(x.values, x.mask), state
 
     increments = jnp.cumsum(x.mask, axis=1)
     countdown = jnp.maximum(0, state[:, jnp.newaxis] - increments)
@@ -1948,22 +2105,54 @@ class Window(types.PreservesShape, types.PreservesType, types.Stateless):
 
   config: Config
 
-  def _get_axis(self, x: types.Sequence):
+  def _validate_axis(self, full_shape: tuple[int | None, ...]) -> int:
     axis = self.config.axis
     if axis < 0:
-      axis = x.ndim + axis
-
+      axis += len(full_shape)
+    if axis < 0 or axis >= len(full_shape):
+      raise ValueError(
+          f'Axis {self.config.axis} out of bounds for input rank'
+          f' {len(full_shape)}.'
+      )
     if axis in (0, 1):
       raise ValueError(
           f'The axis cannot be 0 (batch) or 1 (time) (got {self.config.axis}).'
       )
-
-    if axis >= x.ndim:
-      raise ValueError(
-          f'Axis {self.config.axis} larger than inputs ndim ({{x.ndim}})'
-      )
-
     return axis
+
+  def _get_axis(self, x: types.Sequence) -> int:
+    return self._validate_axis(x.shape)
+
+  @nn.nowrap
+  def get_output_shape(
+      self,
+      input_shape: types.ShapeLike,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.Shape:
+    del constants
+    input_shape = tuple(input_shape)
+    axis = self._validate_axis((None, None) + input_shape)
+    if input_shape[axis - 2] <= 0:
+      raise ValueError(
+          f'Expected positive input size along Window axis {self.config.axis},'
+          f' got {input_shape[axis - 2]}.'
+      )
+    return input_shape
+
+  @nn.nowrap
+  def get_output_dtype(
+      self,
+      input_dtype: types.DType,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.DType:
+    del constants
+    if self.config.window_fn is not None and not utils.is_floating(input_dtype):
+      raise ValueError(
+          f'Window requires a floating-point input dtype, got: {input_dtype}'
+      )
+    return input_dtype
 
   @types.check_layer
   def layer(

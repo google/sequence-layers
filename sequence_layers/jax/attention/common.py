@@ -44,6 +44,7 @@ __all__ = (
     'RelativePositionEmbedding',
     'SelfAttentionEmits',
     'SeparateQueryKeyValueProjection',
+    'get_attention_output_dtype',
     # go/keep-sorted end
 )
 
@@ -159,6 +160,29 @@ def validate_attention(
   if not source_name:
     raise ValueError(f'Expected non-empty source_name for {name}.')
   validate_heads(num_heads, units_per_head, name)
+
+
+def get_attention_output_dtype(
+    layer_name: str,
+    input_dtype: types.DType,
+    param_dtype: types.DType,
+    compute_dtype: types.DType | None,
+) -> types.DType:
+  """Validates numeric real input dtype and returns promoted floating dtype."""
+  if not (utils.is_floating(input_dtype) or utils.is_integral(input_dtype)):
+    raise ValueError(
+        f'{layer_name} requires a floating-point or integer input dtype, got'
+        f' {input_dtype=}.'
+    )
+  output_dtype = utils.get_promoted_dtype(
+      input_dtype, param_dtype, dtype=compute_dtype
+  )
+  if not utils.is_floating(output_dtype):
+    raise ValueError(
+        f'{layer_name} requires a floating-point output dtype, got'
+        f' {output_dtype=}.'
+    )
+  return output_dtype
 
 
 def get_source(

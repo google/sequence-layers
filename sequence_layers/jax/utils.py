@@ -1809,6 +1809,12 @@ def is_floating(dtype: types.DType) -> bool:
   return np_dtype == jnp.bfloat16 or issubclass(np_dtype.type, jnp.floating)
 
 
+def is_inexact(dtype: types.DType) -> bool:
+  """Returns true if the dtype is floating point or complex."""
+  np_dtype = jnp.dtype(dtype)
+  return is_floating(np_dtype) or issubclass(np_dtype.type, jnp.complexfloating)
+
+
 def pprint_tree_shapes_types(tree: Any) -> None:
   """Pretty-prints the shapes and types of a pytree."""
   pprint.pprint(

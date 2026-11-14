@@ -537,7 +537,7 @@ def _gradient_receptive_field(
   jac_fn_imag_x_imag_y = functools.partial(fn, x_fn=x_imag_fn, y_fn=jnp.imag)
 
   x_dtype = x.values.dtype
-  y_dtype = l.get_output_dtype(x_dtype)
+  y_dtype = l.get_output_dtype(x_dtype, constants=constants)
   x_is_complex = jnp.issubdtype(x_dtype, jnp.complexfloating)
   y_is_complex = jnp.issubdtype(y_dtype, jnp.complexfloating)
   x_is_floating = jnp.issubdtype(x_dtype, jnp.floating)

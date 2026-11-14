@@ -644,11 +644,19 @@ class ParallelChannels(WrapperMixin, types.SequenceLayer):
 
   @dataclasses.dataclass(frozen=True)
   class Config(types.SequenceLayerConfig):
+    """Config for ParallelChannels."""
+
     child_layer: types.SequenceLayerConfig
     num_groups: int
     combination: utils.CombinationMode = utils.CombinationMode.STACK
     # An optional name for the layer.
     name: str | None = None
+
+    def __post_init__(self):
+      if self.num_groups <= 0:
+        raise ValueError(
+            f'Expected positive integer `num_groups`, got {self.num_groups=}.'
+        )
 
     def make(self) -> types.SequenceLayer:
       return ParallelChannels(self, name=self.name)
@@ -668,8 +676,11 @@ class ParallelChannels(WrapperMixin, types.SequenceLayer):
   ) -> types.Shape:
     constants = _copy_constants(constants)
     input_shape = list(input_shape)
-    if not input_shape:
-      raise ValueError(f'Input must be at least 3D, got: {input_shape=}.')
+    if not input_shape or input_shape[-1] <= 0:
+      raise ValueError(
+          'Input must be at least 3D with positive channels, got:'
+          f' {input_shape=}.'
+      )
     if input_shape[-1] % self.config.num_groups != 0:
       raise ValueError(
           f'Input channels ({input_shape[-1]}) must be divisible by'
@@ -684,15 +695,6 @@ class ParallelChannels(WrapperMixin, types.SequenceLayer):
         self.config.combination, *output_shapes
     )
 
-  def _validate_inputs(self, x: types.Sequence) -> None:
-    if x.ndim == 2:
-      raise ValueError(f'Input must be at least 3D, got: {x.shape=}.')
-    if x.shape[-1] % self.config.num_groups != 0:
-      raise ValueError(
-          f'Input channels ({x.shape[-1]}) must be divisible by'
-          f' num_groups ({self.config.num_groups}).'
-      )
-
   @types.check_layer
   def layer(
       self,
@@ -701,8 +703,6 @@ class ParallelChannels(WrapperMixin, types.SequenceLayer):
       training: bool,
       constants: types.Constants | None = None,
   ) -> types.Sequence:
-    self._validate_inputs(x)
-
     constants = _copy_constants(constants)
     ys = [
         self.child_layer.layer(x_i, training=training, constants=constants)
@@ -718,7 +718,6 @@ class ParallelChannels(WrapperMixin, types.SequenceLayer):
       training: bool,
       constants: types.Constants | None = None,
   ) -> tuple[types.Sequence, types.Emits]:
-    self._validate_inputs(x)
     ys, emits = [], []
     constants = _copy_constants(constants)
     for x_i in utils.sequence_split(x, self.config.num_groups, axis=-1):
@@ -738,8 +737,11 @@ class ParallelChannels(WrapperMixin, types.SequenceLayer):
       training: bool,
       constants: types.Constants | None = None,
   ) -> types.State:
-    if not input_spec.shape:
-      raise ValueError(f'Input must be at least 3D, got: {input_spec.shape=}.')
+    if not input_spec.shape or input_spec.shape[-1] <= 0:
+      raise ValueError(
+          'Input must be at least 3D with positive channels, got:'
+          f' {input_spec.shape=}.'
+      )
     if input_spec.shape[-1] % self.config.num_groups != 0:
       raise ValueError(
           f'Input channels ({input_spec.shape[-1]}) must be divisible by'
@@ -766,8 +768,6 @@ class ParallelChannels(WrapperMixin, types.SequenceLayer):
       training: bool,
       constants: types.Constants | None = None,
   ) -> tuple[types.Sequence, types.State]:
-    self._validate_inputs(x)
-
     xs = utils.sequence_split(x, self.config.num_groups, axis=-1)
     ys = []
     states = []
@@ -790,8 +790,6 @@ class ParallelChannels(WrapperMixin, types.SequenceLayer):
       training: bool,
       constants: types.Constants | None = None,
   ) -> tuple[types.Sequence, types.State, types.Emits]:
-    self._validate_inputs(x)
-
     xs = utils.sequence_split(x, self.config.num_groups, axis=-1)
     ys = []
     states = []
@@ -1323,10 +1321,11 @@ class HyperConnection(SerialCombinatorMixin, types.Emitting):
         for step, rf in body_rf_per_step.items()
     }
 
+  @nn.nowrap
   def _get_body_input_shape(self, input_shape: types.ShapeLike) -> types.Shape:
     """Returns the input shape for the body layers (after width connection)."""
     input_shape = tuple(input_shape)
-    if len(input_shape) != 1:
+    if len(input_shape) != 1 or input_shape[-1] <= 0:
       raise ValueError(
           f'{self.name}: HyperConnection requires a rank 3 input [batch, time,'
           f' num_streams * channels], got channel shape {input_shape=}.'
@@ -1340,6 +1339,14 @@ class HyperConnection(SerialCombinatorMixin, types.Emitting):
     return (input_shape[-1] // n,)
 
   @nn.nowrap
+  def _get_body_layers_for_spec(self) -> tuple[types.SequenceLayer, ...]:
+    if self.scope is not None and (
+        self.is_initializing() or 'params' in self.variables
+    ):
+      return tuple(self.layers)
+    return tuple(cfg.make().bind({}) for cfg in self.config.layers)
+
+  @nn.nowrap
   def get_output_shape(
       self,
       input_shape: types.ShapeLike,
@@ -1347,9 +1354,12 @@ class HyperConnection(SerialCombinatorMixin, types.Emitting):
       constants: types.Constants | None = None,
   ) -> types.Shape:
     body_input_shape = self._get_body_input_shape(input_shape)
-    body_output_shape = super().get_output_shape(
-        body_input_shape, constants=_copy_constants(constants)
-    )
+    body_output_shape = body_input_shape
+    copied_constants = _copy_constants(constants)
+    for child_layer in self._get_body_layers_for_spec():
+      body_output_shape = child_layer.get_output_shape(
+          body_output_shape, constants=copied_constants
+      )
     if tuple(body_output_shape) != body_input_shape:
       raise ValueError(
           f'{self.name}: HyperConnection layers must preserve the per-stream'
@@ -1364,6 +1374,22 @@ class HyperConnection(SerialCombinatorMixin, types.Emitting):
       *,
       constants: types.Constants | None = None,
   ) -> types.DType:
+    if not utils.is_floating(input_dtype):
+      raise ValueError(
+          f'{self.name}: HyperConnection requires a floating-point input'
+          f' dtype, got {input_dtype=}.'
+      )
+    body_output_dtype = input_dtype
+    copied_constants = _copy_constants(constants)
+    for child_layer in self._get_body_layers_for_spec():
+      body_output_dtype = child_layer.get_output_dtype(
+          body_output_dtype, constants=copied_constants
+      )
+    if not utils.is_floating(body_output_dtype):
+      raise ValueError(
+          f'{self.name}: HyperConnection body layers must produce a'
+          f' floating-point dtype, got {body_output_dtype=}.'
+      )
     # The updated residual streams are cast back to the input dtype.
     return input_dtype
 
@@ -1503,7 +1529,6 @@ class HyperConnection(SerialCombinatorMixin, types.Emitting):
       training: bool,
       constants: types.Constants | None = None,
   ) -> tuple[types.Sequence, types.Emits]:
-    self.get_output_shape(x.channel_shape, constants=constants)
     # Zero invalid timesteps so they cannot leak NaNs into the dynamic mappings
     # and parameter gradients.
     h = typing.cast(
@@ -1545,7 +1570,6 @@ class HyperConnection(SerialCombinatorMixin, types.Emitting):
       training: bool,
       constants: types.Constants | None = None,
   ) -> tuple[types.Sequence, types.State, types.Emits]:
-    self.get_output_shape(x.channel_shape, constants=constants)
     # Zero invalid timesteps so they cannot leak NaNs into the dynamic mappings
     # and parameter gradients.
     h = typing.cast(
@@ -1614,13 +1638,17 @@ class Repeat(types.Emitting):
     # An optional name for the layer.
     name: str | None = None
 
+    def __post_init__(self):
+      if self.num_repeats <= 0:
+        raise ValueError(f'Expected {self.num_repeats=} > 0.')
+
     def make(self) -> 'Repeat':
       return Repeat(self, name=self.name)
 
   config: Config
 
   def setup(self):
-    if not self.config.num_repeats:
+    if self.config.num_repeats <= 0:
       raise ValueError(f'Expected {self.config.num_repeats=} > 0.')
     self.child_layer = self.config.layer.make()
 
@@ -2555,12 +2583,22 @@ class Blockwise(WrapperMixin, types.SequenceLayer):
     # An optional name for the layer.
     name: str | None = None
 
+    def __post_init__(self):
+      if self.block_size <= 0:
+        raise ValueError(
+            f'Expected positive `block_size`, got {self.block_size=}.'
+        )
+
     def make(self) -> 'Blockwise':
       return Blockwise(self, name=self.name)
 
   config: Config
 
   def setup(self) -> None:
+    if self.config.block_size <= 0:
+      raise ValueError(
+          f'Expected positive `block_size`, got {self.config.block_size=}.'
+      )
     self.child_layer = self.config.child_layer.make()
     nn.share_scope(self, self.child_layer)
 

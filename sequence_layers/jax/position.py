@@ -79,16 +79,39 @@ class AddTimingSignal(
       self.scale = None
 
   @nn.nowrap
-  def _check_inputs(self, input_spec: types.ShapeDType):
-    if input_spec.dtype not in (
-        jnp.float16,
-        jnp.bfloat16,
-        jnp.float32,
-        jnp.float64,
-    ):
+  def _check_dtype(self, input_dtype: types.DType):
+    if not utils.is_floating(input_dtype):
       raise ValueError(
           f'{type(self).__name__} requires floating point argument.'
       )
+
+  @nn.nowrap
+  def _check_inputs(self, input_spec: types.ShapeDType) -> None:
+    self._check_dtype(input_spec.dtype)
+    utils.match_shape_along_axes(input_spec.shape, axes=self.config.axes)
+
+  @nn.nowrap
+  def get_output_shape(
+      self,
+      input_shape: types.ShapeLike,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.Shape:
+    del constants
+    input_shape = tuple(input_shape)
+    utils.match_shape_along_axes(input_shape, axes=self.config.axes)
+    return input_shape
+
+  @nn.nowrap
+  def get_output_dtype(
+      self,
+      input_dtype: types.DType,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.DType:
+    del constants
+    self._check_dtype(input_dtype)
+    return input_dtype
 
   @property
   def receptive_field_per_step(self) -> dict[int, types.ReceptiveField]:
@@ -105,6 +128,7 @@ class AddTimingSignal(
       training: bool,
       constants: types.Constants | None = None,
   ) -> types.State:
+    del training, constants
     self._check_inputs(input_spec)
     only_advance_for_valid = (
         self.config.only_advance_position_for_valid_timesteps
@@ -122,7 +146,6 @@ class AddTimingSignal(
       training: bool,
       constants: types.Constants | None = None,
   ) -> tuple[types.Sequence, types.State]:
-    self._check_inputs(x.channel_spec)
     time = x.shape[1]
     target_shape = utils.match_shape_along_axes(
         x.channel_shape, axes=self.config.axes
@@ -154,7 +177,6 @@ class AddTimingSignal(
       training: bool,
       constants: types.Constants | None = None,
   ) -> types.Sequence:
-    self._check_inputs(x.channel_spec)
     target_shape = utils.match_shape_along_axes(
         x.channel_shape, axes=self.config.axes
     )
@@ -239,16 +261,15 @@ class ConcatTimingSignal(types.PreservesType, types.SequenceLayer):
       self.scale = None
 
   @nn.nowrap
-  def _check_inputs(self, input_spec: types.ShapeDType) -> None:
-    if input_spec.dtype not in (
-        jnp.float16,
-        jnp.bfloat16,
-        jnp.float32,
-        jnp.float64,
-    ):
+  def _check_dtype(self, input_dtype: types.DType) -> None:
+    if not utils.is_floating(input_dtype):
       raise ValueError(
           f'{type(self).__name__} requires floating point argument.'
       )
+
+  @nn.nowrap
+  def _check_inputs(self, input_spec: types.ShapeDType) -> None:
+    self._check_dtype(input_spec.dtype)
 
   @property
   @override
@@ -272,6 +293,18 @@ class ConcatTimingSignal(types.PreservesType, types.SequenceLayer):
         tuple(input_shape),
         (self.config.channels,),
     )
+
+  @override
+  @nn.nowrap
+  def get_output_dtype(
+      self,
+      input_dtype: types.DType,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.DType:
+    del constants
+    self._check_dtype(input_dtype)
+    return input_dtype
 
   @override
   def get_initial_state(
@@ -324,7 +357,6 @@ class ConcatTimingSignal(types.PreservesType, types.SequenceLayer):
       constants: types.Constants | None = None,
   ) -> tuple[types.Sequence, types.State]:
     del training, constants
-    self._check_inputs(x.channel_spec)
     position, state = state.advance(x.mask)
     return self._concat_timing_signal(x, position), state
 
@@ -338,7 +370,6 @@ class ConcatTimingSignal(types.PreservesType, types.SequenceLayer):
       constants: types.Constants | None = None,
   ) -> types.Sequence:
     del training, constants
-    self._check_inputs(x.channel_spec)
     only_advance_for_valid = (
         self.config.only_advance_position_for_valid_timesteps
     )
@@ -385,6 +416,13 @@ class ApplyRotaryPositionalEncoding(
     # An optional name for the layer.
     name: str | None = None
 
+    def __post_init__(self):
+      if self.only_advance_position_for_valid_timesteps and self.positions_name:
+        raise ValueError(
+            'only_advance_position_for_valid_timesteps is incompatible with'
+            f' {self.positions_name=}.'
+        )
+
     def make(self) -> 'ApplyRotaryPositionalEncoding':
       return ApplyRotaryPositionalEncoding(self, name=self.name)
 
@@ -408,33 +446,60 @@ class ApplyRotaryPositionalEncoding(
       return {0: (0, 0)}
 
   @nn.nowrap
-  def _check_inputs(self, input_spec: types.ShapeDType):
-    if input_spec.dtype not in (
-        jnp.float16,
-        jnp.bfloat16,
-        jnp.float32,
-        jnp.float64,
-    ):
+  def _check_dtype(self, input_dtype: types.DType):
+    if not utils.is_floating(input_dtype):
       raise ValueError(
           f'{type(self).__name__} requires floating point argument.'
       )
-    input_shape = (None, None) + input_spec.shape
+
+  @nn.nowrap
+  def _check_shape(self, channel_shape: types.Shape):
+    input_shape = (None, None) + channel_shape
     axis = (
         self.config.axis + len(input_shape)
         if self.config.axis < 0
         else self.config.axis
     )
-    if axis <= 1:
+    if axis <= 1 or axis >= len(input_shape):
       raise ValueError(
           f'{type(self).__name__} axis ({self.config.axis}) must refer to a'
-          f' channels dimension ({input_spec=}).'
+          f' channels dimension ({channel_shape=}).'
       )
     axis_size = input_shape[axis]
-    if axis_size % 2 != 0:
+    assert axis_size is not None
+    if axis_size <= 0 or axis_size % 2 != 0:
       raise ValueError(
           f'{type(self).__name__} requires input_shape[{axis}]={axis_size} to'
-          ' be even.'
+          ' be positive and even.'
       )
+
+  @nn.nowrap
+  def _check_inputs(self, input_spec: types.ShapeDType) -> None:
+    self._check_dtype(input_spec.dtype)
+    self._check_shape(input_spec.shape)
+
+  @nn.nowrap
+  def get_output_shape(
+      self,
+      input_shape: types.ShapeLike,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.Shape:
+    del constants
+    channel_shape = tuple(input_shape)
+    self._check_shape(channel_shape)
+    return channel_shape
+
+  @nn.nowrap
+  def get_output_dtype(
+      self,
+      input_dtype: types.DType,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.DType:
+    del constants
+    self._check_dtype(input_dtype)
+    return input_dtype
 
   def get_initial_state(
       self,
@@ -444,6 +509,7 @@ class ApplyRotaryPositionalEncoding(
       training: bool,
       constants: types.Constants | None = None,
   ) -> types.State:
+    del training, constants
     self._check_inputs(input_spec)
 
     # State holds the current timestep (batched). If step_positions_name is
@@ -512,7 +578,6 @@ class ApplyRotaryPositionalEncoding(
       training: bool,
       constants: types.Constants | None = None,
   ) -> tuple[types.Sequence, types.State]:
-    self._check_inputs(x.channel_spec)
     x_time = x.shape[1]
 
     # Get positions for the batch.
@@ -540,7 +605,6 @@ class ApplyRotaryPositionalEncoding(
       training: bool,
       constants: types.Constants | None = None,
   ) -> types.Sequence:
-    self._check_inputs(x.channel_spec)
     if self.config.positions_name:
       positions = utils.get_constant_array(
           self,
@@ -746,22 +810,49 @@ class AddPositionEmbedding(
     # An optional name for the layer.
     name: str | None = None
 
+    def __post_init__(self):
+      if self.max_positions <= 0:
+        raise ValueError(f'{self.max_positions=} must be positive.')
+
     def make(self) -> 'AddPositionEmbedding':
       return AddPositionEmbedding(self, name=self.name)
 
   config: Config
 
   @nn.nowrap
-  def _check_inputs(self, input_spec: types.ShapeDType):
-    if input_spec.dtype not in (
-        jnp.float16,
-        jnp.bfloat16,
-        jnp.float32,
-        jnp.float64,
-    ):
+  def _check_dtype(self, input_dtype: types.DType):
+    if not utils.is_floating(input_dtype):
       raise ValueError(
           f'{type(self).__name__} requires floating point argument.'
       )
+
+  @nn.nowrap
+  def _check_inputs(self, input_spec: types.ShapeDType) -> None:
+    self._check_dtype(input_spec.dtype)
+    utils.match_shape_along_axes(input_spec.shape, axes=self.config.axes)
+
+  @nn.nowrap
+  def get_output_shape(
+      self,
+      input_shape: types.ShapeLike,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.Shape:
+    del constants
+    input_shape = tuple(input_shape)
+    utils.match_shape_along_axes(input_shape, axes=self.config.axes)
+    return input_shape
+
+  @nn.nowrap
+  def get_output_dtype(
+      self,
+      input_dtype: types.DType,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.DType:
+    del constants
+    self._check_dtype(input_dtype)
+    return input_dtype
 
   @property
   def receptive_field_per_step(self) -> dict[int, types.ReceptiveField]:
@@ -778,6 +869,7 @@ class AddPositionEmbedding(
       training: bool,
       constants: types.Constants | None = None,
   ) -> types.State:
+    del training, constants
     self._check_inputs(input_spec)
     only_advance_for_valid = (
         self.config.only_advance_position_for_valid_timesteps
@@ -809,7 +901,6 @@ class AddPositionEmbedding(
       training: bool,
       constants: types.Constants | None = None,
   ) -> tuple[types.Sequence, types.State]:
-    self._check_inputs(x.channel_spec)
     target_shape = utils.match_shape_along_axes(
         x.channel_shape, axes=self.config.axes
     )
@@ -845,7 +936,6 @@ class AddPositionEmbedding(
       training: bool,
       constants: types.Constants | None = None,
   ) -> types.Sequence:
-    self._check_inputs(x.channel_spec)
     target_shape = utils.match_shape_along_axes(
         x.channel_shape, axes=self.config.axes
     )

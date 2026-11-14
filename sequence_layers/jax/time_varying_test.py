@@ -341,7 +341,9 @@ class SequenceDenseTest(test_utils.SequenceLayerTest):
     dimension, num_steps = 8, 8
     # Include one out of range step.
     x = types.Sequence.from_values(
-        jnp.arange(1, num_steps + 2)[jnp.newaxis, :, jnp.newaxis]
+        jnp.arange(1, num_steps + 2, dtype=jnp.float32)[
+            jnp.newaxis, :, jnp.newaxis
+        ]
     )
 
     l = time_varying.SequenceDense.Config(

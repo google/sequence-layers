@@ -284,5 +284,143 @@ class DTypeAnnotationTest(test_utils.SequenceLayerTest):
         fn(bad_str)
 
 
+class CheckDecoratorsTest(test_utils.SequenceLayerTest):
+
+  def test_check_decorators_validate_input_spec_before_body(self):
+    spec_calls = 0
+    body_calls = 0
+
+    class ValidatedLayer(types.SequenceLayer):
+
+      @property
+      def receptive_field_per_step(self) -> dict[int, types.ReceptiveField]:
+        return {0: (0, 0)}
+
+      def get_initial_state(
+          self,
+          batch_size: int,
+          input_spec: types.ChannelSpec,
+          *,
+          training: bool,
+          constants: types.Constants | None = None,
+      ) -> types.State:
+        del batch_size, input_spec, training, constants
+        return ()
+
+      @nn.nowrap
+      def get_output_shape(
+          self,
+          input_shape: types.ShapeLike,
+          *,
+          constants: types.Constants | None = None,
+      ) -> types.Shape:
+        nonlocal spec_calls
+        del constants
+        spec_calls += 1
+        input_shape = tuple(input_shape)
+        if len(input_shape) != 1:
+          raise ValueError(f'Expected rank-3 input, got {input_shape=}.')
+        return input_shape
+
+      @nn.nowrap
+      def get_output_dtype(
+          self,
+          input_dtype: types.DType,
+          *,
+          constants: types.Constants | None = None,
+      ) -> types.DType:
+        del constants
+        if jnp.dtype(input_dtype) != jnp.float32:
+          raise ValueError(f'Expected float32 input, got {input_dtype=}.')
+        return input_dtype
+
+      @types.check_layer
+      def layer(
+          self,
+          x: types.Sequence,
+          *,
+          training: bool,
+          constants: types.Constants | None = None,
+      ) -> types.Sequence:
+        nonlocal body_calls
+        del training, constants
+        body_calls += 1
+        return x
+
+      @types.check_layer_with_emits
+      def layer_with_emits(
+          self,
+          x: types.Sequence,
+          *,
+          training: bool,
+          constants: types.Constants | None = None,
+      ) -> tuple[types.Sequence, types.Emits]:
+        nonlocal body_calls
+        del training, constants
+        body_calls += 1
+        return x, ()
+
+      @types.check_step
+      def step(
+          self,
+          x: types.Sequence,
+          state: types.State,
+          *,
+          training: bool,
+          constants: types.Constants | None = None,
+      ) -> tuple[types.Sequence, types.State]:
+        nonlocal body_calls
+        del training, constants
+        body_calls += 1
+        return x, state
+
+      @types.check_step_with_emits
+      def step_with_emits(
+          self,
+          x: types.Sequence,
+          state: types.State,
+          *,
+          training: bool,
+          constants: types.Constants | None = None,
+      ) -> tuple[types.Sequence, types.State, types.Emits]:
+        nonlocal body_calls
+        del training, constants
+        body_calls += 1
+        return x, state, ()
+
+    layer = ValidatedLayer().bind({})
+    raw_array: Any = jnp.ones((2, 3, 4), dtype=jnp.float32)
+    for call_fn in (
+        lambda: layer.layer(raw_array, training=False),
+        lambda: layer.layer_with_emits(raw_array, training=False),
+        lambda: layer.step(raw_array, (), training=False),
+        lambda: layer.step_with_emits(raw_array, (), training=False),
+    ):
+      with self.assertRaises(ValueError):
+        call_fn()
+    self.assertEqual(spec_calls, 0)
+    self.assertEqual(body_calls, 0)
+
+    bad_rank = types.Sequence.from_values(jnp.ones((2, 3), dtype=jnp.float32))
+    bad_dtype = types.Sequence.from_values(jnp.ones((2, 3, 4), dtype=jnp.int32))
+    for bad_x in (bad_rank, bad_dtype):
+      with self.assertRaises(ValueError):
+        layer.layer(bad_x, training=False)
+      with self.assertRaises(ValueError):
+        layer.layer_with_emits(bad_x, training=False)
+      with self.assertRaises(ValueError):
+        layer.step(bad_x, (), training=False)
+      with self.assertRaises(ValueError):
+        layer.step_with_emits(bad_x, (), training=False)
+    self.assertEqual(body_calls, 0)
+
+    good_x = types.Sequence.from_values(jnp.ones((2, 3, 4), dtype=jnp.float32))
+    spec_calls = 0
+    layer.layer(good_x, training=False)
+    self.assertEqual(spec_calls, 1)
+    layer.step(good_x, (), training=False)
+    self.assertEqual(spec_calls, 2)
+
+
 if __name__ == '__main__':
   test_utils.main()

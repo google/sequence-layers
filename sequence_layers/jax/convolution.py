@@ -492,6 +492,33 @@ def compute_conv_transpose_mask(
   return jnp.squeeze(test_fn(mask, 0.0), -1)
 
 
+def _validate_positive_tuple(
+    values: int | TypingSequence[int], name: str
+) -> None:
+  vals = (values,) if isinstance(values, int) else tuple(values)
+  if any(v <= 0 for v in vals):
+    raise ValueError(f'Expected positive {name}, got {vals}.')
+
+
+def _validate_conv_groups(filters: int, groups: int) -> None:
+  if filters <= 0:
+    raise ValueError(f'Expected positive filters, got {filters=}.')
+  if groups <= 0:
+    raise ValueError(f'Expected positive groups, got {groups=}.')
+  if filters % groups != 0:
+    raise ValueError(
+        f'filters ({filters}) must be divisible by groups ({groups}).'
+    )
+
+
+def _validate_inexact_dtype(input_dtype: types.DType, layer_name: str) -> None:
+  if not utils.is_inexact(input_dtype):
+    raise ValueError(
+        f'{layer_name} requires floating-point or complex input dtype, got'
+        f' {input_dtype=}.'
+    )
+
+
 class BaseConv(types.SequenceLayer, metaclass=abc.ABCMeta):
   """Shared base logic for convolution layers."""
 
@@ -846,6 +873,10 @@ class Conv1D(BaseConv):
 
     def __post_init__(self):
       object.__setattr__(self, 'padding', types.validate_padding(self.padding))
+      _validate_conv_groups(self.filters, self.groups)
+      _validate_positive_tuple((self.kernel_size,), 'kernel_size')
+      _validate_positive_tuple((self.strides,), 'strides')
+      _validate_positive_tuple((self.dilation_rate,), 'dilation_rate')
 
     def make(self) -> 'Conv1D':
       return Conv1D(self, name=self.name)
@@ -883,10 +914,16 @@ class Conv1D(BaseConv):
       *,
       constants: types.Constants | None = None,
   ) -> types.Shape:
-    if len(input_shape) != 1:
+    input_shape = tuple(input_shape)
+    if len(input_shape) != 1 or input_shape[0] <= 0:
       raise ValueError(
           'Conv1D requires rank 3 input got: %s'
           % ([None, None] + list(input_shape))
+      )
+    if input_shape[0] % self.config.groups != 0:
+      raise ValueError(
+          f'Input features ({input_shape[0]}) must be divisible by groups'
+          f' ({self.config.groups}).'
       )
     return (self.config.filters,)
 
@@ -897,6 +934,8 @@ class Conv1D(BaseConv):
       *,
       constants: types.Constants | None = None,
   ) -> types.DType:
+    del constants
+    _validate_inexact_dtype(input_dtype, type(self).__name__)
     return utils.get_promoted_dtype(
         input_dtype, self.config.param_dtype, dtype=self.config.compute_dtype
     )
@@ -1011,6 +1050,10 @@ class DepthwiseConv1D(BaseConv):
 
     def __post_init__(self):
       object.__setattr__(self, 'padding', types.validate_padding(self.padding))
+      _validate_positive_tuple((self.kernel_size,), 'kernel_size')
+      _validate_positive_tuple((self.strides,), 'strides')
+      _validate_positive_tuple((self.depth_multiplier,), 'depth_multiplier')
+      _validate_positive_tuple((self.dilation_rate,), 'dilation_rate')
 
     def make(self) -> 'DepthwiseConv1D':
       return DepthwiseConv1D(self, name=self.name)
@@ -1048,7 +1091,8 @@ class DepthwiseConv1D(BaseConv):
       *,
       constants: types.Constants | None = None,
   ) -> types.Shape:
-    if len(input_shape) != 1:
+    input_shape = tuple(input_shape)
+    if len(input_shape) != 1 or input_shape[0] <= 0:
       raise ValueError(
           'Conv1D requires rank 3 input got: %s'
           % ([None, None] + list(input_shape))
@@ -1062,6 +1106,8 @@ class DepthwiseConv1D(BaseConv):
       *,
       constants: types.Constants | None = None,
   ) -> types.DType:
+    del constants
+    _validate_inexact_dtype(input_dtype, type(self).__name__)
     return utils.get_promoted_dtype(
         input_dtype, self.config.param_dtype, dtype=self.config.compute_dtype
     )
@@ -1192,6 +1238,10 @@ class SeparableConv1D(BaseConv):
 
     def __post_init__(self):
       object.__setattr__(self, 'padding', types.validate_padding(self.padding))
+      _validate_positive_tuple((self.filters,), 'filters')
+      _validate_positive_tuple((self.kernel_size,), 'kernel_size')
+      _validate_positive_tuple((self.strides,), 'strides')
+      _validate_positive_tuple((self.dilation_rate,), 'dilation_rate')
       if self.depth_multiplier < 1:
         # A depth_multiplier < 1 would otherwise silently build a zero-width
         # depthwise stage whose output is just the broadcast bias.
@@ -1240,7 +1290,8 @@ class SeparableConv1D(BaseConv):
       *,
       constants: types.Constants | None = None,
   ) -> types.Shape:
-    if len(input_shape) != 1:
+    input_shape = tuple(input_shape)
+    if len(input_shape) != 1 or input_shape[0] <= 0:
       raise ValueError(
           'SeparableConv1D requires rank 1 spatial input (got input_shape=%s)'
           % (input_shape,)
@@ -1254,6 +1305,8 @@ class SeparableConv1D(BaseConv):
       *,
       constants: types.Constants | None = None,
   ) -> types.DType:
+    del constants
+    _validate_inexact_dtype(input_dtype, type(self).__name__)
     return utils.get_promoted_dtype(
         input_dtype, self.config.param_dtype, dtype=self.config.compute_dtype
     )
@@ -1474,6 +1527,10 @@ class Conv2D(BaseConv):
       object.__setattr__(
           self, 'dilation_rate', utils.normalize_2tuple(self.dilation_rate)
       )
+      _validate_conv_groups(self.filters, self.groups)
+      _validate_positive_tuple(self.kernel_size, 'kernel_size')
+      _validate_positive_tuple(self.strides, 'strides')
+      _validate_positive_tuple(self.dilation_rate, 'dilation_rate')
 
     def make(self) -> 'Conv2D':
       return Conv2D(self, name=self.name)
@@ -1525,10 +1582,16 @@ class Conv2D(BaseConv):
       *,
       constants: types.Constants | None = None,
   ) -> types.Shape:
-    if len(input_shape) != 2:
+    input_shape = tuple(input_shape)
+    if len(input_shape) != 2 or input_shape[0] < 0 or input_shape[1] <= 0:
       raise ValueError(
           'Conv2D requires rank 4 input got:'
           f' {(None, None) + tuple(input_shape)}'
+      )
+    if input_shape[1] % self.config.groups != 0:
+      raise ValueError(
+          f'Input features ({input_shape[1]}) must be divisible by groups'
+          f' ({self.config.groups}).'
       )
     spatial_output_size = utils.convolution_padding_output_size(
         input_shape[0],
@@ -1549,6 +1612,8 @@ class Conv2D(BaseConv):
       *,
       constants: types.Constants | None = None,
   ) -> types.DType:
+    del constants
+    _validate_inexact_dtype(input_dtype, type(self).__name__)
     return utils.get_promoted_dtype(
         input_dtype, self.config.param_dtype, dtype=self.config.compute_dtype
     )
@@ -1723,7 +1788,9 @@ class Conv3D(BaseConv):
           self,
           'spatial_padding',
           tuple(
-              types.validate_padding(s) if isinstance(s, str) else s
+              types.validate_padding(s)
+              if isinstance(s, str)
+              else types.validate_explicit_padding(s)
               for s in self.spatial_padding
           ),
       )
@@ -1734,6 +1801,10 @@ class Conv3D(BaseConv):
       object.__setattr__(
           self, 'dilation_rate', utils.normalize_3tuple(self.dilation_rate)
       )
+      _validate_conv_groups(self.filters, self.groups)
+      _validate_positive_tuple(self.kernel_size, 'kernel_size')
+      _validate_positive_tuple(self.strides, 'strides')
+      _validate_positive_tuple(self.dilation_rate, 'dilation_rate')
 
     def make(self) -> 'Conv3D':
       return Conv3D(self, name=self.name)
@@ -1785,10 +1856,21 @@ class Conv3D(BaseConv):
       *,
       constants: types.Constants | None = None,
   ) -> types.Shape:
-    if len(input_shape) != 3:
+    input_shape = tuple(input_shape)
+    if (
+        len(input_shape) != 3
+        or input_shape[0] < 0
+        or input_shape[1] < 0
+        or input_shape[2] <= 0
+    ):
       raise ValueError(
           'Conv3D requires rank 5 input got:'
           f' {(None, None) + tuple(input_shape)}'
+      )
+    if input_shape[2] % self.config.groups != 0:
+      raise ValueError(
+          f'Input features ({input_shape[2]}) must be divisible by groups'
+          f' ({self.config.groups}).'
       )
     spatial_output_sizes = [
         utils.convolution_padding_output_size(
@@ -1810,6 +1892,8 @@ class Conv3D(BaseConv):
       *,
       constants: types.Constants | None = None,
   ) -> types.DType:
+    del constants
+    _validate_inexact_dtype(input_dtype, type(self).__name__)
     return utils.get_promoted_dtype(
         input_dtype, self.config.param_dtype, dtype=self.config.compute_dtype
     )
@@ -1952,6 +2036,10 @@ class Conv1DTranspose(types.SequenceLayer):
           types.PaddingMode.CAUSAL_VALID.value,
       ):
         raise ValueError(f'Unsupported padding mode: {self.padding}')
+      _validate_conv_groups(self.filters, self.groups)
+      _validate_positive_tuple((self.kernel_size,), 'kernel_size')
+      _validate_positive_tuple((self.strides,), 'strides')
+      _validate_positive_tuple((self.dilation_rate,), 'dilation_rate')
 
     def make(self) -> 'Conv1DTranspose':
       return Conv1DTranspose(self, name=self.name)
@@ -1986,6 +2074,18 @@ class Conv1DTranspose(types.SequenceLayer):
       *,
       constants: types.Constants | None = None,
   ) -> types.Shape:
+    del constants
+    input_shape = tuple(input_shape)
+    if len(input_shape) != 1 or input_shape[0] <= 0:
+      raise ValueError(
+          'Conv1DTranspose requires rank 3 input got:'
+          f' {(None, None) + input_shape}'
+      )
+    if input_shape[0] % self.config.groups != 0:
+      raise ValueError(
+          f'Input features ({input_shape[0]}) must be divisible by groups'
+          f' ({self.config.groups}).'
+      )
     return (self.config.filters,)
 
   @nn.nowrap
@@ -1995,6 +2095,8 @@ class Conv1DTranspose(types.SequenceLayer):
       *,
       constants: types.Constants | None = None,
   ) -> types.DType:
+    del constants
+    _validate_inexact_dtype(input_dtype, type(self).__name__)
     return utils.get_promoted_dtype(
         input_dtype, self.config.param_dtype, dtype=self.config.compute_dtype
     )
@@ -2283,6 +2385,10 @@ class Conv2DTranspose(types.SequenceLayer):
       object.__setattr__(
           self, 'dilation_rate', utils.normalize_2tuple(self.dilation_rate)
       )
+      _validate_conv_groups(self.filters, self.groups)
+      _validate_positive_tuple(self.kernel_size, 'kernel_size')
+      _validate_positive_tuple(self.strides, 'strides')
+      _validate_positive_tuple(self.dilation_rate, 'dilation_rate')
 
     def make(self) -> 'Conv2DTranspose':
       return Conv2DTranspose(self, name=self.name)
@@ -2347,10 +2453,16 @@ class Conv2DTranspose(types.SequenceLayer):
       *,
       constants: types.Constants | None = None,
   ) -> types.Shape:
-    if len(input_shape) != 2:
+    input_shape = tuple(input_shape)
+    if len(input_shape) != 2 or input_shape[0] < 0 or input_shape[1] <= 0:
       raise ValueError(
           'Conv2DTranspose requires rank 4 input got:'
           f' {(None, None) + tuple(input_shape)}'
+      )
+    if input_shape[1] % self.config.groups != 0:
+      raise ValueError(
+          f'Input features ({input_shape[1]}) must be divisible by groups'
+          f' ({self.config.groups}).'
       )
     spatial_output_size = _compute_conv_transpose_output_length(
         input_shape[0],
@@ -2371,6 +2483,8 @@ class Conv2DTranspose(types.SequenceLayer):
       *,
       constants: types.Constants | None = None,
   ) -> types.DType:
+    del constants
+    _validate_inexact_dtype(input_dtype, type(self).__name__)
     return utils.get_promoted_dtype(
         input_dtype, self.config.param_dtype, dtype=self.config.compute_dtype
     )
@@ -2390,8 +2504,8 @@ class Conv2DTranspose(types.SequenceLayer):
       training: bool,
       constants: types.Constants | None = None,
   ) -> types.State:
-    output_spec = self.get_output_spec(input_spec, constants=constants)
     if buffer_width := self._buffer_width:
+      output_spec = self.get_output_spec(input_spec, constants=constants)
       return jnp.zeros(
           (batch_size, buffer_width) + output_spec.shape,
           dtype=output_spec.dtype,
@@ -2701,7 +2815,9 @@ class SincFilter1D(BaseConv):
       *,
       constants: types.Constants | None = None,
   ) -> types.Shape:
-    if len(input_shape) != 1:
+    del constants
+    input_shape = tuple(input_shape)
+    if len(input_shape) != 1 or input_shape[0] <= 0:
       raise ValueError(
           'SincFilter1D requires rank 3 input got: %s'
           % ([None, None] + list(input_shape))
@@ -2715,6 +2831,8 @@ class SincFilter1D(BaseConv):
       *,
       constants: types.Constants | None = None,
   ) -> types.DType:
+    del constants
+    _validate_inexact_dtype(input_dtype, type(self).__name__)
     return utils.get_promoted_dtype(
         input_dtype, dtype=self.config.compute_dtype
     )
@@ -2823,7 +2941,9 @@ class SincFilter1DTranspose(types.SequenceLayer):
       *,
       constants: types.Constants | None = None,
   ) -> types.Shape:
-    if len(input_shape) != 1:
+    del constants
+    input_shape = tuple(input_shape)
+    if len(input_shape) != 1 or input_shape[0] <= 0:
       raise ValueError(
           'SincFilter1DTranspose requires rank 3 input got: %s'
           % ([None, None] + list(input_shape))
@@ -2837,6 +2957,8 @@ class SincFilter1DTranspose(types.SequenceLayer):
       *,
       constants: types.Constants | None = None,
   ) -> types.DType:
+    del constants
+    _validate_inexact_dtype(input_dtype, type(self).__name__)
     return utils.get_promoted_dtype(
         input_dtype, dtype=self.config.compute_dtype
     )

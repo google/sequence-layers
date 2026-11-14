@@ -1107,10 +1107,8 @@ class OverlapAddTest(test_utils.SequenceLayerTest, parameterized.TestCase):
 class DelayTest(test_utils.SequenceLayerTest, parameterized.TestCase):
 
   def test_delay_nonnegative(self):
-    x = test_utils.random_sequence(2, 11, 3, 5)
-    l = dsp.Delay.Config(length=-1, name='delay').make().bind({})
     with self.assertRaises(ValueError):
-      l.layer(x, training=False)
+      dsp.Delay.Config(length=-1, name='delay')
 
   @parameterized.product(length=(0, 1, 4), delay_layer_output=(True, False))
   def test_delay(self, length, delay_layer_output):
@@ -1140,10 +1138,8 @@ class DelayTest(test_utils.SequenceLayerTest, parameterized.TestCase):
 class LookaheadTest(test_utils.SequenceLayerTest, parameterized.TestCase):
 
   def test_lookahead_nonnegative(self):
-    x = test_utils.random_sequence(2, 11, 3, 5)
-    l = dsp.Lookahead.Config(length=-1, name='lookahead').make().bind({})
     with self.assertRaises(ValueError):
-      l.layer(x, training=False)
+      dsp.Lookahead.Config(length=-1, name='lookahead')
 
   @parameterized.product(length=(0, 1, 4))
   def test_lookahead(self, length):

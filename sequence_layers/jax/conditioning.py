@@ -56,6 +56,14 @@ def _get_conditioning(
         f'Unexpected conditioning "{conditioning_name}" having '
         f'type: {type(conditioning)}: {conditioning=}'
     )
+  if (
+      not isinstance(conditioning, types.Sequence)
+      and jnp.ndim(conditioning) == 0
+  ):
+    raise ValueError(
+        f'Conditioning "{conditioning_name}" must have at least a batch'
+        f' dimension, got scalar {conditioning=}.'
+    )
 
   return typing.cast(jax.Array | types.Sequence, conditioning)
 
@@ -217,16 +225,42 @@ class BaseConditioning(types.SequenceLayer, metaclass=abc.ABCMeta):
       constants: types.Constants | None = None,
   ) -> types.DType:
     self._validate()
+    conditioning_dtype = self._get_conditioning_dtype(input_dtype, constants)
+    requires_inexact = self._projection in (
+        self.Projection.LINEAR,
+        self.Projection.LINEAR_AFFINE,
+    ) or self._combination in (
+        self.Combination.AFFINE,
+        self.Combination.AFFINE_SCALE,
+    )
+    if requires_inexact:
+      if not utils.is_inexact(input_dtype) or not utils.is_inexact(
+          conditioning_dtype
+      ):
+        raise ValueError(
+            f'{type(self).__name__} with {self._projection=} and'
+            f' {self._combination=} requires floating-point or complex dtypes,'
+            f' got {input_dtype=} and {conditioning_dtype=}.'
+        )
+    elif self._combination in (
+        self.Combination.ADD,
+        self.Combination.AFFINE_SHIFT,
+        self.Combination.MUL,
+    ) and (
+        jnp.dtype(input_dtype) == jnp.bool_
+        or jnp.dtype(conditioning_dtype) == jnp.bool_
+    ):
+      raise ValueError(
+          f'{type(self).__name__} with {self._combination=} does not support'
+          ' boolean input dtype.'
+      )
     match self._projection:
       case self.Projection.IDENTITY:
-        projected_dtype = self._get_conditioning_dtype(input_dtype, constants)
+        projected_dtype = conditioning_dtype
       case self.Projection.LINEAR | self.Projection.LINEAR_AFFINE:
         if self._compute_dtype is not None:
           projected_dtype = utils.get_promoted_dtype(dtype=self._compute_dtype)
         else:
-          conditioning_dtype = self._get_conditioning_dtype(
-              input_dtype, constants
-          )
           projected_dtype = utils.get_promoted_dtype(
               conditioning_dtype, self._param_dtype
           )

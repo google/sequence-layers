@@ -93,12 +93,24 @@ class SequenceEmbedding(types.SequenceLayer):
     projectable: bool = True
 
     def __post_init__(self):
+      if self.dimension <= 0:
+        raise ValueError(f'{self.dimension=} must be positive.')
+      if self.num_steps <= 0:
+        raise ValueError(f'{self.num_steps=} must be positive.')
       # Ensure hashable sequence type.
-      if not isinstance(self.num_embeddings_per_step, int):
+      if isinstance(self.num_embeddings_per_step, int):
+        if self.num_embeddings_per_step <= 0:
+          raise ValueError(f'{self.num_embeddings_per_step=} must be positive.')
+      else:
         if len(self.num_embeddings_per_step) != self.num_steps:
           raise ValueError(
               'num_embeddings_per_step must have length num_steps. Got: '
               f'{self.num_embeddings_per_step=} vs {self.num_steps=}.'
+          )
+        if any(n <= 0 for n in self.num_embeddings_per_step):
+          raise ValueError(
+              f'All entries in {self.num_embeddings_per_step=} must be'
+              ' positive.'
           )
         object.__setattr__(
             self,
@@ -198,9 +210,7 @@ class SequenceEmbedding(types.SequenceLayer):
       training: bool,
       constants: types.Constants | None = None,
   ) -> types.State:
-    del batch_size
-    del input_spec
-    del constants
+    del batch_size, input_spec, training, constants
     # TODO(b/338656992): Support continuous batching by removing the unbatched
     # state.
     return jnp.array(0, dtype=jnp.int32)
@@ -216,7 +226,6 @@ class SequenceEmbedding(types.SequenceLayer):
   ) -> tuple[types.Sequence, types.State]:
     del training
     del constants
-    self._validate_input_dtype(x.dtype)
     num_steps = self.config.num_steps
     start_time = state
     time_delta = x.shape[1]
@@ -313,6 +322,12 @@ class SequenceDense(types.SequenceLayer):
     # An optional name for the layer.
     name: str | None = None
 
+    def __post_init__(self):
+      if self.features <= 0:
+        raise ValueError(f'{self.features=} must be positive.')
+      if self.num_steps <= 0:
+        raise ValueError(f'{self.num_steps=} must be positive.')
+
     def make(self) -> 'SequenceDense':
       return SequenceDense(self, name=self.name)
 
@@ -329,6 +344,12 @@ class SequenceDense(types.SequenceLayer):
       *,
       constants: types.Constants | None = None,
   ) -> types.DType:
+    del constants
+    if not utils.is_inexact(input_dtype):
+      raise ValueError(
+          'SequenceDense requires floating-point or complex input dtype, got'
+          f' {input_dtype=}.'
+      )
     return utils.get_promoted_dtype(
         input_dtype, self.config.param_dtype, dtype=self.config.compute_dtype
     )
@@ -340,12 +361,14 @@ class SequenceDense(types.SequenceLayer):
       constants: types.Constants | None = None,
   ) -> types.Shape:
     del constants
+    input_shape = tuple(input_shape)
     # TODO(b/563517607): Support rank > 3 inputs.
-    if len(input_shape) != 1:
+    if len(input_shape) != 1 or input_shape[0] <= 0:
       raise ValueError(
-          f'SequenceDense requires rank 3 input. Got: {input_shape=}'
+          'SequenceDense requires rank 3 input with positive channels.'
+          f' Got: {input_shape=}'
       )
-    return tuple(input_shape[:-1]) + (self.config.features,)
+    return input_shape[:-1] + (self.config.features,)
 
   @types.check_layer
   def layer(
@@ -366,9 +389,7 @@ class SequenceDense(types.SequenceLayer):
       training: bool,
       constants: types.Constants | None = None,
   ) -> types.State:
-    del batch_size
-    del input_spec
-    del constants
+    del batch_size, input_spec, training, constants
     # TODO(b/338656992): Support continuous batching by removing the unbatched
     # state.
     return jnp.array(0, dtype=jnp.int32)
@@ -391,10 +412,6 @@ class SequenceDense(types.SequenceLayer):
     time_delta = x.shape[1]
     end_time = start_time + time_delta
     _check_step_bounds(start_time, end_time, num_steps)
-
-    # TODO(b/563517607): Support rank > 3 inputs.
-    if x.ndim != 3:
-      raise ValueError(f'SequenceDense requires rank 3 input. Got: {x.shape=}')
 
     kernel_shape = (num_steps, x.shape[-1], self.config.features)
 
@@ -508,6 +525,12 @@ class MaskedDense(types.SequenceLayer):
     # An optional name for the layer.
     name: str | None = None
 
+    def __post_init__(self):
+      if self.features <= 0:
+        raise ValueError(f'{self.features=} must be positive.')
+      if self.num_steps <= 0:
+        raise ValueError(f'{self.num_steps=} must be positive.')
+
     def make(self) -> 'MaskedDense':
       return MaskedDense(self, name=self.name)
 
@@ -520,6 +543,12 @@ class MaskedDense(types.SequenceLayer):
       *,
       constants: types.Constants | None = None,
   ) -> types.DType:
+    del constants
+    if not utils.is_inexact(input_dtype):
+      raise ValueError(
+          'MaskedDense requires floating-point or complex input dtype, got'
+          f' {input_dtype=}.'
+      )
     return utils.get_promoted_dtype(
         input_dtype, self.config.param_dtype, dtype=self.config.compute_dtype
     )
@@ -535,12 +564,14 @@ class MaskedDense(types.SequenceLayer):
       constants: types.Constants | None = None,
   ) -> types.Shape:
     del constants
+    input_shape = tuple(input_shape)
     # TODO(b/563517607): Support rank > 3 inputs.
-    if len(input_shape) != 1:
+    if len(input_shape) != 1 or input_shape[0] <= 0:
       raise ValueError(
-          f'MaskedDense requires rank 3 input. Got: {input_shape=}'
+          'MaskedDense requires rank 3 input with positive channels.'
+          f' Got: {input_shape=}'
       )
-    return tuple(input_shape[:-1]) + (self.config.features,)
+    return input_shape[:-1] + (self.config.features,)
 
   def get_initial_state(
       self,
@@ -550,10 +581,13 @@ class MaskedDense(types.SequenceLayer):
       training: bool,
       constants: types.Constants | None = None,
   ) -> types.State:
-    del constants
+    del training, constants
     # TODO(b/563517607): Support rank > 3 inputs.
-    if len(input_spec.shape) != 1:
-      raise ValueError(f'MaskedDense requires rank 3 input. Got: {input_spec=}')
+    if len(input_spec.shape) != 1 or input_spec.shape[0] <= 0:
+      raise ValueError(
+          'MaskedDense requires rank 3 input with positive channels.'
+          f' Got: {input_spec=}'
+      )
 
     input_dim = input_spec.shape[0]
 
@@ -582,10 +616,6 @@ class MaskedDense(types.SequenceLayer):
   ) -> tuple[types.Sequence, types.State]:
     """Steps forward, input shape: [..., block_size, num_groups]."""
     del training, constants
-
-    # TODO(b/563517607): Support rank > 3 inputs.
-    if x.ndim != 3:
-      raise ValueError(f'MaskedDense requires rank 3 input. Got: {x.shape=}')
 
     num_steps = self.config.num_steps
     start_time, input_buffer = state
@@ -746,6 +776,12 @@ class MaskedDenseV2(types.SequenceLayer):
     # An optional name for the layer.
     name: str | None = None
 
+    def __post_init__(self):
+      if self.features <= 0:
+        raise ValueError(f'{self.features=} must be positive.')
+      if self.num_steps <= 0:
+        raise ValueError(f'{self.num_steps=} must be positive.')
+
     def make(self) -> 'MaskedDenseV2':
       return MaskedDenseV2(self, name=self.name)
 
@@ -758,6 +794,12 @@ class MaskedDenseV2(types.SequenceLayer):
       *,
       constants: types.Constants | None = None,
   ) -> types.DType:
+    del constants
+    if not utils.is_inexact(input_dtype):
+      raise ValueError(
+          'MaskedDenseV2 requires floating-point or complex input dtype, got'
+          f' {input_dtype=}.'
+      )
     return utils.get_promoted_dtype(
         input_dtype, self.config.param_dtype, dtype=self.config.compute_dtype
     )
@@ -773,12 +815,14 @@ class MaskedDenseV2(types.SequenceLayer):
       constants: types.Constants | None = None,
   ) -> types.Shape:
     del constants
+    input_shape = tuple(input_shape)
     # TODO(b/563517607): Support rank > 3 inputs.
-    if len(input_shape) != 1:
+    if len(input_shape) != 1 or input_shape[0] <= 0:
       raise ValueError(
-          f'MaskedDenseV2 requires rank 3 input. Got: {input_shape=}'
+          'MaskedDenseV2 requires rank 3 input with positive channels.'
+          f' Got: {input_shape=}'
       )
-    return tuple(input_shape[:-1]) + (self.config.features,)
+    return input_shape[:-1] + (self.config.features,)
 
   def get_initial_state(
       self,
@@ -788,11 +832,12 @@ class MaskedDenseV2(types.SequenceLayer):
       training: bool,
       constants: types.Constants | None = None,
   ) -> types.State:
-    del constants
+    del training, constants
     # TODO(b/563517607): Support rank > 3 inputs.
-    if len(input_spec.shape) != 1:
+    if len(input_spec.shape) != 1 or input_spec.shape[0] <= 0:
       raise ValueError(
-          f'MaskedDenseV2 requires rank 3 input. Got: {input_spec=}'
+          'MaskedDenseV2 requires rank 3 input with positive channels.'
+          f' Got: {input_spec=}'
       )
 
     input_dim = input_spec.shape[0]
@@ -857,10 +902,6 @@ class MaskedDenseV2(types.SequenceLayer):
   ) -> types.Sequence:
     del training, constants
 
-    # TODO(b/563517607): Support rank > 3 inputs.
-    if x.ndim != 3:
-      raise ValueError(f'MaskedDenseV2 requires rank 3 input. Got: {x.shape=}')
-
     time_delta = x.shape[1]
     if time_delta > self.config.num_steps:
       raise ValueError(
@@ -914,10 +955,6 @@ class MaskedDenseV2(types.SequenceLayer):
   ) -> tuple[types.Sequence, types.State]:
     """Steps forward, input shape: [..., block_size, num_groups]."""
     del training, constants
-
-    # TODO(b/563517607): Support rank > 3 inputs.
-    if x.ndim != 3:
-      raise ValueError(f'MaskedDenseV2 requires rank 3 input. Got: {x.shape=}')
 
     num_steps = self.config.num_steps
     start_time, input_buffer = state
@@ -1032,6 +1069,10 @@ class SequenceAffine(
     # An optional name for the layer.
     name: str | None = None
 
+    def __post_init__(self):
+      if self.num_steps <= 0:
+        raise ValueError(f'{self.num_steps=} must be positive.')
+
     def make(self) -> 'SequenceAffine':
       return SequenceAffine(self, name=self.name)
 
@@ -1041,6 +1082,21 @@ class SequenceAffine(
   def receptive_field_per_step(self) -> dict[int, types.ReceptiveField]:
     return {0: (0, 0)}
 
+  @nn.nowrap
+  def get_output_dtype(
+      self,
+      input_dtype: types.DType,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.DType:
+    del constants
+    if not utils.is_inexact(input_dtype):
+      raise ValueError(
+          'SequenceAffine requires floating-point or complex input dtype, got'
+          f' {input_dtype=}.'
+      )
+    return input_dtype
+
   def get_initial_state(
       self,
       batch_size: int,
@@ -1049,9 +1105,7 @@ class SequenceAffine(
       training: bool,
       constants: types.Constants | None = None,
   ) -> types.State:
-    del batch_size
-    del input_spec
-    del constants
+    del batch_size, input_spec, training, constants
     # TODO(b/338656992): Support continuous batching by removing the unbatched
     # state.
     return jnp.array(0, dtype=jnp.int32)
