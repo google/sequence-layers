@@ -22,12 +22,14 @@ import flax.linen as nn
 import jax
 import jax.numpy as jnp
 from sequence_layers.jax import dense
+from sequence_layers.jax import simple
 from sequence_layers.jax import utils
 from sequence_layers.jax._src import types
 
 __all__ = (
     # go/keep-sorted start
     'Conditioning',
+    'NoiseConditioning',
     # go/keep-sorted end
 )
 
@@ -105,6 +107,10 @@ class BaseConditioning(types.SequenceLayer, metaclass=abc.ABCMeta):
     # Broadcast-concat conditioning via prepending.
     CONCAT_BEFORE = 7
 
+  @property
+  def receptive_field_per_step(self) -> dict[int, types.ReceptiveField]:
+    return {0: (0, 0)}
+
   def _projected_condition_shape(
       self, input_shape: types.Shape, condition_shape: types.Shape
   ) -> types.Shape:
@@ -122,15 +128,12 @@ class BaseConditioning(types.SequenceLayer, metaclass=abc.ABCMeta):
       case _:
         raise ValueError(f'Unsupported projection: {self._projection}')
 
+  @abc.abstractmethod
   def _get_conditioning_channel_shape(
       self,
       constants: types.Constants | None,
   ) -> types.Shape:
-    conditioning = _get_conditioning(self, self._conditioning_name, constants)
-    if isinstance(conditioning, types.Sequence):
-      return conditioning.channel_shape
-    else:
-      return conditioning.shape[1:]
+    pass
 
   @abc.abstractmethod
   def _get_conditioning_dtype(
@@ -138,11 +141,6 @@ class BaseConditioning(types.SequenceLayer, metaclass=abc.ABCMeta):
       input_dtype: types.DType,
       constants: types.Constants | None,
   ) -> types.DType:
-    pass
-
-  @property
-  @abc.abstractmethod
-  def _conditioning_name(self) -> str:
     pass
 
   @property
@@ -480,12 +478,18 @@ class Conditioning(BaseConditioning):
   config: Config
 
   @property
-  def receptive_field_per_step(self) -> dict[int, types.ReceptiveField]:
-    return {0: (0, 0)}
-
-  @property
   def _conditioning_name(self) -> str:
     return self.config.conditioning_name
+
+  def _get_conditioning_channel_shape(
+      self,
+      constants: types.Constants | None,
+  ) -> types.Shape:
+    conditioning = _get_conditioning(self, self._conditioning_name, constants)
+    if isinstance(conditioning, types.Sequence):
+      return conditioning.channel_shape
+    else:
+      return conditioning.shape[1:]
 
   @property
   def _projection(self) -> BaseConditioning.Projection:
@@ -596,3 +600,211 @@ class Conditioning(BaseConditioning):
     utils.assert_is_compatible_with(x.shape[:1], conditioning_batch_shape)
     conditioned_x = self._project_and_combine(x, conditioning, training)
     return conditioned_x, state
+
+
+class NoiseConditioning(BaseConditioning):
+  """Conditions the sequence x on a sampled noise sequence.
+
+  Conditioning is done in a time-synchronized way, where each timestep of x is
+  conditioned on the corresponding timestep of a sampled noise sequence c.
+
+  Conditioning is defined as Combine(x, Project(c)), where supported projection
+  and combination functions are available in Projection and Combination enums
+  on BaseConditioning.
+
+  In layer-wise execution, noise is sampled in a single batch from the
+  configured Flax RNG collection. In step-wise execution, get_initial_state
+  splits a per-example PRNG key into the layer state (stored as uint32 key data
+  with leading batch dimension) and step evolves that state on each non-empty
+  step, so consecutive steps draw independent noise without requiring new Flax
+  RNGs on each step. Because JAX does not provide a streaming RNG equivalent to
+  batched sampling, layer-wise and step-wise outputs are not numerically
+  equivalent for non-degenerate noise distributions.
+  """
+
+  @dataclasses.dataclass(frozen=True)
+  class Config(types.SequenceLayerConfig):
+    """Config for NoiseConditioning."""
+
+    # Channel shape of the sampled noise sequence (excluding batch and time).
+    noise_channel_shape: types.ShapeLike
+    # NoiseSampler used to generate per-timestep conditioning noise.
+    noise_sampler: simple.NoiseSampler
+    # Projection applied to the sampled noise before combination.
+    projection: BaseConditioning.Projection
+    # Combination applied between the input sequence and projected noise.
+    combination: BaseConditioning.Combination
+    # Target channel shape when projection is LINEAR or LINEAR_AFFINE. If
+    # unspecified, projects to the input sequence channel shape.
+    projection_channel_shape: types.ShapeLike | None = None
+    # Flax RNG collection used to draw random noise samples.
+    rng_collection: str = 'dropout'
+    # The dtype of the layer's computations.
+    compute_dtype: types.DType | None = None
+    # The dtype of the layer's parameters.
+    param_dtype: types.DType = jnp.float32
+    # Initializer for the projection kernel.
+    kernel_init: nn.initializers.Initializer = nn.linear.default_kernel_init
+    # Optional sharding for the kernel.
+    kernel_sharding: types.Sharding | None = None
+    # Initializer for the projection bias.
+    bias_init: nn.initializers.Initializer = nn.initializers.zeros_init()
+    # Optional sharding for the bias.
+    bias_sharding: types.Sharding | None = None
+    # Offset added to the affine scale when combination is AFFINE or
+    # AFFINE_SCALE.
+    affine_scale_offset: complex = 1.0
+    # An optional name for the layer.
+    name: str | None = None
+
+    def __post_init__(self):
+      noise_channel_shape = tuple(self.noise_channel_shape)
+      if any(d <= 0 for d in noise_channel_shape):
+        raise ValueError(
+            'All dimensions in noise_channel_shape must be positive, got:'
+            f' {noise_channel_shape}'
+        )
+      object.__setattr__(self, 'noise_channel_shape', noise_channel_shape)
+      if self.projection_channel_shape is not None:
+        object.__setattr__(
+            self,
+            'projection_channel_shape',
+            tuple(self.projection_channel_shape),
+        )
+
+    def make(self) -> 'NoiseConditioning':
+      return NoiseConditioning(self, name=self.name)
+
+  config: Config
+
+  def _get_conditioning_channel_shape(
+      self,
+      constants: types.Constants | None,
+  ) -> types.Shape:
+    del constants
+    return tuple(self.config.noise_channel_shape)
+
+  @property
+  def _projection(self) -> BaseConditioning.Projection:
+    return self.config.projection
+
+  @property
+  def _projection_channel_shape(self) -> types.Shape | None:
+    if self.config.projection_channel_shape is None:
+      return None
+    return tuple(self.config.projection_channel_shape)
+
+  @property
+  def _combination(self) -> BaseConditioning.Combination:
+    return self.config.combination
+
+  @property
+  def _compute_dtype(self) -> types.DType | None:
+    return self.config.compute_dtype
+
+  @property
+  def _param_dtype(self) -> types.DType:
+    return self.config.param_dtype
+
+  @property
+  def affine_scale_offset(self) -> complex:
+    return self.config.affine_scale_offset
+
+  @property
+  def _kernel_init(self) -> nn.initializers.Initializer:
+    return self.config.kernel_init
+
+  @property
+  def _kernel_sharding(self) -> types.Sharding | None:
+    return self.config.kernel_sharding
+
+  @property
+  def _bias_init(self) -> nn.initializers.Initializer:
+    return self.config.bias_init
+
+  @property
+  def _bias_sharding(self) -> types.Sharding | None:
+    return self.config.bias_sharding
+
+  def _get_conditioning_dtype(
+      self,
+      input_dtype: types.DType,
+      constants: types.Constants | None,
+  ) -> types.DType:
+    del constants
+    if not utils.is_floating(input_dtype):
+      raise ValueError(
+          'NoiseConditioning requires a floating-point input dtype, got'
+          f' {input_dtype=}.'
+      )
+    return input_dtype
+
+  def get_initial_state(
+      self,
+      batch_size: int,
+      input_spec: types.ChannelSpec,
+      *,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> types.State:
+    del input_spec, training, constants
+    rng = self.make_rng(self.config.rng_collection)
+    return jax.random.key_data(jax.random.split(rng, batch_size))
+
+  def _get_noise_sequence(self, x: types.Sequence) -> types.Sequence:
+    noise_shape = x.shape[:2] + tuple(self.config.noise_channel_shape)
+    rng = self.make_rng(self.config.rng_collection)
+    samples = self.config.noise_sampler.sample(
+        types.ShapeDType(noise_shape, x.dtype), rng
+    )
+    return types.Sequence(samples, x.mask).mask_invalid()
+
+  @types.check_layer
+  def layer(
+      self,
+      x: types.Sequence,
+      *,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> types.Sequence:
+    del constants
+    conditioning = self._get_noise_sequence(x)
+    return self._project_and_combine(x, conditioning, training)
+
+  @types.check_step
+  def step(
+      self,
+      x: types.Sequence,
+      state: types.State,
+      *,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> tuple[types.Sequence, types.State]:
+    del constants
+    if (
+        not isinstance(state, types.ARRAY_LIKE_TYPES)
+        or state.ndim < 2
+        or state.shape[0] != x.shape[0]
+    ):
+      raise ValueError(
+          'Expected state to be a batched PRNG key data array with leading '
+          f'dimension {x.shape[0]}, got: {state}'
+      )
+    if x.shape[1] == 0:
+      noise_shape = x.shape[:2] + tuple(self.config.noise_channel_shape)
+      samples = jnp.zeros(noise_shape, dtype=x.dtype)
+    else:
+      per_example_spec = types.ShapeDType(
+          (x.shape[1],) + tuple(self.config.noise_channel_shape), x.dtype
+      )
+
+      def _sample_one(key_data: jax.Array) -> tuple[jax.Array, jax.Array]:
+        next_key, step_key = jax.random.split(
+            jax.random.wrap_key_data(key_data)
+        )
+        sample = self.config.noise_sampler.sample(per_example_spec, step_key)
+        return jax.random.key_data(next_key), sample
+
+      state, samples = jax.vmap(_sample_one)(jnp.asarray(state))
+    conditioning = types.Sequence(samples, x.mask).mask_invalid()
+    return self._project_and_combine(x, conditioning, training), state

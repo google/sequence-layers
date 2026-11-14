@@ -519,6 +519,15 @@ def _make_all_layer_cases() -> tuple[_ZeroLengthCase, ...]:
           ),
           constants_spec={'cond': sl.ShapeDType((2, 8, 6), jnp.float32)},
       ),
+      _ZeroLengthCase(
+          'NoiseConditioning',
+          sl.NoiseConditioning.Config(
+              noise_channel_shape=(6,),
+              noise_sampler=sl.NormalSampler(mean=0.5, stddev=0.0),
+              projection=sl.NoiseConditioning.Projection.LINEAR,
+              combination=sl.NoiseConditioning.Combination.ADD,
+          ),
+      ),
       # Time-varying layers:
       _ZeroLengthCase(
           'MaskedDense', sl.MaskedDense.Config(features=6, num_steps=16)
@@ -1142,6 +1151,15 @@ class ZeroLengthSequenceTest(test_utils.SequenceLayerTest):
               top_k=2,
               router=sl.Dense.Config(3),
               jitter_noise=0.1,
+          ),
+      ),
+      (
+          'NoiseConditioning',
+          sl.NoiseConditioning.Config(
+              noise_channel_shape=(6,),
+              noise_sampler=sl.NormalSampler(mean=0.0, stddev=1.0),
+              projection=sl.NoiseConditioning.Projection.LINEAR,
+              combination=sl.NoiseConditioning.Combination.ADD,
           ),
       ),
   )

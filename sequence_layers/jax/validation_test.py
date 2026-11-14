@@ -401,6 +401,16 @@ class InputValidationTest(test_utils.SequenceLayerTest):
           ),
           (4,),
       ),
+      (
+          'noise_conditioning',
+          lambda: sl.NoiseConditioning.Config(
+              (4,),
+              sl.NormalSampler(0.0, 1.0),
+              sl.NoiseConditioning.Projection.IDENTITY,
+              sl.NoiseConditioning.Combination.ADD,
+          ),
+          (4,),
+      ),
       ('l2_norm', sl.L2Normalize.Config, (4,)),
       ('layer_norm', sl.LayerNormalization.Config, (4,)),
       ('rms_norm', sl.RMSNormalization.Config, (4,)),

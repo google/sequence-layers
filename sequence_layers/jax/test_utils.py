@@ -753,6 +753,7 @@ class SequenceLayerTest(
       randomize_weights: bool = False,
       constants: types.Constants | None = None,
       jit: bool = False,
+      rngs: Mapping[str, jax.Array] | None = None,
   ) -> _SequenceLayerT:
     """Initializes and binds a SequenceLayer for testing.
 
@@ -764,13 +765,18 @@ class SequenceLayerTest(
         generations of the same shape and dtype.
       constants: Constants to provide to layer, if needed.
       jit: Whether to jit the initialization function.
+      rngs: Optional additional RNG collections to pass during init and bind.
 
     Returns:
-      The provided layer, bound with initialized weights.
+      The provided layer, bound with initialized weights and RNGs.
     """
+    dropout_key = jax.random.fold_in(key, 0)
+    init_rngs: dict[str, jax.Array] = {'params': key, 'dropout': dropout_key}
+    if rngs is not None:
+      init_rngs.update(rngs)
 
     def init_fn(x: types.Sequence, constants: types.Constants | None):
-      return layer.init(key, x, training=False, constants=constants)
+      return layer.init(init_rngs, x, training=False, constants=constants)
 
     if jit:
       init_fn = jax.jit(init_fn)
@@ -792,7 +798,10 @@ class SequenceLayerTest(
 
       variables = randomize_weights_fn(variables)
 
-    return layer.bind(variables)
+    bind_rngs: dict[str, jax.Array] = {'dropout': dropout_key}
+    if rngs is not None:
+      bind_rngs.update(rngs)
+    return layer.bind(variables, rngs=bind_rngs)
 
   @override
   def init_layer(
