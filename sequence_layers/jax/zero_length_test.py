@@ -61,7 +61,7 @@ def _make_all_layer_cases() -> tuple[_ZeroLengthCase, ...]:
       _ZeroLengthCase(
           'AddNoise',
           sl.AddNoise.Config(
-              sampler=sl.AddNoise.Normal(mean=0.0, stddev=1.0),
+              sampler=sl.NormalSampler(mean=0.0, stddev=1.0),
               training_only=True,
           ),
       ),
@@ -1118,7 +1118,7 @@ class ZeroLengthSequenceTest(test_utils.SequenceLayerTest):
       (
           'AddNoise',
           sl.AddNoise.Config(
-              sampler=sl.AddNoise.Normal(mean=0.0, stddev=1.0),
+              sampler=sl.NormalSampler(mean=0.0, stddev=1.0),
               training_only=True,
           ),
       ),

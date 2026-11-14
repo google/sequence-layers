@@ -543,9 +543,9 @@ class AddNoiseTest(test_utils.SequenceLayerTest):
           ((2, 3),
            (2, 3, 5),
            (2, 3, 5, 9)),
-          (simple.AddNoise.Uniform(-1.0, 1.0),
-           simple.AddNoise.Normal(0.0, 1.0),
-           simple.AddNoise.TruncatedNormal(0.0, 1.0))))  # pyformat: disable
+          (simple.UniformSampler(-1.0, 1.0),
+           simple.NormalSampler(0.0, 1.0),
+           simple.TruncatedNormalSampler(0.0, 1.0))))  # pyformat: disable
   def test_noise(self, shape, sampler):
     key = jax.random.PRNGKey(1234)
     x = test_utils.random_sequence(*shape)
@@ -579,7 +579,7 @@ class AddNoiseTest(test_utils.SequenceLayerTest):
     key = jax.random.PRNGKey(1234)
     x = test_utils.random_sequence(2, 3, 5)
     # Sampler with zero stddev will add mean.
-    sampler = simple.AddNoise.Normal(1.0, 0.0)
+    sampler = simple.NormalSampler(1.0, 0.0)
     l = simple.AddNoise.Config(sampler, training_only=True, name='noise').make()
     self.assertEqual(l.config.rng_collection, 'dropout')
     l = self.init_and_bind_layer(key, l, x)
@@ -593,7 +593,7 @@ class AddNoiseTest(test_utils.SequenceLayerTest):
 
     # Verify 'dropout' is used rather than 'params' when both are provided.
     stochastic = simple.AddNoise.Config(
-        simple.AddNoise.Normal(0.0, 1.0), training_only=True
+        simple.NormalSampler(0.0, 1.0), training_only=True
     ).make()
     y_p1 = stochastic.bind(
         {}, rngs={'params': jax.random.PRNGKey(1), 'dropout': key}
@@ -611,7 +611,7 @@ class AddNoiseTest(test_utils.SequenceLayerTest):
     key = jax.random.PRNGKey(1234)
     x = test_utils.random_sequence(2, 3, 5)
     # Sampler with zero stddev will add mean.
-    sampler = simple.AddNoise.Normal(1.0, 0.0)
+    sampler = simple.NormalSampler(1.0, 0.0)
     l = simple.AddNoise.Config(
         sampler, training_only=False, name='noise'
     ).make()
@@ -630,11 +630,11 @@ class AddNoiseTest(test_utils.SequenceLayerTest):
     self.assertSequencesClose(y, y_expected)
 
   @parameterized.parameters(
-      (simple.AddNoise.Uniform(-1.0, 1.0), 'dropout', 1, False, False, False),
-      (simple.AddNoise.Normal(0.0, 1.0), 'noise', 1, True, False, False),
-      (simple.AddNoise.Normal(0.0, 1.0), 'dropout', 3, False, True, True),
+      (simple.UniformSampler(-1.0, 1.0), 'dropout', 1, False, False, False),
+      (simple.NormalSampler(0.0, 1.0), 'noise', 1, True, False, False),
+      (simple.NormalSampler(0.0, 1.0), 'dropout', 3, False, True, True),
       (
-          simple.AddNoise.TruncatedNormal(0.0, 1.0),
+          simple.TruncatedNormalSampler(0.0, 1.0),
           'noise',
           3,
           True,
@@ -774,7 +774,7 @@ class AddNoiseTest(test_utils.SequenceLayerTest):
     x = test_utils.random_sequence(3, 4, 5)
     bound = (
         simple.AddNoise.Config(
-            simple.AddNoise.Normal(0.0, 1.0),
+            simple.NormalSampler(0.0, 1.0),
             training_only=True,
             rng_collection='foo',
             name='noise',
@@ -800,7 +800,7 @@ class AddNoiseTest(test_utils.SequenceLayerTest):
         batch_size, time, *channels, low_length=4, high_length=time + 1
     )
     l = simple.AddNoise.Config(
-        sampler=simple.AddNoise.Normal(0.0, 1.0),
+        sampler=simple.NormalSampler(0.0, 1.0),
         training_only=False,
         rng_collection='noise',
         name='noise',
@@ -928,7 +928,7 @@ class AddNoiseTest(test_utils.SequenceLayerTest):
     contract_key = jax.random.PRNGKey(1234)
     deterministic_always = (
         simple.AddNoise.Config(
-            sampler=simple.AddNoise.Normal(0.25, 0.0),
+            sampler=simple.NormalSampler(0.25, 0.0),
             training_only=False,
         )
         .make()
@@ -941,7 +941,7 @@ class AddNoiseTest(test_utils.SequenceLayerTest):
 
     deterministic_train = (
         simple.AddNoise.Config(
-            sampler=simple.AddNoise.Normal(0.25, 0.0),
+            sampler=simple.NormalSampler(0.25, 0.0),
             training_only=True,
         )
         .make()
@@ -963,7 +963,7 @@ class AddNoiseTest(test_utils.SequenceLayerTest):
     )
     repeated = combinators.Repeat.Config(
         simple.AddNoise.Config(
-            sampler=simple.AddNoise.Normal(0.0, 1.0),
+            sampler=simple.NormalSampler(0.0, 1.0),
             training_only=False,
             rng_collection='noise',
         ),
@@ -994,7 +994,7 @@ class AddNoiseTest(test_utils.SequenceLayerTest):
     x = test_utils.random_sequence(2, 4, 5)
     layer = (
         simple.AddNoise.Config(
-            simple.AddNoise.Normal(0.0, 1.0), training_only=False
+            simple.NormalSampler(0.0, 1.0), training_only=False
         )
         .make()
         .bind({})

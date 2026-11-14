@@ -541,22 +541,22 @@ class DataclassReprMixinTest(test_utils.SequenceLayerTest):
         ),
         (
             sl.AddNoise.Config(
-                sampler=sl.AddNoise.Normal(mean=0.0, stddev=1.0),
+                sampler=sl.NormalSampler(mean=0.0, stddev=1.0),
                 training_only=True,
             ),
             (
                 'sl.AddNoise.Config('
-                'sampler=sl.AddNoise.Normal(mean=0.0, stddev=1.0),'
+                'sampler=sl.NormalSampler(mean=0.0, stddev=1.0),'
                 ' training_only=True)'
             ),
         ),
         (
-            sl.AddNoise.Uniform(minval=-1.0, maxval=1.0),
-            'sl.AddNoise.Uniform(minval=-1.0, maxval=1.0)',
+            sl.UniformSampler(minval=-1.0, maxval=1.0),
+            'sl.UniformSampler(minval=-1.0, maxval=1.0)',
         ),
         (
-            sl.AddNoise.TruncatedNormal(mean=0.0, stddev=0.5),
-            'sl.AddNoise.TruncatedNormal(mean=0.0, stddev=0.5)',
+            sl.TruncatedNormalSampler(mean=0.0, stddev=0.5),
+            'sl.TruncatedNormalSampler(mean=0.0, stddev=0.5)',
         ),
         (
             sl.Scale.Config(0.5),

@@ -86,6 +86,8 @@ __all__ = (
     'Mod',
     'MoveAxis',
     'NamedEmit',
+    'NoiseSampler',
+    'NormalSampler',
     'OneHot',
     'OptimizationBarrier',
     'PRelu',
@@ -105,6 +107,8 @@ __all__ = (
     'Swish',
     'Tanh',
     'Transpose',
+    'TruncatedNormalSampler',
+    'UniformSampler',
     'Upsample1D',
     'Upsample2D',
     # go/keep-sorted end
@@ -2945,12 +2949,69 @@ class Dropout(types.PreservesType, types.StatelessPointwise):
     return x.apply_values_masked(self.apply_dropout, training=training)
 
 
+class NoiseSampler(dataclass_repr.DataclassReprMixin, metaclass=abc.ABCMeta):
+  """Interface for sampling noise from a distribution."""
+
+  @abc.abstractmethod
+  def sample(self, spec: types.ShapeDType, rng: jax.Array) -> jax.Array:
+    pass
+
+
+@dataclasses.dataclass(frozen=True)
+class UniformSampler(NoiseSampler):
+  """Samples noise from a uniform distribution over [minval, maxval)."""
+
+  minval: float
+  maxval: float
+
+  def sample(self, spec: types.ShapeDType, rng: jax.Array) -> jax.Array:
+    return jax.random.uniform(
+        rng,
+        spec.shape,
+        minval=jnp.array(self.minval, spec.dtype),
+        maxval=jnp.array(self.maxval, spec.dtype),
+        dtype=spec.dtype,
+    )
+
+
+@dataclasses.dataclass(frozen=True)
+class NormalSampler(NoiseSampler):
+  """Samples noise from a normal distribution."""
+
+  mean: float
+  stddev: float
+
+  def sample(self, spec: types.ShapeDType, rng: jax.Array) -> jax.Array:
+    return jax.random.normal(
+        rng,
+        spec.shape,
+        dtype=spec.dtype,
+    ) * jnp.array(self.stddev, spec.dtype) + jnp.array(self.mean, spec.dtype)
+
+
+@dataclasses.dataclass(frozen=True)
+class TruncatedNormalSampler(NoiseSampler):
+  """Samples noise from a normal distribution truncated to [-2, 2] stddevs."""
+
+  mean: float
+  stddev: float
+
+  def sample(self, spec: types.ShapeDType, rng: jax.Array) -> jax.Array:
+    return jax.random.truncated_normal(
+        rng,
+        lower=-2.0,
+        upper=2.0,
+        shape=spec.shape,
+        dtype=spec.dtype,
+    ) * jnp.array(self.stddev, spec.dtype) + jnp.array(self.mean, spec.dtype)
+
+
 class AddNoise(types.PreservesType, types.PreservesShape, types.SequenceLayer):
   """Adds noise to inputs from a specified distribution.
 
   The noise distribution is specified by the NoiseSampler interface, and
-  Uniform, Normal, and TruncatedNormal samplers are provided due to their common
-  use.
+  UniformSampler, NormalSampler, and TruncatedNormalSampler are provided due to
+  their common use.
 
   In layer-wise execution, noise is sampled in a single batch from the
   configured Flax RNG collection. In step-wise execution, get_initial_state
@@ -2961,60 +3022,12 @@ class AddNoise(types.PreservesType, types.PreservesShape, types.SequenceLayer):
   empty and both layer and step return the input unchanged.
   """
 
-  class NoiseSampler(dataclass_repr.DataclassReprMixin, metaclass=abc.ABCMeta):
-
-    @abc.abstractmethod
-    def sample(self, spec: types.ShapeDType, rng: jax.Array) -> jax.Array:
-      pass
-
-  @dataclasses.dataclass(frozen=True)
-  class Uniform(NoiseSampler):
-    minval: float
-    maxval: float
-
-    def sample(self, spec: types.ShapeDType, rng: jax.Array) -> jax.Array:
-      return jax.random.uniform(
-          rng,
-          spec.shape,
-          minval=jnp.array(self.minval, spec.dtype),
-          maxval=jnp.array(self.maxval, spec.dtype),
-          dtype=spec.dtype,
-      )
-
-  @dataclasses.dataclass(frozen=True)
-  class Normal(NoiseSampler):
-    mean: float
-    stddev: float
-
-    def sample(self, spec: types.ShapeDType, rng: jax.Array) -> jax.Array:
-      return jax.random.normal(
-          rng,
-          spec.shape,
-          dtype=spec.dtype,
-      ) * jnp.array(
-          self.stddev, spec.dtype
-      ) + jnp.array(self.mean, spec.dtype)
-
-  @dataclasses.dataclass(frozen=True)
-  class TruncatedNormal(NoiseSampler):
-    mean: float
-    stddev: float
-
-    def sample(self, spec: types.ShapeDType, rng: jax.Array) -> jax.Array:
-      return jax.random.truncated_normal(
-          rng,
-          lower=-2.0,
-          upper=2.0,
-          shape=spec.shape,
-          dtype=spec.dtype,
-      ) * jnp.array(self.stddev, spec.dtype) + jnp.array(self.mean, spec.dtype)
-
   @dataclasses.dataclass(frozen=True)
   class Config(types.SequenceLayerConfig):
     """Configuration for AddNoise."""
 
     # A NoiseSampler that is used to generate the noise to add.
-    sampler: 'AddNoise.NoiseSampler'
+    sampler: NoiseSampler
     # If true, only apply noise in training.
     training_only: bool
     # Flax RNG collection used to sample noise. Any caller-bound RNG collection

@@ -397,7 +397,7 @@ class InputValidationTest(test_utils.SequenceLayerTest):
       (
           'add_noise',
           lambda: sl.AddNoise.Config(
-              sl.AddNoise.Normal(0.0, 1.0), training_only=False
+              sl.NormalSampler(0.0, 1.0), training_only=False
           ),
           (4,),
       ),
