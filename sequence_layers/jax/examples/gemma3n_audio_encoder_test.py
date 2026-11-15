@@ -22,21 +22,21 @@ from sequence_layers.jax.examples import gemma3n_audio_encoder
 
 class Gemma3nEncoderTest(test_utils.SequenceLayerTest):
 
-  def test_shapes_dtypes(self):
+  def _make_bound_encoder(self, *, model_dim: int, num_layers: int):
     key = jax.random.PRNGKey(1234)
-    model_dim = 5
-    atten_num_heads = 2
-    num_layers = 3
-    l = gemma3n_audio_encoder.Gemma3nAudioEncoderConfig(
+    layer = gemma3n_audio_encoder.Gemma3nAudioEncoderConfig(
         model_dims=model_dim,
         num_layers=num_layers,
-        atten_num_heads=atten_num_heads,
+        atten_num_heads=2,
         name='encoder',
     ).make()
+    x = test_utils.random_sequence(2, 1, 3)
+    return self.init_and_bind_layer(key, layer, x)
 
-    batch, time, channels = 2, 1, 3
-    x = test_utils.random_sequence(batch, time, channels)
-    l = self.init_and_bind_layer(key, l, x)
+  def test_shapes_dtypes(self):
+    model_dim = 5
+    num_layers = 3
+    l = self._make_bound_encoder(model_dim=model_dim, num_layers=num_layers)
 
     with self.subTest('layer_properties'):
       # Two stride-2 convs (4) times reduction_factor (4) yields block_size=16.
@@ -159,11 +159,35 @@ class Gemma3nEncoderTest(test_utils.SequenceLayerTest):
           },
       )
 
-    with self.subTest('verify_contract'):
-      time = l.block_size * 2
-      x = test_utils.random_sequence(batch, time, channels)
-      self.assertEqual(l.get_output_shape(x.channel_shape), (model_dim,))
-      self.verify_contract(l, x, training=False, rtol=1e-2, atol=1e-3)
+  def test_verify_contract(self):
+    model_dim = 5
+    layer = self._make_bound_encoder(model_dim=model_dim, num_layers=3)
+    x = test_utils.random_sequence(2, layer.block_size * 2, 3)
+    self.assertEqual(layer.get_output_shape(x.channel_shape), (model_dim,))
+    self.verify_contract(
+        layer,
+        x,
+        training=False,
+        rtol=1e-2,
+        atol=1e-3,
+        test_receptive_field=False,
+    )
+
+  def test_receptive_field(self):
+    layer = self._make_bound_encoder(model_dim=5, num_layers=3)
+    x = test_utils.random_sequence(2, layer.block_size * 2, 3)
+    self.verify_contract(
+        layer,
+        x,
+        training=False,
+        rtol=1e-2,
+        atol=1e-3,
+        test_gradients=False,
+        test_2x_step=False,
+        test_batching=False,
+        test_padding_invariance=False,
+        test_receptive_field=True,
+    )
 
   def test_config_repr(self):
     cfg = gemma3n_audio_encoder.Gemma3nAudioEncoderConfig(
