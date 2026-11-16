@@ -26,6 +26,7 @@ from sequence_layers.jax import convolution
 from sequence_layers.jax import normalization
 from sequence_layers.jax import test_utils
 from sequence_layers.jax import utils
+from sequence_layers.jax._src import types
 
 
 class Conv3DTest(test_utils.SequenceLayerTest):
@@ -303,6 +304,91 @@ class Conv3DTest(test_utils.SequenceLayerTest):
         expected_variables,
     )
     self.verify_contract(l, x, training=False, grad_rtol=1e-5, grad_atol=1e-5)
+
+  def _assert_conv3d_masked_sequence(
+      self,
+      config: convolution.Conv3D.Config,
+      xm: types.Sequence,
+      *,
+      expects_masked: bool,
+  ) -> None:
+    self.assertIs(type(xm), types.MaskedSequence)
+    key = jax.random.PRNGKey(0)
+    xu = xm.unmask()
+    l = self.init_and_bind_layer(key, config.make(), xm)
+    state = l.get_initial_state(xm.shape[0], xm.channel_spec, training=False)
+
+    y_layer = l.layer(xm, training=False)
+    y_step, _ = l.step(xm, state, training=False)
+    y_unmasked_layer = l.layer(xu, training=False)
+    y_unmasked_step, _ = l.step(xu, state, training=False)
+    self.assertIs(type(y_unmasked_layer), types.Sequence)
+    self.assertIs(type(y_unmasked_step), types.Sequence)
+
+    if expects_masked:
+      self.assertIs(type(y_layer), types.MaskedSequence)
+      self.assertIs(type(y_step), types.MaskedSequence)
+      self.verify_masked(y_layer)
+      self.verify_masked(y_step)
+    else:
+      self.assertIs(type(y_layer), types.Sequence)
+      self.assertIs(type(y_step), types.Sequence)
+      self.verify_masked(y_layer.mask_invalid())
+      self.verify_masked(y_step.mask_invalid())
+
+  def test_conv3d_masked_sequence(self):
+    xm = types.Sequence(
+        jnp.ones((1, 4, 3, 3, 2), dtype=jnp.float32),
+        jnp.array([[True, True, False, False]]),
+    ).mask_invalid()
+
+    self._assert_conv3d_masked_sequence(
+        convolution.Conv3D.Config(
+            filters=2,
+            kernel_size=(1, 2, 2),
+            time_padding='causal',
+            use_bias=False,
+        ),
+        xm,
+        expects_masked=True,
+    )
+    self._assert_conv3d_masked_sequence(
+        convolution.Conv3D.Config(
+            filters=2,
+            kernel_size=1,
+            time_padding='causal',
+            use_bias=True,
+            bias_init=nn.initializers.ones_init(),
+        ),
+        xm,
+        expects_masked=False,
+    )
+    self._assert_conv3d_masked_sequence(
+        convolution.Conv3D.Config(
+            filters=2,
+            kernel_size=1,
+            time_padding='causal',
+            use_bias=False,
+            activation=jax.nn.sigmoid,
+        ),
+        xm,
+        expects_masked=False,
+    )
+    xm_odd = types.Sequence(
+        jnp.ones((1, 2, 3, 3, 2), dtype=jnp.float32),
+        jnp.array([[True, False]]),
+    ).mask_invalid()
+    self._assert_conv3d_masked_sequence(
+        convolution.Conv3D.Config(
+            filters=2,
+            kernel_size=(2, 1, 1),
+            strides=(2, 1, 1),
+            time_padding='semicausal',
+            use_bias=False,
+        ),
+        xm_odd,
+        expects_masked=False,
+    )
 
 
 if __name__ == '__main__':

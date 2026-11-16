@@ -920,6 +920,139 @@ class Conv1DTest(test_utils.SequenceLayerTest):
     )
     self.verify_contract(l, x, training=False)
 
+  def _assert_masked_sequence_behavior(
+      self,
+      config: types.SequenceLayerConfig,
+      xm: types.Sequence,
+      *,
+      expects_masked: bool,
+  ) -> None:
+    self.assertIs(type(xm), types.MaskedSequence)
+    key = jax.random.PRNGKey(0)
+    xu = xm.unmask()
+    l = self.init_and_bind_layer(key, config.make(), xm)
+    state = l.get_initial_state(xm.shape[0], xm.channel_spec, training=False)
+
+    y_layer = l.layer(xm, training=False)
+    y_step, _ = l.step(xm, state, training=False)
+    y_unmasked_layer = l.layer(xu, training=False)
+    y_unmasked_step, _ = l.step(xu, state, training=False)
+    self.assertIs(type(y_unmasked_layer), types.Sequence)
+    self.assertIs(type(y_unmasked_step), types.Sequence)
+
+    if expects_masked:
+      self.assertIs(type(y_layer), types.MaskedSequence)
+      self.assertIs(type(y_step), types.MaskedSequence)
+      self.verify_masked(y_layer)
+      self.verify_masked(y_step)
+    else:
+      self.assertIs(type(y_layer), types.Sequence)
+      self.assertIs(type(y_step), types.Sequence)
+      self.verify_masked(y_layer.mask_invalid())
+      self.verify_masked(y_step.mask_invalid())
+
+  def test_conv1d_masked_sequence(self):
+    xm = types.Sequence(
+        jnp.ones((1, 4, 2), dtype=jnp.float32),
+        jnp.array([[True, True, False, False]]),
+    ).mask_invalid()
+
+    self._assert_masked_sequence_behavior(
+        convolution.Conv1D.Config(
+            filters=2,
+            kernel_size=1,
+            padding='causal',
+            use_bias=False,
+            activation=None,
+        ),
+        xm,
+        expects_masked=True,
+    )
+    self._assert_masked_sequence_behavior(
+        convolution.Conv1D.Config(
+            filters=2,
+            kernel_size=1,
+            padding='causal',
+            use_bias=True,
+            activation=None,
+        ),
+        xm,
+        expects_masked=False,
+    )
+    self._assert_masked_sequence_behavior(
+        convolution.Conv1D.Config(
+            filters=2,
+            kernel_size=1,
+            padding='causal',
+            use_bias=False,
+            activation=jax.nn.sigmoid,
+        ),
+        xm,
+        expects_masked=False,
+    )
+    # Semicausal kernel_size=2, strides=2 has buffer_width == 0; neither layer
+    # nor step may return MaskedSequence since valid frames bleed into invalid
+    # windows.
+    xm_odd = types.Sequence(
+        jnp.ones((1, 2, 2), dtype=jnp.float32),
+        jnp.array([[True, False]]),
+    ).mask_invalid()
+    self._assert_masked_sequence_behavior(
+        convolution.Conv1D.Config(
+            filters=2,
+            kernel_size=2,
+            strides=2,
+            padding='semicausal',
+            use_bias=False,
+            activation=None,
+        ),
+        xm_odd,
+        expects_masked=False,
+    )
+
+    # DepthwiseConv1D and SeparableConv1D: weight_factory alone preserves zero
+    # on invalid frames, whereas input_factory or output_factory may not.
+    weight_only_factory = convolution.ConvArrayConstraintFactory(
+        weight_factory=MakeableIdentityArrayConstraint()
+    )
+    input_only_factory = convolution.ConvArrayConstraintFactory(
+        input_factory=MakeableIdentityArrayConstraint()
+    )
+    output_only_factory = convolution.ConvArrayConstraintFactory(
+        output_factory=MakeableIdentityArrayConstraint()
+    )
+    for config_fn in (
+        lambda **kw: convolution.DepthwiseConv1D.Config(
+            kernel_size=1, padding='causal', use_bias=False, **kw
+        ),
+        lambda **kw: convolution.SeparableConv1D.Config(
+            filters=2, kernel_size=1, padding='causal', use_bias=False, **kw
+        ),
+    ):
+      self._assert_masked_sequence_behavior(
+          config_fn(), xm, expects_masked=True
+      )
+      self._assert_masked_sequence_behavior(
+          config_fn(array_factory=weight_only_factory),
+          xm,
+          expects_masked=True,
+      )
+      self._assert_masked_sequence_behavior(
+          config_fn(array_factory=input_only_factory),
+          xm,
+          expects_masked=False,
+      )
+      self._assert_masked_sequence_behavior(
+          config_fn(array_factory=output_only_factory),
+          xm,
+          expects_masked=False,
+      )
+      self._assert_masked_sequence_behavior(
+          config_fn(activation=jax.nn.sigmoid),
+          xm,
+          expects_masked=False,
+      )
+
   @parameterized.product(
       params=[
           # 1x1 conv.
@@ -1962,23 +2095,41 @@ class SincFilter1DTest(test_utils.SequenceLayerTest):
     self.assertIs(type(x_unmasked), types.Sequence)
 
     l_pointwise = self.init_and_bind_layer(
-        key, convolution.SincFilter1D.Config(kernel_size=1).make(), x_masked
+        key,
+        convolution.SincFilter1D.Config(kernel_size=1, padding='causal').make(),
+        x_masked,
+    )
+    state_pointwise = l_pointwise.get_initial_state(
+        x_masked.shape[0], x_masked.channel_spec, training=False
     )
     y_masked = l_pointwise.layer(x_masked, training=False)
+    y_masked_step, _ = l_pointwise.step(
+        x_masked, state_pointwise, training=False
+    )
     self.assertIsInstance(y_masked, types.MaskedSequence)
+    self.assertIsInstance(y_masked_step, types.MaskedSequence)
     self.verify_masked(y_masked)
+    self.verify_masked(y_masked_step)
 
     y_unmasked = l_pointwise.layer(x_unmasked, training=False)
+    y_unmasked_step, _ = l_pointwise.step(
+        x_unmasked, state_pointwise, training=False
+    )
     self.assertIs(type(y_unmasked), types.Sequence)
+    self.assertIs(type(y_unmasked_step), types.Sequence)
 
     l_wide = self.init_and_bind_layer(
         key,
-        convolution.SincFilter1D.Config(kernel_size=2, padding='same').make(),
+        convolution.SincFilter1D.Config(kernel_size=2, padding='causal').make(),
         x_masked,
     )
+    state_wide = l_wide.get_initial_state(
+        x_masked.shape[0], x_masked.channel_spec, training=False
+    )
     y_wide = l_wide.layer(x_masked, training=False)
+    y_wide_step, _ = l_wide.step(x_masked, state_wide, training=False)
     self.assertIs(type(y_wide), types.Sequence)
-    self.assertNotIsInstance(y_wide, types.MaskedSequence)
+    self.assertIs(type(y_wide_step), types.Sequence)
 
 
 class SincFilter1DTransposeTest(test_utils.SequenceLayerTest):

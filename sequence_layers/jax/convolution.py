@@ -548,6 +548,31 @@ class BaseConv(types.SequenceLayer, metaclass=abc.ABCMeta):
     pass
 
   @property
+  @abc.abstractmethod
+  def _activation(self) -> Callable[[jax.Array], jax.Array] | None:
+    pass
+
+  @property
+  @abc.abstractmethod
+  def _array_factory(self) -> ConvArrayConstraintFactory | None:
+    pass
+
+  @property
+  def _preserves_zero_mask(self) -> bool:
+    return (
+        self._kernel_size[0] == 1
+        and not self._use_bias
+        and self._activation is None
+        and (
+            self._array_factory is None
+            or (
+                self._array_factory.input_factory is None
+                and self._array_factory.output_factory is None
+            )
+        )
+    )
+
+  @property
   def supports_step(self) -> bool:
     return self._paddings[0] in (
         types.PaddingMode.CAUSAL_VALID.value,
@@ -737,8 +762,10 @@ class BaseConv(types.SequenceLayer, metaclass=abc.ABCMeta):
     else:
       state = ()
 
-    # Convolution can leave unmasked values with non-zero values.
-    return types.Sequence(values, mask), state
+    # If the convolution has a time kernel size of 1 and preserves zero on
+    # invalid frames then the output preserves the input mask state.
+    result_type = type(x) if self._preserves_zero_mask else types.Sequence
+    return result_type(values, mask), state
 
   @types.check_layer
   def layer(
@@ -770,13 +797,9 @@ class BaseConv(types.SequenceLayer, metaclass=abc.ABCMeta):
         self._paddings[0],
         is_step=False,
     )
-    # If the convolution has a receptive field of 1 and no bias then the output
-    # preserves the input mask state.
-    result_type = (
-        types.Sequence
-        if self._use_bias or self._kernel_size[0] > 1
-        else type(x)
-    )
+    # If the convolution has a time kernel size of 1 and preserves zero on
+    # invalid frames then the output preserves the input mask state.
+    result_type = type(x) if self._preserves_zero_mask else types.Sequence
     return result_type(values, mask)
 
   def _layer(
@@ -906,6 +929,14 @@ class Conv1D(BaseConv):
   @property
   def _use_bias(self) -> bool:
     return self.config.use_bias
+
+  @property
+  def _activation(self) -> Callable[[jax.Array], jax.Array] | None:
+    return self.config.activation
+
+  @property
+  def _array_factory(self) -> ConvArrayConstraintFactory | None:
+    return None
 
   @nn.nowrap
   def get_output_shape(
@@ -1083,6 +1114,14 @@ class DepthwiseConv1D(BaseConv):
   @property
   def _use_bias(self) -> bool:
     return self.config.use_bias
+
+  @property
+  def _activation(self) -> Callable[[jax.Array], jax.Array] | None:
+    return self.config.activation
+
+  @property
+  def _array_factory(self) -> ConvArrayConstraintFactory | None:
+    return self.config.array_factory
 
   @nn.nowrap
   def get_output_shape(
@@ -1282,6 +1321,14 @@ class SeparableConv1D(BaseConv):
   @property
   def _use_bias(self) -> bool:
     return self.config.use_bias
+
+  @property
+  def _activation(self) -> Callable[[jax.Array], jax.Array] | None:
+    return self.config.activation
+
+  @property
+  def _array_factory(self) -> ConvArrayConstraintFactory | None:
+    return self.config.array_factory
 
   @nn.nowrap
   def get_output_shape(
@@ -1575,6 +1622,14 @@ class Conv2D(BaseConv):
   def _use_bias(self) -> bool:
     return self.config.use_bias
 
+  @property
+  def _activation(self) -> Callable[[jax.Array], jax.Array] | None:
+    return self.config.activation
+
+  @property
+  def _array_factory(self) -> ConvArrayConstraintFactory | None:
+    return self.config.array_factory
+
   @nn.nowrap
   def get_output_shape(
       self,
@@ -1848,6 +1903,14 @@ class Conv3D(BaseConv):
   @property
   def _use_bias(self) -> bool:
     return self.config.use_bias
+
+  @property
+  def _activation(self) -> Callable[[jax.Array], jax.Array] | None:
+    return self.config.activation
+
+  @property
+  def _array_factory(self) -> ConvArrayConstraintFactory | None:
+    return None
 
   @nn.nowrap
   def get_output_shape(
@@ -2813,6 +2876,14 @@ class SincFilter1D(BaseConv):
   @property
   def _use_bias(self) -> bool:
     return False
+
+  @property
+  def _activation(self) -> Callable[[jax.Array], jax.Array] | None:
+    return None
+
+  @property
+  def _array_factory(self) -> ConvArrayConstraintFactory | None:
+    return None
 
   @nn.nowrap
   def get_output_shape(
