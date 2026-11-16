@@ -31,6 +31,7 @@ import jax.experimental.mesh_utils  # Required for OSS.
 import jax.numpy as jnp
 import numpy as np
 from sequence_layers.jax import combinators
+from sequence_layers.jax import dense
 from sequence_layers.jax import sharding as sharding_lib
 from sequence_layers.jax import simple
 from sequence_layers.jax import test_utils
@@ -2521,30 +2522,27 @@ class PointwiseMathTest(test_utils.SequenceLayerTest):
     self.assertLess(float(grad_gelu_fp32.squeeze()), 0.0)
 
   @parameterized.parameters(
-      (2.0, False),
-      (0.5, False),
-      (0.0, True),
-      (-1.0, True),
-      (2.0 + 0.0j, False),
-      (1.0 + 1.0j, True),
-      (-1.0 + 0.0j, True),
+      2.0,
+      0.5,
+      0.0,
+      -1.0,
+      2.0 + 0.0j,
+      1.0 + 1.0j,
+      -1.0 + 0.0j,
   )
-  def test_power_masked_sequence(self, power, expected_mask_required):
+  def test_power_masked_sequence(self, power):
     xm = types.Sequence(
         jnp.array([[[2.0, 4.0], [3.0, 5.0]]], dtype=jnp.float32),
         jnp.array([[True, False]]),
     ).mask_invalid()
     l = simple.Power.Config(power=power).make().bind({})
-    self.assertEqual(l.mask_required, expected_mask_required)
+    self.assertTrue(l.mask_required)
     expected_dtype = jnp.result_type(xm.dtype, power)
     self.assertEqual(l.get_output_dtype(xm.dtype), expected_dtype)
     y = l.layer(xm, training=False)
     self.assertEqual(y.dtype, expected_dtype)
-    if expected_mask_required:
-      self.assertNotIsInstance(y, types.MaskedSequence)
-    else:
-      self.assertIsInstance(y, types.MaskedSequence)
-      self.verify_masked(y)
+    self.assertNotIsInstance(y, types.MaskedSequence)
+    self.assertAllEqual(jnp.isfinite(y.values), True)
     ym = y.mask_invalid()
     self.assertIsInstance(ym, types.MaskedSequence)
     self.verify_masked(ym)
@@ -2552,6 +2550,83 @@ class PointwiseMathTest(test_utils.SequenceLayerTest):
         ym.values[0, 0], jnp.power(jnp.array([2.0, 4.0]), power)
     )
     self.assertAllEqual(ym.values[0, 1], jnp.zeros((2,), dtype=expected_dtype))
+
+  @parameterized.parameters(
+      (simple.Log.Config(), jnp.log),
+      (simple.Power.Config(0.5), lambda v: jnp.power(v, 0.5)),
+      (simple.Power.Config(-1.0), lambda v: jnp.power(v, -1.0)),
+      (simple.Power.Config(0.0), lambda v: jnp.power(v, 0.0)),
+      (simple.Power.Config(2.0), lambda v: jnp.power(v, 2.0)),
+  )
+  def test_log_and_power_masked_zero_padding_finite_grads(self, config, op):
+    pos_vals = jax.random.uniform(
+        jax.random.PRNGKey(0), (2, 5, 4), minval=0.5, maxval=2.5
+    ).astype(jnp.float32)
+    x = types.Sequence.from_lengths(pos_vals, jnp.array([3, 2])).mask_invalid()
+
+    layer = config.make().bind({})
+    y_layer = layer.layer(x, training=False)
+    y_step, _, _ = utils.step_by_step_static(layer, x, training=False)
+    self.assertAllEqual(jnp.isfinite(y_layer.values), True)
+    self.assertAllEqual(jnp.isfinite(y_step.values), True)
+    if layer.mask_required:
+      self.assertNotIsInstance(y_layer, types.MaskedSequence)
+      self.assertNotIsInstance(y_step, types.MaskedSequence)
+    else:
+      self.assertIsInstance(y_layer, types.MaskedSequence)
+      self.assertIsInstance(y_step, types.MaskedSequence)
+      self.verify_masked(y_layer)
+      self.verify_masked(y_step)
+    expected_valid = jnp.where(
+        x.expanded_mask(), op(pos_vals), jnp.zeros_like(pos_vals)
+    )
+    self.assertAllClose(y_layer.mask_invalid().values, expected_valid)
+    self.assertAllClose(y_step.mask_invalid().values, expected_valid)
+
+    model_config = combinators.Serial.Config([
+        dense.Dense.Config(
+            4,
+            use_bias=False,
+            kernel_init=nn.initializers.constant(0.5),
+            name='in_dense',
+        ),
+        config,
+        dense.Dense.Config(3, name='out_dense'),
+    ])
+    model = model_config.make()
+    variables = model.init(jax.random.PRNGKey(1), x, training=False)
+
+    def loss_layer(params, inp_vals):
+      seq = types.MaskedSequence(inp_vals, x.mask)
+      y = model.bind(params).layer(seq, training=False).mask_invalid()
+      return jnp.sum(y.values)
+
+    def loss_step(params, inp_vals):
+      seq = types.MaskedSequence(inp_vals, x.mask)
+      y, _, _ = utils.step_by_step_static(
+          model.bind(params), seq, training=False
+      )
+      return jnp.sum(y.mask_invalid().values)
+
+    grads_p_layer, grads_x_layer = jax.grad(loss_layer, argnums=(0, 1))(
+        variables, x.values
+    )
+    grads_p_step, grads_x_step = jax.grad(loss_step, argnums=(0, 1))(
+        variables, x.values
+    )
+    for leaf in jax.tree.leaves((grads_p_layer, grads_x_layer)):
+      self.assertAllEqual(jnp.isfinite(leaf), True)
+    chex.assert_trees_all_close(
+        grads_p_layer, grads_p_step, atol=1e-5, rtol=1e-5
+    )
+    self.assertAllClose(grads_x_layer, grads_x_step, atol=1e-5, rtol=1e-5)
+
+    # Valid (mask == True) behavior at zero is unchanged.
+    x_valid_zero = types.Sequence.from_values(jnp.zeros((1, 1, 1)))
+    self.assertAllEqual(
+        layer.layer(x_valid_zero, training=False).values,
+        op(x_valid_zero.values),
+    )
 
 
 class CastTest(test_utils.SequenceLayerTest):

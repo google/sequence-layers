@@ -1092,6 +1092,86 @@ class AddPositionEmbeddingTest(test_utils.SequenceLayerTest):
     with self.assertRaisesRegex(ValueError, 'stacked states'):
       stacked_state.advance(x.mask)
 
+  @parameterized.product(
+      only_advance_position_for_valid_timesteps=(False, True),
+      axes=(None, (0,)),
+  )
+  def test_out_of_bounds_padding_finite_grads(
+      self,
+      only_advance_position_for_valid_timesteps: bool,
+      axes: tuple[int, ...] | None,
+  ):
+    max_positions = 4
+    seq_len = 6
+    channels = 4
+    raw_vals = jax.random.normal(
+        jax.random.PRNGKey(0), (2, seq_len, channels), dtype=jnp.float32
+    )
+    x = types.Sequence.from_lengths(raw_vals, jnp.array([3, 4])).mask_invalid()
+
+    pos_config = position_lib.AddPositionEmbedding.Config(
+        max_positions=max_positions,
+        mode='fill',
+        axes=axes,
+        only_advance_position_for_valid_timesteps=(
+            only_advance_position_for_valid_timesteps
+        ),
+        name='add_pos_embedding',
+    )
+    pos_layer = self.init_and_bind_layer(
+        jax.random.PRNGKey(1), pos_config.make(), x
+    )
+    y_layer = pos_layer.layer(x, training=False)
+    y_step, _, _ = utils.step_by_step_static(pos_layer, x, training=False)
+    self.assertNotIsInstance(y_layer, types.MaskedSequence)
+    self.assertNotIsInstance(y_step, types.MaskedSequence)
+    self.assertAllEqual(jnp.isfinite(y_layer.values), True)
+    self.assertAllEqual(jnp.isfinite(y_step.values), True)
+    self.assertSequencesClose(y_layer, y_step)
+
+    model_config = combinators.Serial.Config([
+        dense.Dense.Config(channels, use_bias=False, name='in_dense'),
+        pos_config,
+        dense.Dense.Config(channels, name='out_dense'),
+    ])
+    model = model_config.make()
+    variables = model.init(jax.random.PRNGKey(2), x, training=False)
+
+    def loss_layer(params, inp_vals):
+      seq = types.MaskedSequence(inp_vals, x.mask)
+      y = model.bind(params).layer(seq, training=False).mask_invalid()
+      return jnp.sum(y.values)
+
+    def loss_step(params, inp_vals):
+      seq = types.MaskedSequence(inp_vals, x.mask)
+      y, _, _ = utils.step_by_step_static(
+          model.bind(params), seq, training=False
+      )
+      return jnp.sum(y.mask_invalid().values)
+
+    grads_p_layer, grads_x_layer = jax.grad(loss_layer, argnums=(0, 1))(
+        variables, x.values
+    )
+    grads_p_step, grads_x_step = jax.grad(loss_step, argnums=(0, 1))(
+        variables, x.values
+    )
+    for leaf in jax.tree.leaves((grads_p_layer, grads_x_layer)):
+      self.assertAllEqual(jnp.isfinite(leaf), True)
+    chex.assert_trees_all_close(
+        grads_p_layer, grads_p_step, atol=1e-5, rtol=1e-5
+    )
+    self.assertAllClose(grads_x_layer, grads_x_step, atol=1e-5, rtol=1e-5)
+
+    # Out-of-bounds valid frames still receive fill_value (NaN), while trailing
+    # invalid frames remain finite.
+    x_valid_oob = types.Sequence.from_lengths(
+        jnp.zeros((1, seq_len, channels)), jnp.array([5])
+    ).mask_invalid()
+    y_valid_oob = pos_layer.layer(x_valid_oob, training=False)
+    self.assertAllEqual(jnp.isnan(y_valid_oob.values[0, :4]), False)
+    self.assertAllEqual(jnp.isnan(y_valid_oob.values[0, 4]), True)
+    self.assertAllEqual(jnp.isfinite(y_valid_oob.values[0, 5]), True)
+
 
 if __name__ == '__main__':
   test_utils.main()

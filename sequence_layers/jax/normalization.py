@@ -653,7 +653,7 @@ class BatchNormalization(types.PreservesType, types.StatelessPointwise):
         use_fast_variance=self.config.use_fast_variance,
         name=self.config.name,
     )
-    use_running_average = not training or x.shape[1] == 0
+    use_running_average = not training or x.values.size == 0
     is_updating_stats = not use_running_average and not self.is_initializing()
     if is_updating_stats:
       prev_mean = bn.get_variable('batch_stats', 'mean')

@@ -18,6 +18,8 @@ import flax.linen as nn
 import jax
 import jax.numpy as jnp
 import numpy as np
+from sequence_layers.jax import combinators
+from sequence_layers.jax import dense
 from sequence_layers.jax import meta
 from sequence_layers.jax import test_utils
 from sequence_layers.jax import time_varying
@@ -451,6 +453,86 @@ class SequenceDenseTest(test_utils.SequenceLayerTest):
     expected_var = 1.0 / input_dim
     self.assertAlmostEqual(
         float(jnp.var(kernel)), expected_var, delta=expected_var * 0.1
+    )
+
+  @parameterized.parameters(False, True)
+  def test_out_of_bounds_padding_finite_grads(self, use_bias: bool):
+    num_steps = 4
+    seq_len = 6
+    in_dim, out_dim = 5, 6
+    raw_vals = jax.random.normal(
+        jax.random.PRNGKey(0), (2, seq_len, in_dim), dtype=jnp.float32
+    )
+    x = types.Sequence.from_lengths(raw_vals, jnp.array([2, 4])).mask_invalid()
+
+    sd_cfg = time_varying.SequenceDense.Config(
+        features=out_dim,
+        num_steps=num_steps,
+        use_bias=use_bias,
+        bias_init=nn.initializers.normal(),
+        name='sequence_dense',
+    )
+    sd_layer = self.init_and_bind_layer(jax.random.PRNGKey(1), sd_cfg.make(), x)
+    y_layer = sd_layer.layer(x, training=False)
+    y_step, _, _ = utils.step_by_step_static(sd_layer, x, training=False)
+    self.assertAllEqual(jnp.isfinite(y_layer.values), True)
+    self.assertAllEqual(jnp.isfinite(y_step.values), True)
+    self.assertAllEqual(
+        y_layer.values[:, num_steps:],
+        jnp.zeros_like(y_layer.values[:, num_steps:]),
+    )
+    self.assertAllEqual(
+        y_step.values[:, num_steps:],
+        jnp.zeros_like(y_step.values[:, num_steps:]),
+    )
+    if not use_bias:
+      self.assertIsInstance(y_layer, types.MaskedSequence)
+      self.assertIsInstance(y_step, types.MaskedSequence)
+      self.verify_masked(y_layer)
+      self.verify_masked(y_step)
+
+    model_cfg = combinators.Serial.Config([
+        dense.Dense.Config(in_dim, use_bias=False, name='in_dense'),
+        sd_cfg,
+        dense.Dense.Config(3, name='out_dense'),
+    ])
+    model = model_cfg.make()
+    variables = model.init(jax.random.PRNGKey(2), x, training=False)
+
+    def loss_layer(params, inp_vals):
+      seq = types.MaskedSequence(inp_vals, x.mask)
+      y = model.bind(params).layer(seq, training=False).mask_invalid()
+      return jnp.sum(y.values)
+
+    def loss_step(params, inp_vals):
+      seq = types.MaskedSequence(inp_vals, x.mask)
+      y, _, _ = utils.step_by_step_static(
+          model.bind(params), seq, training=False
+      )
+      return jnp.sum(y.mask_invalid().values)
+
+    grads_p_layer, grads_x_layer = jax.grad(loss_layer, argnums=(0, 1))(
+        variables, x.values
+    )
+    grads_p_step, grads_x_step = jax.grad(loss_step, argnums=(0, 1))(
+        variables, x.values
+    )
+    for leaf in jax.tree.leaves((grads_p_layer, grads_x_layer)):
+      self.assertAllEqual(jnp.isfinite(leaf), True)
+    chex.assert_trees_all_close(
+        grads_p_layer, grads_p_step, atol=1e-5, rtol=1e-5
+    )
+    self.assertAllClose(grads_x_layer, grads_x_step, atol=1e-5, rtol=1e-5)
+
+    # Out-of-bounds valid frames emit NaN; out-of-bounds padding frames emit 0.
+    x_valid_oob = types.Sequence.from_lengths(
+        jnp.ones((1, seq_len, in_dim)), jnp.array([5])
+    ).mask_invalid()
+    y_valid_oob = sd_layer.layer(x_valid_oob, training=False)
+    self.assertAllEqual(jnp.isnan(y_valid_oob.values[0, :4]), False)
+    self.assertAllEqual(jnp.isnan(y_valid_oob.values[0, 4]), True)
+    self.assertAllEqual(
+        y_valid_oob.values[0, 5], jnp.zeros_like(y_valid_oob.values[0, 5])
     )
 
 
@@ -989,6 +1071,92 @@ class SequenceAffineTest(test_utils.SequenceLayerTest):
     y = layer.layer(x, training=False)
     chex.assert_trees_all_close(
         y.values, jnp.zeros_like(y.values), rtol=1e-6, atol=1e-6
+    )
+
+  @parameterized.product(
+      use_bias=(False, True),
+      use_scale=(False, True),
+  )
+  def test_out_of_bounds_padding_finite_grads(
+      self, use_bias: bool, use_scale: bool
+  ):
+    num_steps = 4
+    seq_len = 6
+    channels = 5
+    raw_vals = jax.random.normal(
+        jax.random.PRNGKey(0), (2, seq_len, channels), dtype=jnp.float32
+    )
+    x = types.Sequence.from_lengths(raw_vals, jnp.array([2, 4])).mask_invalid()
+
+    sa_cfg = time_varying.SequenceAffine.Config(
+        num_steps=num_steps,
+        use_scale=use_scale,
+        use_bias=use_bias,
+        scale_init=nn.initializers.normal(),
+        bias_init=nn.initializers.normal(),
+        name='sequence_affine',
+    )
+    sa_layer = self.init_and_bind_layer(jax.random.PRNGKey(1), sa_cfg.make(), x)
+    y_layer = sa_layer.layer(x, training=False)
+    y_step, _, _ = utils.step_by_step_static(sa_layer, x, training=False)
+    self.assertAllEqual(jnp.isfinite(y_layer.values), True)
+    self.assertAllEqual(jnp.isfinite(y_step.values), True)
+    self.assertAllEqual(
+        y_layer.values[:, num_steps:],
+        jnp.zeros_like(y_layer.values[:, num_steps:]),
+    )
+    self.assertAllEqual(
+        y_step.values[:, num_steps:],
+        jnp.zeros_like(y_step.values[:, num_steps:]),
+    )
+    if not use_bias:
+      self.assertIsInstance(y_layer, types.MaskedSequence)
+      self.assertIsInstance(y_step, types.MaskedSequence)
+      self.verify_masked(y_layer)
+      self.verify_masked(y_step)
+
+    model_cfg = combinators.Serial.Config([
+        dense.Dense.Config(channels, use_bias=False, name='in_dense'),
+        sa_cfg,
+        dense.Dense.Config(3, name='out_dense'),
+    ])
+    model = model_cfg.make()
+    variables = model.init(jax.random.PRNGKey(2), x, training=False)
+
+    def loss_layer(params, inp_vals):
+      seq = types.MaskedSequence(inp_vals, x.mask)
+      y = model.bind(params).layer(seq, training=False).mask_invalid()
+      return jnp.sum(y.values)
+
+    def loss_step(params, inp_vals):
+      seq = types.MaskedSequence(inp_vals, x.mask)
+      y, _, _ = utils.step_by_step_static(
+          model.bind(params), seq, training=False
+      )
+      return jnp.sum(y.mask_invalid().values)
+
+    grads_p_layer, grads_x_layer = jax.grad(loss_layer, argnums=(0, 1))(
+        variables, x.values
+    )
+    grads_p_step, grads_x_step = jax.grad(loss_step, argnums=(0, 1))(
+        variables, x.values
+    )
+    for leaf in jax.tree.leaves((grads_p_layer, grads_x_layer)):
+      self.assertAllEqual(jnp.isfinite(leaf), True)
+    chex.assert_trees_all_close(
+        grads_p_layer, grads_p_step, atol=1e-5, rtol=1e-5
+    )
+    self.assertAllClose(grads_x_layer, grads_x_step, atol=1e-5, rtol=1e-5)
+
+    # Out-of-bounds valid frames emit NaN; out-of-bounds padding frames emit 0.
+    x_valid_oob = types.Sequence.from_lengths(
+        jnp.ones((1, seq_len, channels)), jnp.array([5])
+    ).mask_invalid()
+    y_valid_oob = sa_layer.layer(x_valid_oob, training=False)
+    self.assertAllEqual(jnp.isnan(y_valid_oob.values[0, :4]), False)
+    self.assertAllEqual(jnp.isnan(y_valid_oob.values[0, 4]), True)
+    self.assertAllEqual(
+        y_valid_oob.values[0, 5], jnp.zeros_like(y_valid_oob.values[0, 5])
     )
 
 

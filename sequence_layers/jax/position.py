@@ -910,14 +910,17 @@ class AddPositionEmbedding(
     position, state = state.advance(x.mask)
 
     mode = self.config.mode
+    # Clamp invalid timesteps to index 0 so out-of-bounds padded frames do not
+    # look up NaN fill_value and produce NaN gradients when masked downstream.
+    lookup_position = jnp.where(x.mask, position, 0)
     if mode == 'wrap':
-      position = position % self.config.max_positions
+      lookup_position = lookup_position % self.config.max_positions
       mode = 'fill'
 
     # Look up embedding: shape [batch, time] + target_shape
     pos_embedding = jnp.take(
         embedding,
-        position,
+        lookup_position,
         axis=0,
         mode=mode,
         fill_value=self.config.fill_value,
@@ -950,14 +953,17 @@ class AddPositionEmbedding(
     )
 
     mode = self.config.mode
+    # Clamp invalid timesteps to index 0 so out-of-bounds padded frames do not
+    # look up NaN fill_value and produce NaN gradients when masked downstream.
+    lookup_position = jnp.where(x.mask, position, 0)
     if mode == 'wrap':
-      position = position % self.config.max_positions
+      lookup_position = lookup_position % self.config.max_positions
       mode = 'fill'
 
     # Look up embedding: shape [batch, time] + target_shape
     pos_embedding = jnp.take(
         embedding,
-        position,
+        lookup_position,
         axis=0,
         mode=mode,
         fill_value=self.config.fill_value,

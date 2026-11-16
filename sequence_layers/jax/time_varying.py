@@ -466,7 +466,13 @@ class SequenceDense(types.SequenceLayer):
     steps_valid = steps_valid.reshape(
         (1,) + steps_valid.shape + (1,) * (ret.ndim - 2)
     )
-    ret = jnp.where(steps_valid, ret, jnp.full_like(ret, jnp.nan))
+    # Emit NaN only on valid timesteps past num_steps; keep invalid padded
+    # timesteps at 0 so MaskedSequence stays zero-masked (when unbiased) and
+    # downstream layers do not produce 0 * NaN = NaN gradients.
+    out_of_bounds = jnp.where(
+        x.expanded_mask(), jnp.full_like(ret, jnp.nan), jnp.zeros_like(ret)
+    )
+    ret = jnp.where(steps_valid, ret, out_of_bounds)
 
     # Preserve masked state if no bias or activation are in use.
     apply_fn = (
@@ -1188,7 +1194,13 @@ class SequenceAffine(
     steps_valid = steps_valid.reshape(
         (1,) + steps_valid.shape + (1,) * (ret.ndim - 2)
     )
-    ret = jnp.where(steps_valid, ret, jnp.full_like(ret, jnp.nan))
+    # Emit NaN only on valid timesteps past num_steps; keep invalid padded
+    # timesteps at 0 so MaskedSequence stays zero-masked (when unbiased) and
+    # downstream layers do not produce 0 * NaN = NaN gradients.
+    out_of_bounds = jnp.where(
+        x.expanded_mask(), jnp.full_like(ret, jnp.nan), jnp.zeros_like(ret)
+    )
+    ret = jnp.where(steps_valid, ret, out_of_bounds)
 
     # Preserve masked state if no bias is in use.
     apply_fn = x.apply_values if self.config.use_bias else x.apply_values_masked

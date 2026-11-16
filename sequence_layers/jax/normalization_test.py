@@ -549,6 +549,99 @@ class BatchNormalizationTest(test_utils.SequenceLayerTest):
         **test_utils.get_grad_tols(layer, inputs, param_dtype, input_dtype),
     )
 
+  @parameterized.product(use_fast_variance=(True, False))
+  def test_batch_normalization_all_false_batch_training_finite_grads(
+      self, use_fast_variance: bool
+  ):
+    raw_vals = jax.random.normal(
+        jax.random.PRNGKey(0), (2, 3, 4), dtype=jnp.float32
+    )
+    x_unmasked = types.Sequence.from_lengths(raw_vals, jnp.array([0, 0]))
+    x_zero = x_unmasked.mask_invalid()
+
+    bn_layer = normalization.BatchNormalization.Config(
+        use_fast_variance=use_fast_variance,
+        name='batch_normalization',
+    ).make()
+    init_x = types.Sequence.from_lengths(raw_vals, jnp.array([2, 3]))
+    variables = bn_layer.init(jax.random.PRNGKey(1), init_x, training=True)
+    orig_batch_stats = {
+        'batch_normalization': {
+            'mean': jnp.full((4,), 2.5, dtype=jnp.float32),
+            'var': jnp.full((4,), 1.7, dtype=jnp.float32),
+        }
+    }
+    variables = {**variables, 'batch_stats': orig_batch_stats}
+
+    def loss_fn(vars_in, inp_vals):
+      y, updates = bn_layer.apply(
+          vars_in,
+          types.Sequence(inp_vals, x_unmasked.mask),
+          training=True,
+          method=bn_layer.layer,
+          mutable=['batch_stats'],
+      )
+      return jnp.sum(y.mask_invalid().values), (y, updates)
+
+    grad_fn = jax.value_and_grad(loss_fn, argnums=(0, 1), has_aux=True)
+    jit_grad_fn = jax.jit(grad_fn)
+
+    for inp_vals in (x_unmasked.values, x_zero.values):
+      for fn in (grad_fn, jit_grad_fn):
+        (loss, (y, updates)), (grads_params, grads_x) = fn(variables, inp_vals)
+        self.assertAllEqual(jnp.isfinite(loss), True)
+        self.assertAllEqual(jnp.isfinite(y.values), True)
+        chex.assert_trees_all_equal(updates['batch_stats'], orig_batch_stats)
+        for leaf in jax.tree.leaves((grads_params, grads_x)):
+          self.assertAllEqual(jnp.isfinite(leaf), True)
+
+  @parameterized.product(use_fast_variance=(True, False))
+  def test_batch_normalization_zero_time_training_finite_grads(
+      self, use_fast_variance: bool
+  ):
+    bn_layer = normalization.BatchNormalization.Config(
+        use_fast_variance=use_fast_variance,
+        name='batch_normalization',
+    ).make()
+    init_vals = jax.random.normal(
+        jax.random.PRNGKey(0), (2, 3, 4), dtype=jnp.float32
+    )
+    init_x = types.Sequence.from_lengths(init_vals, jnp.array([2, 3]))
+    ref_vars = bn_layer.init(jax.random.PRNGKey(1), init_x, training=True)
+    orig_batch_stats = {
+        'batch_normalization': {
+            'mean': jnp.full((4,), 2.5, dtype=jnp.float32),
+            'var': jnp.full((4,), 1.7, dtype=jnp.float32),
+        }
+    }
+
+    x_empty = types.MaskedSequence(
+        jnp.zeros((2, 0, 4), dtype=jnp.float32),
+        jnp.zeros((2, 0), dtype=jnp.bool_),
+    )
+    empty_vars = bn_layer.init(jax.random.PRNGKey(2), x_empty, training=True)
+    chex.assert_trees_all_equal_shapes_and_dtypes(empty_vars, ref_vars)
+    empty_vars = {**empty_vars, 'batch_stats': orig_batch_stats}
+
+    def empty_loss_fn(vars_in, inp_vals):
+      y, updates = bn_layer.apply(
+          vars_in,
+          types.MaskedSequence(inp_vals, x_empty.mask),
+          training=True,
+          method=bn_layer.layer,
+          mutable=['batch_stats'],
+      )
+      return jnp.sum(y.mask_invalid().values), (y, updates)
+
+    (loss_e, (y_e, updates_e)), (grads_p_e, grads_x_e) = jax.jit(
+        jax.value_and_grad(empty_loss_fn, argnums=(0, 1), has_aux=True)
+    )(empty_vars, x_empty.values)
+    self.assertEqual(y_e.shape, (2, 0, 4))
+    self.assertAllEqual(jnp.isfinite(loss_e), True)
+    chex.assert_trees_all_equal(updates_e['batch_stats'], orig_batch_stats)
+    for leaf in jax.tree.leaves((grads_p_e, grads_x_e)):
+      self.assertAllEqual(jnp.isfinite(leaf), True)
+
 
 class GroupNormalizationTest(test_utils.SequenceLayerTest):
 
@@ -939,6 +1032,41 @@ class InstanceNormalizationTest(test_utils.SequenceLayerTest):
     x_empty = test_utils.random_sequence(2, 0, 8)
     y_empty = l.layer(x_empty, training=False)
     self.assertEqual(y_empty.shape, (2, 0, 8))
+
+  @parameterized.product(
+      cumulative=(False, True),
+      axis=(-1, (-2, -1)),
+  )
+  def test_instance_normalization_padded_finite_grads(self, cumulative, axis):
+    raw_vals = jax.random.normal(
+        jax.random.PRNGKey(0), (2, 5, 3, 4), dtype=jnp.float32
+    )
+    x_unmasked = types.Sequence.from_lengths(raw_vals, jnp.array([3, 0]))
+    x_zero = x_unmasked.mask_invalid()
+
+    in_config = normalization.InstanceNormalization.Config(
+        axis=axis,
+        cumulative=cumulative,
+        name='instance_normalization',
+    )
+    model_config = combinators.Serial.Config([
+        dense.Dense.Config(4, use_bias=False, name='in_dense'),
+        in_config,
+        dense.Dense.Config(3, name='out_dense'),
+    ])
+    model = model_config.make()
+    variables = model.init(jax.random.PRNGKey(1), x_zero, training=True)
+
+    def loss_layer(params, inp_vals):
+      seq = types.Sequence(inp_vals, x_unmasked.mask)
+      y = model.bind(params).layer(seq, training=True).mask_invalid()
+      return jnp.sum(y.values)
+
+    grad_fn = jax.jit(jax.grad(loss_layer, argnums=(0, 1)))
+    for inp_vals in (x_unmasked.values, x_zero.values):
+      grads_p, grads_x = grad_fn(variables, inp_vals)
+      for leaf in jax.tree.leaves((grads_p, grads_x)):
+        self.assertAllEqual(jnp.isfinite(leaf), True)
 
 
 class ZeroInputStabilityTest(test_utils.SequenceLayerTest):

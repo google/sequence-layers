@@ -1616,6 +1616,11 @@ class Log(types.PreservesType, types.StatelessPointwiseFunctor):
 
   config: Config
 
+  @property
+  @override
+  def mask_required(self) -> bool:
+    return False
+
   @nn.nowrap
   def get_output_dtype(
       self,
@@ -1632,7 +1637,13 @@ class Log(types.PreservesType, types.StatelessPointwiseFunctor):
       values: types.ValuesT,
       mask: types.MaskT,
   ) -> tuple[types.ValuesT, types.MaskT]:
-    return typing.cast(types.ValuesT, jnp.log(values)), mask
+    # Substitute 1 on invalid timesteps so log(0) on zero-masked padding does
+    # not produce -inf forward values or 1/0 = inf VJP derivatives (0 * inf =
+    # NaN in backward gradients). Since log(1) == 0, MaskedSequence is
+    # preserved.
+    values = types.Sequence(values, mask).mask_invalid(1).values
+    out = jnp.log(values)
+    return typing.cast(types.ValuesT, out), mask
 
 
 class Power(types.StatelessPointwiseFunctor):
@@ -1650,10 +1661,9 @@ class Power(types.StatelessPointwiseFunctor):
   config: Config
 
   @property
+  @override
   def mask_required(self) -> bool:
-    if isinstance(self.config.power, complex):
-      return self.config.power.imag != 0 or not (self.config.power.real > 0)
-    return not (self.config.power > 0)
+    return True
 
   @nn.nowrap
   def get_output_dtype(
@@ -1682,6 +1692,11 @@ class Power(types.StatelessPointwiseFunctor):
       values: types.ValuesT,
       mask: types.MaskT,
   ) -> tuple[types.ValuesT, types.MaskT]:
+    # Substitute 1 on invalid timesteps so 0**power on zero-masked padding does
+    # not produce NaN/inf forward values (for power <= 0) or infinite VJP
+    # derivatives (for real(power) < 1) that cause 0 * inf = NaN in backward
+    # gradients.
+    values = types.Sequence(values, mask).mask_invalid(1).values
     out = jnp.power(values, self.config.power)
     return typing.cast(types.ValuesT, out), mask
 
