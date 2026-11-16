@@ -2130,6 +2130,7 @@ class Conv1DTranspose(types.SequenceLayer):
       self,
       x: jax.Array,
       explicit_padding: tuple[int, int],
+      training: bool = False,
   ) -> tuple[jax.Array, jax.Array | None]:
     if x.ndim != 3:
       raise ValueError(f'Expected 3 dimension input. Got: {x.shape}')
@@ -2161,7 +2162,7 @@ class Conv1DTranspose(types.SequenceLayer):
         kernel,
         self.config.use_weight_norm,
         self.kernel_constraint if self.config.kernel_constraint else None,
-        training=False,
+        training=training,
     )
 
     if self.config.use_bias:
@@ -2222,7 +2223,7 @@ class Conv1DTranspose(types.SequenceLayer):
         self.config.padding,
     )
 
-    values, bias = self._layer(x.values, explicit_padding)
+    values, bias = self._layer(x.values, explicit_padding, training=training)
     if x.shape[1] == 0:
       values = values[:, :0]
       mask = jnp.zeros((x.shape[0], 0), dtype=types.MASK_DTYPE)
@@ -2268,7 +2269,7 @@ class Conv1DTranspose(types.SequenceLayer):
         types.PaddingMode.VALID.value,
     )
 
-    values, bias = self._layer(x.values, explicit_padding)
+    values, bias = self._layer(x.values, explicit_padding, training=training)
     mask = compute_conv_transpose_mask(
         x.mask,
         self.config.kernel_size,
@@ -2518,6 +2519,7 @@ class Conv2DTranspose(types.SequenceLayer):
       self,
       x: jax.Array,
       explicit_padding: tuple[tuple[int, int], tuple[int, int]],
+      training: bool = False,
   ) -> tuple[jax.Array, jax.Array | None]:
     if x.ndim != 4:
       raise ValueError(f'Expected 4 dimension input. Got: {x.shape}')
@@ -2553,7 +2555,7 @@ class Conv2DTranspose(types.SequenceLayer):
         kernel,
         self.config.use_weight_norm,
         self.kernel_constraint if self.config.kernel_constraint else None,
-        training=False,
+        training=training,
     )
 
     if self.config.use_bias:
@@ -2621,7 +2623,9 @@ class Conv2DTranspose(types.SequenceLayer):
     # in step mode, so we can't produce the final effective_kernel_size - stride
     # samples).
     values, bias = self._layer(
-        x.values, (explicit_time_padding, explicit_spatial_padding)
+        x.values,
+        (explicit_time_padding, explicit_spatial_padding),
+        training=training,
     )
     if x.shape[1] == 0:
       values = values[:, :0]
@@ -2676,7 +2680,9 @@ class Conv2DTranspose(types.SequenceLayer):
     )
 
     values, bias = self._layer(
-        x.values, (explicit_time_padding, explicit_spatial_padding)
+        x.values,
+        (explicit_time_padding, explicit_spatial_padding),
+        training=training,
     )
     mask = compute_conv_transpose_mask(
         x.mask,

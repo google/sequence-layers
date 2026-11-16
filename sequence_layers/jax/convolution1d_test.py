@@ -1657,6 +1657,47 @@ class Conv1DTransposeTest(test_utils.SequenceLayerTest):
     )
     self.verify_contract(l, x, training=False, grad_rtol=1e-5, grad_atol=1e-5)
 
+  def test_conv1d_transpose_spectral_weight_norm_updates_in_training(self):
+    key = jax.random.PRNGKey(0)
+    l = convolution.Conv1DTranspose.Config(
+        filters=2,
+        kernel_size=2,
+        padding='causal',
+        kernel_constraint=normalization.SpectralWeightNormalization.Config(),
+    ).make()
+    x = types.Sequence(
+        jnp.arange(1, 9, dtype=jnp.float32).reshape(1, 4, 2),
+        jnp.ones((1, 4), dtype=jnp.bool_),
+    )
+    variables = l.init(key, x, training=True)
+    u_init = jax.tree.leaves(
+        variables['batch_stats']['kernel_constraint']['u']
+    )[0]
+
+    _, mut_layer = l.apply(
+        variables, x, training=True, mutable=['batch_stats'], method=l.layer
+    )
+    u_layer = jax.tree.leaves(
+        mut_layer['batch_stats']['kernel_constraint']['u']
+    )[0]
+    self.assertFalse(bool(jnp.array_equal(u_init, u_layer)))
+
+    state = l.bind(variables).get_initial_state(
+        1, x.channel_spec, training=True
+    )
+    _, mut_step = l.apply(
+        variables,
+        x[:, :1],
+        state,
+        training=True,
+        mutable=['batch_stats'],
+        method=l.step,
+    )
+    u_step = jax.tree.leaves(mut_step['batch_stats']['kernel_constraint']['u'])[
+        0
+    ]
+    self.assertFalse(bool(jnp.array_equal(u_init, u_step)))
+
   def test_conv1d_transpose_groups_invalid(self):
     key = jax.random.PRNGKey(1234)
     l = convolution.Conv1DTranspose.Config(
