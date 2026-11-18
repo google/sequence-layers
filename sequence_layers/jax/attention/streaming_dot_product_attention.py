@@ -328,8 +328,13 @@ class StreamingDotProductAttention(types.Emitting):
       )
 
     if self.config.broadcast_dropout_across_queries:
-      # [batch, num_heads, query_time, source_time]
-      broadcast_dims = (2,)
+      if num_kv_heads != self.config.num_heads:
+        # [batch, num_kv_heads, num_query_heads_per_kv_head, query_time,
+        # source_time]
+        broadcast_dims = (3,)
+      else:
+        # [batch, num_heads, query_time, source_time]
+        broadcast_dims = (2,)
     else:
       broadcast_dims = ()
     self._attention_probabilities_dropout = simple.Dropout.Config(

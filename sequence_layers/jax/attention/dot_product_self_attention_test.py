@@ -385,6 +385,31 @@ class DotProductSelfAttentionTest(test_utils.SequenceLayerTest):
     )
     self.assertSequencesClose(y_no_dropout, y_no_dropout2)
 
+  def test_gqa_broadcast_dropout_across_queries(self):
+    layer = dot_product_self_attention.DotProductSelfAttention.Config(
+        num_heads=4,
+        num_kv_heads=2,
+        units_per_head=4,
+        max_past_horizon=-1,
+        max_future_horizon=-1,
+        input_projection=common.SeparateQueryKeyValueProjection(),
+        attention_probabilities_dropout_rate=0.5,
+        broadcast_dropout_across_queries=True,
+    ).make()
+    x = types.Sequence(jnp.ones((1, 16, 8)), jnp.ones((1, 16), dtype=jnp.bool_))
+    variables = layer.init(
+        {'params': jax.random.PRNGKey(0), 'dropout': jax.random.PRNGKey(1)},
+        x,
+        training=True,
+    )
+    _, emits = layer.bind(
+        variables, rngs={'dropout': jax.random.PRNGKey(42)}
+    ).layer_with_emits(x, training=True)
+    probabilities = emits.probabilities.values
+    for t in range(1, 16):
+      self.assertAllClose(probabilities[:, 0], probabilities[:, t])
+    self.assertNotAllClose(probabilities[:, :, 0], probabilities[:, :, 1])
+
   def test_emit_outputs(self):
     key = jax.random.PRNGKey(1234)
     num_heads, units_per_head, max_past_horizon = 3, 5, 10

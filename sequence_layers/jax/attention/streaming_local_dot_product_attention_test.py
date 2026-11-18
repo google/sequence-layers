@@ -896,6 +896,70 @@ class StreamingLocalDotProductAttentionTest(test_utils.SequenceLayerTest):
           method=l.get_initial_state,
       )
 
+  def test_broadcast_dropout_across_queries(self):
+    source_name = 'source'
+    dropout_layer = streaming_local_dot_product_attention.StreamingLocalDotProductAttention.Config(
+        source_name,
+        num_heads=4,
+        num_kv_heads=2,
+        units_per_head=4,
+        block_size=4,
+        max_past_horizon=16,
+        max_future_horizon=0,
+        input_projection=common.SeparateQueryKeyValueProjection(),
+        attention_probabilities_dropout_rate=0.5,
+        broadcast_dropout_across_queries=True,
+    ).make()
+    x_ones = types.Sequence(
+        jnp.ones((1, 24, 3)), jnp.ones((1, 24), dtype=jnp.bool_)
+    )
+    source_ones = types.Sequence(
+        jnp.ones((1, 24, 4)), jnp.ones((1, 24), dtype=jnp.bool_)
+    )
+    dropout_variables = dropout_layer.init(
+        {'params': jax.random.PRNGKey(0), 'dropout': jax.random.PRNGKey(1)},
+        x_ones,
+        training=True,
+        constants={source_name: source_ones},
+    )
+    bound_dropout = dropout_layer.bind(
+        dropout_variables, rngs={'dropout': jax.random.PRNGKey(42)}
+    )
+    _, emits = bound_dropout.layer_with_emits(
+        x_ones, training=True, constants={source_name: source_ones}
+    )
+    probabilities = emits.probabilities_by_source[source_name].values
+    for t in range(17, 24):
+      self.assertAllClose(
+          probabilities[:, 16, :, 3:17], probabilities[:, t, :, 3:17]
+      )
+    self.assertNotAllClose(
+        probabilities[:, 16, 0, 3:17], probabilities[:, 16, 1, 3:17]
+    )
+
+    state = bound_dropout.get_initial_state(
+        1,
+        x_ones.channel_spec,
+        training=True,
+        constants={source_name: source_ones},
+    )
+    _, state, _ = bound_dropout.step_with_emits(
+        x_ones[:, :16],
+        state,
+        training=True,
+        constants={source_name: source_ones[:, :16]},
+    )
+    _, _, step_emits = bound_dropout.step_with_emits(
+        x_ones[:, 16:20],
+        state,
+        training=True,
+        constants={source_name: source_ones[:, 16:20]},
+    )
+    step_probs = step_emits.probabilities_by_source[source_name].values
+    for t in range(1, 4):
+      self.assertAllClose(step_probs[:, 0, :, 3:16], step_probs[:, t, :, 3:16])
+    self.assertNotAllClose(step_probs[:, 0, 0, 3:16], step_probs[:, 0, 1, 3:16])
+
 
 if __name__ == '__main__':
   test_utils.main()

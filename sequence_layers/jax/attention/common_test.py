@@ -18,6 +18,7 @@ import jax.numpy as jnp
 import numpy as np
 import sequence_layers.jax as sl
 from sequence_layers.jax import attention
+from sequence_layers.jax import simple
 from sequence_layers.jax import test_utils
 from sequence_layers.jax import utils
 from sequence_layers.jax._src import types
@@ -271,6 +272,72 @@ class DotProductAttentionHelperTest(test_utils.SequenceLayerTest):
         jnp.einsum('bikqh,bjkh->bikqj', queries * query_scale, keys)
     ).reshape((batch, query_time, num_query_heads, kv_time))
     self.assertAllClose(probabilities, expected_probabilities)
+
+  def test_gqa_broadcast_dropout_across_queries(self):
+    batch, query_time, kv_time = 1, 5, 16
+    num_query_heads, num_kv_heads, units_per_head = 4, 2, 4
+    queries = jnp.ones((batch, query_time, num_query_heads, units_per_head))
+    keys = jnp.ones((batch, kv_time, num_kv_heads, units_per_head))
+    values = jnp.ones((batch, kv_time, num_kv_heads, units_per_head))
+    valid_mask = jnp.ones((batch, 1, query_time, kv_time), dtype=jnp.bool_)
+    dropout = simple.Dropout.Config(rate=0.5, broadcast_dims=(3,)).make()
+    bound_dropout = dropout.bind(
+        {'params': {}}, rngs={'dropout': jax.random.PRNGKey(42)}
+    )
+    _, probabilities = common.dot_product_attention(
+        queries,
+        keys,
+        values,
+        valid_mask,
+        logit_bias=None,
+        training=True,
+        attention_logits_soft_cap=None,
+        attention_probabilities_dropout=bound_dropout,
+        per_dim_scale=None,
+        per_dim_key_scale=None,
+        query_scale=None,
+        precision=None,
+        get_logits_fn=None,
+        zero_fully_masked=True,
+        compute_dtype=None,
+        num_sink_positions=0,
+        sink_key_logits=None,
+        sink_value_embeddings=None,
+    )
+    for t in range(1, query_time):
+      self.assertAllClose(probabilities[:, 0], probabilities[:, t])
+    self.assertNotAllClose(probabilities[:, :, 0], probabilities[:, :, 1])
+
+    _, multi_kv_probabilities_list = (
+        common.multi_key_value_dot_product_attention(
+            queries,
+            kv_buffers=(
+                (keys[:, :8], values[:, :8], valid_mask[..., :8]),
+                (keys[:, 8:], values[:, 8:], valid_mask[..., 8:]),
+            ),
+            logit_bias=None,
+            training=True,
+            attention_logits_soft_cap=None,
+            attention_probabilities_dropout=bound_dropout,
+            per_dim_scale=None,
+            per_dim_key_scale=None,
+            query_scale=None,
+            precision=None,
+            get_logits_fn=None,
+            zero_fully_masked=True,
+            compute_dtype=None,
+        )
+    )
+    multi_kv_probabilities = jnp.concatenate(
+        multi_kv_probabilities_list, axis=-1
+    )
+    for t in range(1, query_time):
+      self.assertAllClose(
+          multi_kv_probabilities[:, 0], multi_kv_probabilities[:, t]
+      )
+    self.assertNotAllClose(
+        multi_kv_probabilities[:, :, 0], multi_kv_probabilities[:, :, 1]
+    )
 
   def test_zero_fully_masked(self):
     batch, query_time, kv_time, num_heads, units_per_head = 1, 3, 5, 1, 1
@@ -2741,6 +2808,51 @@ class LocalDotProductAttentionHelperTest(test_utils.SequenceLayerTest):
     )
     expected_probabilities = jax.nn.softmax(logits)
     self.assertAllClose(probabilities, expected_probabilities)
+
+  def test_local_broadcast_dropout_across_queries(self):
+    batch, time, num_heads, units_per_head = 1, 24, 2, 4
+    block_size, max_past_horizon, max_future_horizon = 4, 16, 0
+    queries = jnp.ones((batch, time, num_heads, units_per_head))
+    keys = jnp.ones((batch, time, num_heads, units_per_head))
+    values = jnp.ones((batch, time, num_heads, units_per_head))
+    keys_mask = jnp.ones((batch, time), dtype=jnp.bool_)
+    dropout = simple.Dropout.Config(rate=0.5, broadcast_dims=(2, 3)).make()
+    bound_dropout = dropout.bind(
+        {'params': {}}, rngs={'dropout': jax.random.PRNGKey(42)}
+    )
+    _, probabilities = common.local_dot_product_attention(
+        queries,
+        keys,
+        keys_mask,
+        values,
+        block_size=block_size,
+        max_past_horizon=max_past_horizon,
+        max_future_horizon=max_future_horizon,
+        training=True,
+        attention_logits_soft_cap=None,
+        attention_probabilities_dropout=bound_dropout,
+        per_dim_scale=None,
+        per_dim_key_scale=None,
+        query_scale=None,
+        precision=None,
+        get_logits_fn=None,
+        zero_fully_masked=True,
+        compute_dtype=None,
+        num_sink_positions=0,
+        sink_key_logits=None,
+        sink_value_embeddings=None,
+    )
+    # In block u=4 (queries 16..19) and block u=5 (queries 20..23), all 17
+    # causal keys are valid, so pre-dropout weights are 1/17 on [w, w + 16].
+    # Context slots [3..16] are shared by all w in [0..3], so broadcast across
+    # both u and w must produce identical values on slots [3..16].
+    for t in range(17, time):
+      self.assertAllClose(
+          probabilities[:, 16, :, 3:17], probabilities[:, t, :, 3:17]
+      )
+    self.assertNotAllClose(
+        probabilities[:, 16, 0, 3:17], probabilities[:, 16, 1, 3:17]
+    )
 
   def test_zero_fully_masked(self):
     batch, query_time, kv_time, num_heads, units_per_head = 1, 5, 5, 1, 1

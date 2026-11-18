@@ -316,10 +316,18 @@ class LocalDotProductSelfAttention(types.Emitting):
       )
 
     if self.config.broadcast_dropout_across_queries:
-      # [batch, num_heads, query_time, source_time]
-      broadcast_dims = (2,)
+      # [batch, num_heads, num_query_blocks, block_size, context_size]
+      broadcast_dims = (2, 3)
+      if num_kv_heads != self.config.num_heads:
+        # [batch, num_kv_heads, num_query_heads_per_kv_head, query_time,
+        # context_size]
+        step_broadcast_dims = (3,)
+      else:
+        # [batch, num_heads, query_time, context_size]
+        step_broadcast_dims = (2,)
     else:
       broadcast_dims = ()
+      step_broadcast_dims = ()
     if (
         self.config.experimental_attention_probabilities_dropout_config
         is not None
@@ -327,11 +335,19 @@ class LocalDotProductSelfAttention(types.Emitting):
       self._attention_probabilities_dropout = (
           self.config.experimental_attention_probabilities_dropout_config.make()
       )
+      self._step_attention_probabilities_dropout = (
+          self._attention_probabilities_dropout
+      )
     else:
       self._attention_probabilities_dropout = simple.Dropout.Config(
           rate=self.config.attention_probabilities_dropout_rate,
           broadcast_dims=broadcast_dims,
           name='attention_probabilities_dropout',
+      ).make()
+      self._step_attention_probabilities_dropout = simple.Dropout.Config(
+          rate=self.config.attention_probabilities_dropout_rate,
+          broadcast_dims=step_broadcast_dims,
+          name='step_attention_probabilities_dropout',
       ).make()
 
     self.relative_position_embedding = (
@@ -664,7 +680,7 @@ class LocalDotProductSelfAttention(types.Emitting):
               logit_bias=None,
               training=training,
               attention_logits_soft_cap=self.config.attention_logits_soft_cap,
-              attention_probabilities_dropout=self._attention_probabilities_dropout,
+              attention_probabilities_dropout=self._step_attention_probabilities_dropout,
               per_dim_scale=self._per_dim_scale,
               per_dim_key_scale=self._per_dim_key_scale,
               query_scale=self.config.query_scale,
@@ -685,7 +701,7 @@ class LocalDotProductSelfAttention(types.Emitting):
           logit_bias=None,
           training=training,
           attention_logits_soft_cap=self.config.attention_logits_soft_cap,
-          attention_probabilities_dropout=self._attention_probabilities_dropout,
+          attention_probabilities_dropout=self._step_attention_probabilities_dropout,
           per_dim_scale=self._per_dim_scale,
           per_dim_key_scale=self._per_dim_key_scale,
           query_scale=self.config.query_scale,

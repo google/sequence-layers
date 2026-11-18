@@ -1236,6 +1236,19 @@ def multi_key_value_dot_product_attention(
     grouped_queries = utils.split_dimension(
         queries, axis=2, shape=(num_kv_heads, num_query_heads_per_kv_head)
     )
+    grouped_valid_masks = []
+    for mask_i in valid_masks:
+      if mask_i.shape[1] == 1:
+        grouped_valid_masks.append(mask_i[:, jnp.newaxis, :, :, :])
+      else:
+        grouped_valid_masks.append(
+            utils.split_dimension(
+                mask_i,
+                axis=1,
+                shape=(num_kv_heads, num_query_heads_per_kv_head),
+            )
+        )
+    valid_masks = grouped_valid_masks
 
   logit_element_type = (
       jnp.float32 if experimental_accumulate_logits_in_float32 else None
@@ -1260,11 +1273,6 @@ def multi_key_value_dot_product_attention(
           precision=precision,
           preferred_element_type=logit_element_type,
       )
-      # Merge to [batch, num_heads, query_time, key_time]. Query head n uses
-      # KV head n // num_query_heads_per_kv_head, matching split_dimension.
-      logits_i = logits_i.reshape(
-          (logits_i.shape[0], num_heads) + logits_i.shape[3:]
-      )
 
     # Cap attention logits before masking.
     if attention_logits_soft_cap:
@@ -1272,10 +1280,12 @@ def multi_key_value_dot_product_attention(
 
     logit_buffers.append(logits_i)
 
+  expected_logit_ndim = 4 if grouped_queries is None else 5
+
   def mask_and_softmax(*scores: jax.Array) -> TypingSequence[jax.Array]:
     common_shape = scores[0].shape[:-1]
     for buffer in scores:
-      assert buffer.ndim == 4, scores
+      assert buffer.ndim == expected_logit_ndim, scores
       assert buffer.shape[:-1] == common_shape, scores
 
     masked_scores = [
@@ -1312,19 +1322,18 @@ def multi_key_value_dot_product_attention(
           precision=precision,
       )
     else:
-      b, _, t, s = probabilities_i.shape
-      grouped_probabilities_i = probabilities_i.reshape(
-          (b, num_kv_heads, num_query_heads_per_kv_head, t, s)
-      )
       context_vectors_i = jnp.einsum(
           'BKQts,BsKH->BtKQH',
-          grouped_probabilities_i,
+          probabilities_i,
           values_i.astype(qkv_dtype),
           precision=precision,
       )
-      context_vectors_i = context_vectors_i.reshape(
-          (b, t, num_heads, context_vectors_i.shape[-1])
-      )
+      context_vectors_i = context_vectors_i.reshape((
+          probabilities_i.shape[0],
+          probabilities_i.shape[3],
+          num_heads,
+          context_vectors_i.shape[-1],
+      ))
     context_vectors.append(context_vectors_i)
 
   context_vectors = functools.reduce(jnp.add, context_vectors)
@@ -1332,9 +1341,19 @@ def multi_key_value_dot_product_attention(
       context_vectors, 'context'
   )
 
-  # Transpose [batch, num_heads, query_time, source_time] to
-  # [batch, query_time, num_heads, source_time].
-  probabilities = [jnp.transpose(p, [0, 2, 1, 3]) for p in probabilities]
+  if num_query_heads_per_kv_head == 1:
+    # Transpose [batch, num_heads, query_time, source_time] to
+    # [batch, query_time, num_heads, source_time].
+    probabilities = [jnp.transpose(p, [0, 2, 1, 3]) for p in probabilities]
+  else:
+    # Transpose and reshape [batch, num_kv_heads, num_query_heads_per_kv_head,
+    # query_time, source_time] to [batch, query_time, num_heads, source_time].
+    probabilities = [
+        jnp.transpose(p, [0, 3, 1, 2, 4]).reshape(
+            p.shape[0], p.shape[3], num_heads, p.shape[4]
+        )
+        for p in probabilities
+    ]
   return context_vectors, probabilities
 
 

@@ -873,6 +873,48 @@ class StreamingDotProductAttentionTest(test_utils.SequenceLayerTest):
           method=l.get_initial_state,
       )
 
+  def test_gqa_broadcast_dropout_across_queries(self):
+    source_name = 'source'
+    dropout_layer = (
+        streaming_dot_product_attention.StreamingDotProductAttention.Config(
+            source_name,
+            num_heads=4,
+            num_kv_heads=2,
+            units_per_head=4,
+            max_past_horizon=16,
+            max_future_horizon=0,
+            input_projection=common.SeparateQueryKeyValueProjection(),
+            attention_probabilities_dropout_rate=0.5,
+            broadcast_dropout_across_queries=True,
+        ).make()
+    )
+    x_ones = types.Sequence(
+        jnp.ones((1, 20, 3)), jnp.ones((1, 20), dtype=jnp.bool_)
+    )
+    source_ones = types.Sequence(
+        jnp.ones((1, 20, 4)), jnp.ones((1, 20), dtype=jnp.bool_)
+    )
+    dropout_variables = dropout_layer.init(
+        {'params': jax.random.PRNGKey(0), 'dropout': jax.random.PRNGKey(1)},
+        x_ones,
+        training=True,
+        constants={source_name: source_ones},
+    )
+    bound_dropout = dropout_layer.bind(
+        dropout_variables, rngs={'dropout': jax.random.PRNGKey(42)}
+    )
+    _, emits = bound_dropout.layer_with_emits(
+        x_ones, training=True, constants={source_name: source_ones}
+    )
+    probabilities = emits.probabilities_by_source[source_name].values
+    for t in range(17, 20):
+      self.assertAllClose(
+          probabilities[:, 16, :, 3:17], probabilities[:, t, :, 3:17]
+      )
+    self.assertNotAllClose(
+        probabilities[:, 16, 0, 3:17], probabilities[:, 16, 1, 3:17]
+    )
+
 
 if __name__ == '__main__':
   test_utils.main()

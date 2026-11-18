@@ -172,9 +172,16 @@ class DotProductAttention(types.Emitting):
           self.config.param_dtype,
       )
 
+    num_kv_heads = self.config.num_kv_heads or self.config.num_heads
+
     if self.config.broadcast_dropout_across_queries:
-      # [batch, num_heads, query_time, source_time]
-      broadcast_dims = (2,)
+      if num_kv_heads != self.config.num_heads:
+        # [batch, num_kv_heads, num_query_heads_per_kv_head, query_time,
+        # source_time]
+        broadcast_dims = (3,)
+      else:
+        # [batch, num_heads, query_time, source_time]
+        broadcast_dims = (2,)
     else:
       broadcast_dims = ()
     self._attention_probabilities_dropout = simple.Dropout.Config(
@@ -182,8 +189,6 @@ class DotProductAttention(types.Emitting):
         broadcast_dims=broadcast_dims,
         name='attention_probabilities_dropout',
     ).make()
-
-    num_kv_heads = self.config.num_kv_heads or self.config.num_heads
 
     self.input_projection = self.config.input_projection.make(
         num_query_heads=self.config.num_heads,

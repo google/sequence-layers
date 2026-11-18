@@ -232,6 +232,70 @@ class LocalDotProductSelfAttentionTest(test_utils.SequenceLayerTest):
         **test_utils.get_grad_tols(l, x, param_dtype, compute_dtype),
     )
 
+  def test_broadcast_dropout_across_queries(self):
+    layer = (
+        local_dot_product_self_attention.LocalDotProductSelfAttention.Config(
+            num_heads=2,
+            units_per_head=4,
+            block_size=4,
+            max_past_horizon=16,
+            max_future_horizon=0,
+            attention_probabilities_dropout_rate=0.5,
+            broadcast_dropout_across_queries=True,
+        ).make()
+    )
+    x_ones = test_utils.random_sequence(1, 24, 3, random_lengths=False)
+    x_ones = x_ones.replace(values=jnp.ones_like(x_ones.values))
+    variables = layer.init(
+        {'params': jax.random.PRNGKey(0), 'dropout': jax.random.PRNGKey(1)},
+        x_ones,
+        training=True,
+    )
+    _, emits = layer.bind(
+        variables, rngs={'dropout': jax.random.PRNGKey(42)}
+    ).layer_with_emits(x_ones, training=True)
+    probabilities = emits.probabilities.values
+    for t in range(17, 24):
+      self.assertAllClose(
+          probabilities[:, 16, :, 3:17], probabilities[:, t, :, 3:17]
+      )
+    self.assertNotAllClose(
+        probabilities[:, 16, 0, 3:17], probabilities[:, 16, 1, 3:17]
+    )
+
+    gqa_layer = (
+        local_dot_product_self_attention.LocalDotProductSelfAttention.Config(
+            num_heads=4,
+            num_kv_heads=2,
+            units_per_head=4,
+            block_size=4,
+            max_past_horizon=16,
+            max_future_horizon=0,
+            input_projection=common.SeparateQueryKeyValueProjection(),
+            attention_probabilities_dropout_rate=0.5,
+            broadcast_dropout_across_queries=True,
+        ).make()
+    )
+    gqa_vars = gqa_layer.init(
+        {'params': jax.random.PRNGKey(0), 'dropout': jax.random.PRNGKey(1)},
+        x_ones,
+        training=True,
+    )
+    bound_gqa = gqa_layer.bind(
+        gqa_vars, rngs={'dropout': jax.random.PRNGKey(42)}
+    )
+    state = bound_gqa.get_initial_state(1, x_ones.channel_spec, training=True)
+    _, state, _ = bound_gqa.step_with_emits(
+        x_ones[:, :16], state, training=True
+    )
+    _, _, step_emits = bound_gqa.step_with_emits(
+        x_ones[:, 16:20], state, training=True
+    )
+    step_probs = step_emits.probabilities.values
+    for t in range(1, 4):
+      self.assertAllClose(step_probs[:, 0, :, 3:16], step_probs[:, t, :, 3:16])
+    self.assertNotAllClose(step_probs[:, 0, 0, 3:16], step_probs[:, 0, 1, 3:16])
+
   @parameterized.parameters(
       # max_past_horizon > 0, max_future_horizon == 0
       (1, 2, 3, 0, False),

@@ -194,6 +194,36 @@ class DotProductAttentionTest(test_utils.SequenceLayerTest):
     )
     self.assertSequencesClose(y_no_dropout, y_no_dropout2)
 
+  def test_gqa_broadcast_dropout_across_queries(self):
+    source_name = 'source'
+    layer = dot_product_attention.DotProductAttention.Config(
+        source_name,
+        num_heads=4,
+        num_kv_heads=2,
+        units_per_head=4,
+        input_projection=common.SeparateQueryKeyValueProjection(),
+        attention_probabilities_dropout_rate=0.5,
+        broadcast_dropout_across_queries=True,
+    ).make()
+    x = types.Sequence(jnp.ones((1, 5, 8)), jnp.ones((1, 5), dtype=jnp.bool_))
+    source = types.Sequence(
+        jnp.ones((1, 16, 8)), jnp.ones((1, 16), dtype=jnp.bool_)
+    )
+    constants = {source_name: source}
+    variables = layer.init(
+        {'params': jax.random.PRNGKey(0), 'dropout': jax.random.PRNGKey(1)},
+        x,
+        training=True,
+        constants=constants,
+    )
+    _, emits = layer.bind(
+        variables, rngs={'dropout': jax.random.PRNGKey(42)}
+    ).layer_with_emits(x, training=True, constants=constants)
+    probabilities = emits.probabilities_by_source[source_name].values
+    for t in range(1, 5):
+      self.assertAllClose(probabilities[:, 0], probabilities[:, t])
+    self.assertNotAllClose(probabilities[:, :, 0], probabilities[:, :, 1])
+
   def test_logits_soft_cap(self):
     key = jax.random.PRNGKey(1234)
     num_heads, units_per_head = 3, 5
