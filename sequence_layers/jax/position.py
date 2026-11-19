@@ -29,6 +29,7 @@ __all__ = (
     'AddPositionEmbedding',
     'AddTimingSignal',
     'ApplyRotaryPositionalEncoding',
+    'ConcatPositionEmbedding',
     'ConcatTimingSignal',
     'ProvidePositions',
     # go/keep-sorted end
@@ -972,3 +973,196 @@ class AddPositionEmbedding(
     pos_embedding = pos_embedding.astype(x.dtype)
     x = x.apply_values(lambda v: v + pos_embedding)
     return x
+
+
+class ConcatPositionEmbedding(types.PreservesType, types.SequenceLayer):
+  """Concatenates learnable position embeddings onto the input channels axis.
+
+  Position embeddings of shape `[batch, time, channels]` are broadcast along
+  any outer channel dimensions of the input and concatenated onto the innermost
+  channel axis (expanding 2D `[batch, time]` inputs to 3D
+  `[batch, time, 1 + channels]`), e.g. for `channels=4`:
+    - x: `[b, t]` -> `[b, t, 5]`
+    - x: `[b, t, 3]` -> `[b, t, 7]`
+    - x: `[b, t, 3, 6]` -> `[b, t, 3, 10]`
+  """
+
+  @dataclasses.dataclass(frozen=True)
+  class Config(types.SequenceLayerConfig):
+    """Config for ConcatPositionEmbedding."""
+
+    # The maximum number of positions to embed.
+    max_positions: int
+    # Number of position embedding channels to concatenate.
+    channels: int
+    # Out-of-bounds handling mode, similar to jnp.take.
+    # Supported: "fill" (returns fill_value), "clip" (clips to boundary),
+    # "wrap" (modular wraparound).
+    mode: Literal['fill', 'clip', 'wrap'] = 'fill'
+    # Value to use when mode is "fill".
+    fill_value: complex = jnp.nan
+    # Optional sharding for the layer's parameters.
+    sharding: types.Sharding | None = None
+    # The dtype of the layer's parameters.
+    param_dtype: types.DType = jnp.float32
+    # By default, initialize embeddings to have a norm of 1.
+    embedding_init: nn.initializers.Initializer = nn.linear.default_embed_init
+    # If true, only advances position counter for valid timesteps. If false, the
+    # position is determined by the physical length of the inputs.
+    only_advance_position_for_valid_timesteps: bool = True
+    # An optional name for the layer.
+    name: str | None = None
+
+    def __post_init__(self) -> None:
+      if self.max_positions <= 0:
+        raise ValueError(f'Expected {self.max_positions=} > 0.')
+      if self.channels <= 0:
+        raise ValueError(f'Expected {self.channels=} > 0.')
+
+    @override
+    def make(self) -> 'ConcatPositionEmbedding':
+      return ConcatPositionEmbedding(self, name=self.name)
+
+  config: Config
+
+  @override
+  def setup(self) -> None:
+    embedding_init = utils.shard_initializer(
+        self.config.embedding_init,
+        self.config.sharding,
+    )
+    self.embedding = self.param(
+        'embedding',
+        embedding_init,
+        (self.config.max_positions, self.config.channels),
+        self.config.param_dtype,
+    )
+
+  @nn.nowrap
+  def _check_dtype(self, input_dtype: types.DType) -> None:
+    if not utils.is_floating(input_dtype):
+      raise ValueError(
+          f'{type(self).__name__} requires floating point argument.'
+      )
+
+  @nn.nowrap
+  def _check_inputs(self, input_spec: types.ShapeDType) -> None:
+    self._check_dtype(input_spec.dtype)
+
+  @property
+  @override
+  def receptive_field_per_step(self) -> dict[int, types.ReceptiveField]:
+    if self.config.only_advance_position_for_valid_timesteps:
+      return {0: (-np.inf, 0)}
+    else:
+      return {0: (0, 0)}
+
+  @override
+  @nn.nowrap
+  def get_output_shape(
+      self,
+      input_shape: types.ShapeLike,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.Shape:
+    del constants
+    return utils.sequence_broadcast_combine_output_channel_shape(
+        utils.CombinationMode.CONCAT,
+        tuple(input_shape),
+        (self.config.channels,),
+    )
+
+  @override
+  @nn.nowrap
+  def get_output_dtype(
+      self,
+      input_dtype: types.DType,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.DType:
+    del constants
+    self._check_dtype(input_dtype)
+    return input_dtype
+
+  @override
+  def get_initial_state(
+      self,
+      batch_size: int,
+      input_spec: types.ShapeDType,
+      *,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> types.State:
+    del training, constants
+    self._check_inputs(input_spec)
+    return utils.PositionCounterState.initial(
+        batch_size,
+        only_advance_for_valid=(
+            self.config.only_advance_position_for_valid_timesteps
+        ),
+    )
+
+  def _concat_position_embedding(
+      self, x: types.Sequence, position: jax.Array
+  ) -> types.Sequence:
+    batch_size, time = x.shape[:2]
+    mode = self.config.mode
+    if mode == 'wrap':
+      position = position % self.config.max_positions
+      mode = 'fill'
+
+    embedding: jax.Array = self.embedding
+    pos_embedding = jnp.take(
+        embedding,
+        position,
+        axis=0,
+        mode=mode,
+        fill_value=self.config.fill_value,
+    )
+    # `position` has shape [1, time] when `only_advance_for_valid=False` in
+    # `layer()`, so `pos_embedding` has shape [1 or batch, time, channels];
+    # cast to `x.dtype` and broadcast to [batch, time, channels] for `Sequence`.
+    pos_embedding = jnp.broadcast_to(
+        pos_embedding.astype(x.dtype),
+        (batch_size, time, self.config.channels),
+    )
+    # Broadcast `pos_embedding` across any outer channel dims of `x` (expanding
+    # 2D [batch, time] inputs to [batch, time, 1]) and concatenate along the
+    # innermost channel axis.
+    return utils.sequence_broadcast_concat(
+        x, types.Sequence(pos_embedding, x.mask)
+    )
+
+  @override
+  @types.check_step
+  def step(
+      self,
+      x: types.Sequence,
+      state: types.State,
+      *,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> tuple[types.Sequence, types.State]:
+    del training, constants
+    self._check_inputs(x.channel_spec)
+    position, state = state.advance(x.mask)
+    return self._concat_position_embedding(x, position), state
+
+  @override
+  @types.check_layer
+  def layer(
+      self,
+      x: types.Sequence,
+      *,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> types.Sequence:
+    del training, constants
+    self._check_inputs(x.channel_spec)
+    position = utils.PositionCounterState.layer_positions(
+        x.mask,
+        only_advance_for_valid=(
+            self.config.only_advance_position_for_valid_timesteps
+        ),
+    )
+    return self._concat_position_embedding(x, position)

@@ -220,6 +220,12 @@ def _make_all_layer_cases() -> tuple[_ZeroLengthCase, ...]:
           'ApplyRotaryPositionalEncoding',
           sl.ApplyRotaryPositionalEncoding.Config(max_wavelength=10000.0),
       ),
+      _ZeroLengthCase(
+          'ConcatPositionEmbedding',
+          sl.ConcatPositionEmbedding.Config(
+              max_positions=16, channels=4, mode='clip'
+          ),
+      ),
       _ZeroLengthCase('ConcatTimingSignal', sl.ConcatTimingSignal.Config()),
       _ZeroLengthCase(
           'ProvidePositions',

@@ -1173,5 +1173,301 @@ class AddPositionEmbeddingTest(test_utils.SequenceLayerTest):
     self.assertAllEqual(jnp.isfinite(y_valid_oob.values[0, 5]), True)
 
 
+class ConcatPositionEmbeddingTest(test_utils.SequenceLayerTest):
+
+  @parameterized.parameters(
+      dict(
+          max_positions=10,
+          channels=4,
+          mode='fill',
+          channel_shape=(),
+          expected_output_shape=(5,),
+      ),
+      dict(
+          max_positions=10,
+          channels=4,
+          mode='fill',
+          channel_shape=(3,),
+          expected_output_shape=(7,),
+      ),
+      dict(
+          max_positions=5,
+          channels=3,
+          mode='wrap',
+          channel_shape=(4,),
+          expected_output_shape=(7,),
+      ),
+      dict(
+          max_positions=5,
+          channels=3,
+          mode='clip',
+          channel_shape=(4,),
+          expected_output_shape=(7,),
+      ),
+      dict(
+          max_positions=10,
+          channels=4,
+          mode='fill',
+          channel_shape=(2, 3),
+          expected_output_shape=(2, 7),
+      ),
+      dict(
+          max_positions=10,
+          channels=4,
+          mode='fill',
+          channel_shape=(2, 3),
+          expected_output_shape=(2, 7),
+          only_advance_position_for_valid_timesteps=False,
+      ),
+  )
+  def test_basic(
+      self,
+      max_positions,
+      channels,
+      mode,
+      channel_shape,
+      expected_output_shape,
+      only_advance_position_for_valid_timesteps=None,
+  ):
+    key = jax.random.PRNGKey(1234)
+    config_kwargs = {}
+    if only_advance_position_for_valid_timesteps is not None:
+      config_kwargs['only_advance_position_for_valid_timesteps'] = (
+          only_advance_position_for_valid_timesteps
+      )
+      expected_only_advance_for_valid = (
+          only_advance_position_for_valid_timesteps
+      )
+    else:
+      expected_only_advance_for_valid = True
+    test_layer = position_lib.ConcatPositionEmbedding.Config(
+        max_positions=max_positions,
+        channels=channels,
+        mode=mode,
+        name='concat_pos_embedding',
+        **config_kwargs,
+    ).make()
+
+    batch_size = 4
+    x = test_utils.random_sequence(batch_size, 1, *channel_shape)
+    test_layer = self.init_and_bind_layer(key, test_layer, x)
+
+    self.assertEqual(test_layer.block_size, 1)
+    self.assertEqual(test_layer.output_ratio, 1)
+    self.assertEqual(test_layer.name, 'concat_pos_embedding')
+    self.assertEqual(
+        test_layer.get_output_shape_for_sequence(x),
+        expected_output_shape,
+    )
+    self.assertEqual(
+        test_layer.receptive_field,
+        (-np.inf, 0) if expected_only_advance_for_valid else (0, 0),
+    )
+
+    unboxed_variables = flax.core.meta.unbox(test_layer.variables)
+    expected_embedding_shape = (max_positions, channels)
+    chex.assert_trees_all_equal_shapes_and_dtypes(
+        unboxed_variables,
+        {
+            'params': {
+                'embedding': jnp.zeros(expected_embedding_shape),
+            }
+        },
+    )
+
+    x = test_utils.random_sequence(
+        batch_size,
+        24,
+        *channel_shape,
+        random_mask=expected_only_advance_for_valid,
+        low_length=16,
+    )
+    y = self.verify_contract(
+        test_layer, x, training=False, grad_atol=1e-5, grad_rtol=1e-5
+    )
+
+    y_masked = y.mask_invalid()
+    # Verify original input features are preserved on the leading channels.
+    if channel_shape:
+      self.assertAllClose(
+          y_masked.values[..., : channel_shape[-1]],
+          x.mask_invalid().values,
+      )
+    else:
+      self.assertAllClose(y_masked.values[..., 0], x.mask_invalid().values)
+
+    # Verify concatenated embeddings match AddPositionEmbedding on zeros.
+    add_layer = position_lib.AddPositionEmbedding.Config(
+        max_positions=max_positions,
+        mode=mode,
+        only_advance_position_for_valid_timesteps=(
+            expected_only_advance_for_valid
+        ),
+    ).make()
+    add_layer = add_layer.bind(unboxed_variables)
+    zeros_seq = types.Sequence(
+        jnp.zeros((batch_size, 24, channels), dtype=x.dtype), x.mask
+    )
+    expected_pos = (
+        add_layer.layer(zeros_seq, training=False).mask_invalid().values
+    )
+    if len(channel_shape) == 2:
+      for i in range(channel_shape[0]):
+        self.assertAllClose(y_masked.values[:, :, i, -channels:], expected_pos)
+    else:
+      self.assertAllClose(y_masked.values[..., -channels:], expected_pos)
+
+  def test_modes(self):
+    max_positions = 4
+    channels = 2
+    batch_size = 1
+    seq_len = 6  # exceeds max_positions
+
+    inputs = types.Sequence.from_values(jnp.full((batch_size, seq_len, 1), 9.0))
+    new_emb = jnp.arange(max_positions, dtype=jnp.float32)[
+        :, jnp.newaxis
+    ] * jnp.ones((1, channels), dtype=jnp.float32)
+
+    with self.subTest('clip'):
+      clip_layer = position_lib.ConcatPositionEmbedding.Config(
+          max_positions=max_positions,
+          channels=channels,
+          mode='clip',
+          only_advance_position_for_valid_timesteps=False,
+          name='clip',
+      ).make()
+      clip_layer = clip_layer.bind({'params': {'embedding': new_emb}})
+      outputs_clip = (
+          clip_layer.layer(inputs, training=False).mask_invalid().values
+      )
+      expected_clip = jnp.array([
+          [9.0, 0.0, 0.0],
+          [9.0, 1.0, 1.0],
+          [9.0, 2.0, 2.0],
+          [9.0, 3.0, 3.0],
+          [9.0, 3.0, 3.0],
+          [9.0, 3.0, 3.0],
+      ])[jnp.newaxis, ...]
+      self.assertAllClose(outputs_clip, expected_clip)
+
+    with self.subTest('wrap'):
+      wrap_layer = position_lib.ConcatPositionEmbedding.Config(
+          max_positions=max_positions,
+          channels=channels,
+          mode='wrap',
+          only_advance_position_for_valid_timesteps=False,
+          name='wrap',
+      ).make()
+      wrap_layer = wrap_layer.bind({'params': {'embedding': new_emb}})
+      outputs_wrap = (
+          wrap_layer.layer(inputs, training=False).mask_invalid().values
+      )
+      expected_wrap = jnp.array([
+          [9.0, 0.0, 0.0],
+          [9.0, 1.0, 1.0],
+          [9.0, 2.0, 2.0],
+          [9.0, 3.0, 3.0],
+          [9.0, 0.0, 0.0],
+          [9.0, 1.0, 1.0],
+      ])[jnp.newaxis, ...]
+      self.assertAllClose(outputs_wrap, expected_wrap)
+
+    with self.subTest('fill'):
+      fill_layer = position_lib.ConcatPositionEmbedding.Config(
+          max_positions=max_positions,
+          channels=channels,
+          mode='fill',
+          only_advance_position_for_valid_timesteps=False,
+          name='fill',
+      ).make()
+      fill_layer = fill_layer.bind({'params': {'embedding': new_emb}})
+      outputs_fill = fill_layer(inputs, training=False).values
+      expected_fill = jnp.array([
+          [9.0, 0.0, 0.0],
+          [9.0, 1.0, 1.0],
+          [9.0, 2.0, 2.0],
+          [9.0, 3.0, 3.0],
+          [9.0, jnp.nan, jnp.nan],
+          [9.0, jnp.nan, jnp.nan],
+      ])[jnp.newaxis, ...]
+      self.assertAllClose(outputs_fill, expected_fill)
+
+  @parameterized.product(
+      test_utils.standard_dtype_configs(param=True, input=True),
+      only_advance_position_for_valid_timesteps=(False, True),
+  )
+  def test_dtypes(
+      self,
+      param_dtype,
+      input_dtype,
+      only_advance_position_for_valid_timesteps,
+  ):
+    key = jax.random.PRNGKey(1234)
+    test_layer = position_lib.ConcatPositionEmbedding.Config(
+        max_positions=12,
+        channels=4,
+        param_dtype=param_dtype,
+        only_advance_position_for_valid_timesteps=(
+            only_advance_position_for_valid_timesteps
+        ),
+    ).make()
+    x = test_utils.random_sequence(
+        2,
+        6,
+        3,
+        dtype=input_dtype,
+        random_mask=only_advance_position_for_valid_timesteps,
+    )
+    test_layer = self.init_and_bind_layer(key, test_layer, x)
+    unboxed_variables = flax.core.meta.unbox(test_layer.variables)
+    self.assertEqual(
+        unboxed_variables['params']['embedding'].dtype, param_dtype
+    )
+    self.verify_contract(
+        test_layer,
+        x,
+        training=False,
+        **test_utils.get_grad_tols(test_layer, x, param_dtype, input_dtype),
+    )
+
+  def test_zero_time_and_errors(self):
+    key = jax.random.PRNGKey(1234)
+    test_layer = position_lib.ConcatPositionEmbedding.Config(
+        max_positions=8,
+        channels=4,
+    ).make()
+    x_empty = test_utils.random_sequence(2, 0, 3)
+    bound_layer = self.init_and_bind_layer(
+        key, test_layer, test_utils.random_sequence(2, 2, 3)
+    )
+    y_empty = bound_layer.layer(x_empty, training=False)
+    self.assertEqual(y_empty.shape, (2, 0, 7))
+    state = bound_layer.get_initial_state(
+        2, x_empty.channel_spec, training=False
+    )
+    y_step, _ = bound_layer.step(x_empty, state, training=False)
+    self.assertEqual(y_step.shape, (2, 0, 7))
+
+    # Non-floating input dtype fails across dtype query, init, state, and step.
+    x_int = test_utils.random_sequence(2, 4, 3, dtype=jnp.int32)
+    with self.assertRaisesRegex(ValueError, 'requires floating point'):
+      bound_layer.get_output_dtype(jnp.int32)
+    with self.assertRaisesRegex(ValueError, 'requires floating point'):
+      self.init_and_bind_layer(key, test_layer, x_int)
+    with self.assertRaisesRegex(ValueError, 'requires floating point'):
+      bound_layer.get_initial_state(2, x_int.channel_spec, training=False)
+    with self.assertRaisesRegex(ValueError, 'requires floating point'):
+      bound_layer.step(x_int, state, training=False)
+
+    # Non-positive max_positions or channels fails at Config construction.
+    for bad_max_pos, bad_channels in ((0, 4), (-1, 4), (4, 0), (4, -2)):
+      expected_field = 'max_positions' if bad_max_pos <= 0 else 'channels'
+      with self.assertRaisesRegex(ValueError, expected_field):
+        position_lib.ConcatPositionEmbedding.Config(
+            max_positions=bad_max_pos,
+            channels=bad_channels,
+        )
+
+
 if __name__ == '__main__':
   test_utils.main()
