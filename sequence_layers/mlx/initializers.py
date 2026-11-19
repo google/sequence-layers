@@ -128,7 +128,7 @@ def variance_scaling(
       denominator = math.sqrt(fan_in * fan_out)
     else:
       raise ValueError(f'Invalid mode argument for variance scaling: {mode}')
-    variance = scale / denominator
+    variance = scale / denominator if denominator != 0 else 0.0
 
     if distribution == 'truncated_normal':
       # Constant from scipy.stats.truncnorm.std(a=-2, b=2, loc=0., scale=1.).

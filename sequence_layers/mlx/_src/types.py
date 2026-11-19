@@ -180,6 +180,33 @@ def asarray(x: Any) -> mx.array:
   return x if isinstance(x, mx.array) else mx.array(x)
 
 
+def validate_receptive_field(receptive_field: ReceptiveField) -> None:
+  """Checks that the provided receptive field is valid."""
+  if receptive_field is None:
+    return
+  start, end = receptive_field
+  if start > end:
+    raise ValueError(f'Invalid receptive field: {start=} > {end=}.')
+  if isinstance(start, float) and not np.isinf(start):
+    raise ValueError(f'Invalid receptive field: non-inf float {start=}.')
+  if isinstance(end, float) and not np.isinf(end):
+    raise ValueError(f'Invalid receptive field: non-inf float {end=}.')
+
+
+def validate_receptive_field_per_step(
+    receptive_field_per_step: dict[int, ReceptiveField],
+) -> None:
+  """Checks that the provided receptive field per step is valid."""
+  steps = sorted(receptive_field_per_step.keys())
+  if steps != list(range(len(steps))):
+    raise ValueError(
+        'receptive field steps must be a contiguous range starting from 0:'
+        f' {steps=}'
+    )
+  for rf in receptive_field_per_step.values():
+    validate_receptive_field(rf)
+
+
 def sequence_mask[LengthsT: _LengthsArray](
     lengths: LengthsT, maxlen: int
 ) -> mx.array:
@@ -346,6 +373,12 @@ class Sequence[ValuesT: _ValuesArray, MaskT: _MaskArray](
     """Slices the Sequence values and mask."""
     if isinstance(the_slice, slice):
       the_slice = (the_slice,)
+    if not all(isinstance(dim, slice) for dim in the_slice[:2]):
+      raise ValueError(
+          'Sequence[...] must only be used to slice, not index, batch and time '
+          'dimensions. Got: %s'
+          % repr(the_slice)
+      )
     return type(self)(
         self.values.__getitem__(the_slice),
         self.mask.__getitem__(the_slice[:2]),
@@ -357,24 +390,29 @@ class Sequence[ValuesT: _ValuesArray, MaskT: _MaskArray](
       pad_left: int,
       pad_right: int,
       valid: bool,
-      pad_value: float | None = None,
+      pad_value: complex | jt.Scalar | None = None,
   ) -> Self:
     """Pads this sequence with timesteps on the left and right."""
     if not pad_left and not pad_right:
       return self
     pad_val = 0.0 if pad_value is None else pad_value
+    if isinstance(pad_val, np.generic):
+      pad_val = pad_val.item()
     values_rank = self.values.ndim
     values = mx.pad(
         self.values,
         [(0, 0), (pad_left, pad_right)] + [(0, 0)] * (values_rank - 2),
-        constant_values=pad_val,
+        constant_values=mx.array(pad_val, dtype=self.values.dtype),
     )
     mask = mx.pad(
         self.mask,
         [(0, 0), (pad_left, pad_right)],
         constant_values=valid,
     )
-    return type(self)(values, mask)
+    return_type: type[Sequence[Any, Any]] = type(self)
+    if isinstance(self, MaskedSequence) and not valid and bool(pad_val != 0.0):
+      return_type = Sequence
+    return cast(Self, return_type(values, mask))
 
   @override
   def concatenate(self, other: 'Sequence') -> 'Sequence':
@@ -599,14 +637,26 @@ class Steppable(spec.Steppable[Sequence, Sequence, ChannelSpec], abc.ABC):
   @property
   @override
   def receptive_field(self) -> ReceptiveField:
-    raise NotImplementedError(
-        'receptive_field is not implemented by MLX Steppable.'
-    )
+    """Returns the range of the receptive field of this layer."""
+    rf_per_step = self.receptive_field_per_step
+    validate_receptive_field_per_step(rf_per_step)
+    rf_list = {s: rf for s, rf in rf_per_step.items() if rf is not None}
+    if not rf_list:
+      return None
+    min_start: float | int = np.inf
+    max_end: float | int = -np.inf
+    for start, end in rf_list.values():
+      min_start = min(min_start, start)
+      max_end = max(max_end, end)
+    return min_start, max_end
 
   @property
   @override
   def receptive_field_per_step(self) -> dict[int, ReceptiveField]:
-    return {0: self.receptive_field}
+    """Returns the range of the receptive field of this layer per step."""
+    raise NotImplementedError(
+        f'receptive_field_per_step is not implemented by {type(self).__name__}'
+    )
 
   @abc.abstractmethod
   @override
@@ -834,16 +884,18 @@ def _check_step_common(layer: Steppable, x: Sequence) -> None:
 
 
 def _check_output_spec(
-    layer: Steppable, x: Sequence, y: Sequence, constants: Constants | None
-):
-  """Checks that the output spec of a layer matches the expected spec."""
-  expected = layer.get_output_spec(x.channel_spec, constants=constants)
-  if y.channel_shape != expected.shape:
+    layer: Steppable,
+    x: Sequence,
+    y: Sequence,
+    expected_output_spec: ChannelSpec,
+) -> None:
+  """Checks the layer output matches expected_output_spec."""
+  if y.channel_shape != expected_output_spec.shape:
     raise ValueError(
         f'{layer.__class__.__name__} produced output'
         f' ({y.channel_spec}) for input ({x.channel_spec}),'
         ' whose shape does not match get_output_spec'
-        f' ({expected}).'
+        f' ({expected_output_spec}).'
     )
 
 
@@ -858,19 +910,32 @@ def _check_output_ratio(layer: Steppable, x: Sequence, y: Sequence):
     )
 
 
+def _check_is_sequence(layer: Steppable, x: Any) -> None:
+  """Checks that the layer input is a Sequence."""
+  if not isinstance(x, Sequence):
+    raise ValueError(
+        f'{layer.__class__.__name__} expected a Sequence input, got'
+        f' {type(x).__name__}.'
+    )
+
+
 def check_layer[F: Callable[..., Any]](layer_fn: F) -> F:
   """Validates layer inputs and outputs."""
 
   @functools.wraps(layer_fn)
   def wrapper(
-      self,
+      self: Steppable,
       x: Sequence,
       *,
       training: bool,
       constants: Constants | None = None,
   ) -> Sequence:
+    _check_is_sequence(self, x)
+    expected_output_spec = self.get_output_spec(
+        x.channel_spec, constants=constants
+    )
     y = layer_fn(self, x, training=training, constants=constants)
-    _check_output_spec(self, x, y, constants)
+    _check_output_spec(self, x, y, expected_output_spec)
     return y
 
   return cast(F, wrapper)
@@ -881,16 +946,20 @@ def check_layer_with_emits[F: Callable[..., Any]](layer_with_emits_fn: F) -> F:
 
   @functools.wraps(layer_with_emits_fn)
   def wrapper(
-      self,
+      self: Steppable,
       x: Sequence,
       *,
       training: bool,
       constants: Constants | None = None,
   ) -> tuple[Sequence, Emits]:
+    _check_is_sequence(self, x)
+    expected_output_spec = self.get_output_spec(
+        x.channel_spec, constants=constants
+    )
     y, emits = layer_with_emits_fn(
         self, x, training=training, constants=constants
     )
-    _check_output_spec(self, x, y, constants)
+    _check_output_spec(self, x, y, expected_output_spec)
     return y, emits
 
   return cast(F, wrapper)
@@ -901,16 +970,20 @@ def check_step[F: Callable[..., Any]](step_fn: F) -> F:
 
   @functools.wraps(step_fn)
   def wrapper(
-      self,
+      self: Steppable,
       x: Sequence,
       state: State,
       *,
       training: bool,
       constants: Constants | None = None,
   ) -> tuple[Sequence, State]:
+    _check_is_sequence(self, x)
     _check_step_common(self, x)
+    expected_output_spec = self.get_output_spec(
+        x.channel_spec, constants=constants
+    )
     y, state = step_fn(self, x, state, training=training, constants=constants)
-    _check_output_spec(self, x, y, constants)
+    _check_output_spec(self, x, y, expected_output_spec)
     _check_output_ratio(self, x, y)
     return y, state
 
@@ -922,18 +995,22 @@ def check_step_with_emits[F: Callable[..., Any]](step_with_emits_fn: F) -> F:
 
   @functools.wraps(step_with_emits_fn)
   def wrapper(
-      self,
+      self: Steppable,
       x: Sequence,
       state: State,
       *,
       training: bool,
       constants: Constants | None = None,
   ) -> tuple[Sequence, State, Emits]:
+    _check_is_sequence(self, x)
     _check_step_common(self, x)
+    expected_output_spec = self.get_output_spec(
+        x.channel_spec, constants=constants
+    )
     y, state, emits = step_with_emits_fn(
         self, x, state, training=training, constants=constants
     )
-    _check_output_spec(self, x, y, constants)
+    _check_output_spec(self, x, y, expected_output_spec)
     _check_output_ratio(self, x, y)
     return y, state, emits
 
@@ -1034,6 +1111,11 @@ class Stateless(
   - get_output_dtype
   """
 
+  @property
+  @override
+  def receptive_field_per_step(self) -> dict[int, ReceptiveField]:
+    return {0: (0, 0)}
+
   @override
   def get_initial_state(
       self,
@@ -1099,11 +1181,6 @@ class StatelessPointwise(
     abc.ABC,
 ):
   """A SequenceLayer that has no state and operates pointwise on its input."""
-
-  @property
-  @override
-  def receptive_field(self) -> tuple[int, int]:
-    return (0, 0)
 
 
 class StatelessPointwiseFunctor(
@@ -1261,6 +1338,11 @@ class StatelessEmitting(
   - get_output_shape
   - get_output_dtype
   """
+
+  @property
+  @override
+  def receptive_field_per_step(self) -> dict[int, ReceptiveField]:
+    return {0: (0, 0)}
 
   @abc.abstractmethod
   @override

@@ -16,7 +16,7 @@
 
 import dataclasses
 import fractions
-from typing import Any, NamedTuple, override
+from typing import Any, NamedTuple, cast, override
 import unittest.mock
 
 from absl.testing import parameterized
@@ -269,6 +269,58 @@ class SequenceTest(SequenceLayerTest):
     self.assertAllEqual(y.values, x_left1.values)
     self.assertAllEqual(y.mask, x_left1.mask)
 
+  def test_pad_time_masked_sequence_downgrade_and_dtype(self) -> None:
+    values = self.xp.array([[1.0, 2.0], [3.0, 4.0]])
+    mask = self.xp.array([[True, False], [False, True]])
+    x_masked = self.sl.Sequence(values, mask).mask_invalid()
+    self.assertIsInstance(x_masked, self.sl.MaskedSequence)
+
+    for pad_value in (1.0, float('nan')):
+      with self.subTest(pad_value=pad_value):
+        y = x_masked.pad_time(1, 1, valid=False, pad_value=pad_value)
+        self.assertIs(type(y), self.sl.Sequence)
+        self.assertNotIsInstance(y, self.sl.MaskedSequence)
+
+    self.assertIsInstance(
+        x_masked.pad_time(1, 1, valid=False),
+        self.sl.MaskedSequence,
+    )
+    self.assertIsInstance(
+        x_masked.pad_time(1, 1, valid=False, pad_value=0.0),
+        self.sl.MaskedSequence,
+    )
+    self.assertIsInstance(
+        x_masked.pad_time(1, 1, valid=True, pad_value=5.0),
+        self.sl.MaskedSequence,
+    )
+
+    x_int = self.sl.Sequence(
+        self.xp.array(np.array([[1, 2], [3, 4]], dtype=np.int32)),
+        self.xp.array(np.array([[True, True], [True, False]], dtype=bool)),
+    )
+    y_int = x_int.pad_time(1, 2, valid=False)
+    self.assertEqual(y_int.dtype, self.xp.int32)
+    self.assertAllEqual(
+        y_int.values,
+        np.array([[0, 1, 2, 0, 0], [0, 3, 4, 0, 0]], dtype=np.int32),
+    )
+    y_int_arr = x_int.pad_time(1, 2, valid=False, pad_value=self.xp.array(0.0))
+    self.assertEqual(y_int_arr.dtype, self.xp.int32)
+    self.assertAllEqual(
+        y_int_arr.values,
+        np.array([[0, 1, 2, 0, 0], [0, 3, 4, 0, 0]], dtype=np.int32),
+    )
+    self.assertAllEqual(
+        y_int.mask,
+        np.array(
+            [
+                [False, True, True, False, False],
+                [False, True, False, False, False],
+            ],
+            dtype=bool,
+        ),
+    )
+
   def _create_test_sequence(
       self, shape: types_spec.Shape
   ) -> types_spec.Sequence[types_spec.Array, types_spec.Array]:
@@ -309,6 +361,27 @@ class SequenceTest(SequenceLayerTest):
         x[:, ::2, :3],
         self.sl.Sequence(x.values[:, ::2, :3], x.mask[:, ::2]),
     )
+
+  def test_getitem_rejects_batch_or_time_indexing(self) -> None:
+    x = self._create_test_sequence((2, 3, 4))
+    for bad_index in (
+        (0,),
+        (slice(None), 0),
+        (0, slice(None)),
+        (...,),
+        (..., 0),
+    ):
+      with self.subTest(bad_index=bad_index):
+        with self.assertRaises(ValueError):
+          _ = x[bad_index]
+    with self.assertRaises((TypeError, ValueError)):
+      _ = cast(Any, x)[0]
+
+    y = x[:, :, 0]
+    self.assertEqual(y.shape, (2, 3))
+    self.assertEqual(y.mask.shape, (2, 3))
+    self.assertAllEqual(y.values, x.values[:, :, 0])
+    self.assertAllEqual(y.mask, x.mask)
 
   def test_apply_values(self) -> None:
     values = self.xp.array([
@@ -501,6 +574,58 @@ class SteppableTest(SequenceLayerTest):
       self.assertEqual(emits, ())
       mock_step.assert_called_with(seq, state_in, training=True, constants=None)
 
+  def test_receptive_field_from_per_step(self) -> None:
+    backend_sl = self.sl
+
+    def make_steppable(
+        rf_per_step: dict[int, types_spec.ReceptiveField] | None,
+        *,
+        implement_per_step: bool = True,
+    ) -> types_spec.Steppable:
+      class CustomSteppable(DefaultTestLayer, backend_sl.Steppable):
+        """Mock Steppable delegating receptive_field to backend Steppable."""
+
+        @property
+        @override
+        def receptive_field(self) -> types_spec.ReceptiveField:
+          prop: Any = backend_sl.Steppable.receptive_field
+          return prop.fget(self)
+
+        @property
+        @override
+        def receptive_field_per_step(
+            self,
+        ) -> dict[int, types_spec.ReceptiveField]:
+          if not implement_per_step:
+            prop: Any = backend_sl.Steppable.receptive_field_per_step
+            return prop.fget(self)
+          assert rf_per_step is not None
+          return rf_per_step
+
+      return CustomSteppable()
+
+    self.assertEqual(
+        make_steppable({0: (0, 1), 1: (-2, 0), 2: None}).receptive_field,
+        (-2, 1),
+    )
+    self.assertIsNone(make_steppable({0: None, 1: None}).receptive_field)
+
+    invalid_cases: tuple[dict[int, types_spec.ReceptiveField], ...] = (
+        {1: (0, 0)},
+        {0: (2, 1)},
+        {0: (0.5, 1)},
+    )
+    for invalid_rf_per_step in invalid_cases:
+      with self.subTest(invalid_rf_per_step=invalid_rf_per_step):
+        with self.assertRaises(ValueError):
+          _ = make_steppable(invalid_rf_per_step).receptive_field
+
+    unimplemented = make_steppable(None, implement_per_step=False)
+    with self.assertRaises(NotImplementedError):
+      _ = unimplemented.receptive_field_per_step
+    with self.assertRaises(NotImplementedError):
+      _ = unimplemented.receptive_field
+
 
 class SequenceLayerConfigTest(SequenceLayerTest):
   """Abstract tests for SequenceLayerConfig behaviors.
@@ -604,6 +729,29 @@ class SequenceLayerConfigTest(SequenceLayerTest):
       new_config = config.copy()
       del new_config
 
+  def test_abstract_make_contract(self) -> None:
+    @dataclasses.dataclass(frozen=True)
+    class IncompleteBackendConfig(self.sl.SequenceLayerConfig):
+      """Backend config omitting make()."""
+
+      a: int = 1
+
+    with self.assertRaises(TypeError):
+      _ = IncompleteBackendConfig()
+
+    @dataclasses.dataclass(frozen=True)
+    class SpecConfig(types_spec.SequenceLayerConfig):
+      """Spec config omitting make()."""
+
+      a: int = 1
+
+    spec_config = SpecConfig()
+    self.assertEqual(spec_config.a, 1)
+    with self.assertRaises(NotImplementedError):
+      spec_config.make()
+    with self.assertRaises(NotImplementedError):
+      spec_config.copy()
+
 
 class PreservesTypeTest(SequenceLayerTest):
   """Abstract tests for PreservesType behaviors."""
@@ -697,6 +845,30 @@ class StatelessTest(SequenceLayerTest):
       self.assertEqual(out, 'layer_out')
       self.assertEqual(state, 'mock_state')
       mock_layer.assert_called_once_with(x, training=True, constants={'c': 1})
+
+  def test_stateless_receptive_field_defaults(self) -> None:
+    backend_sl = self.sl
+
+    class DummyStateless(DefaultTestLayer, backend_sl.Stateless):
+      """Mock Stateless delegating receptive_field to backend Stateless."""
+
+      @property
+      @override
+      def receptive_field(self) -> types_spec.ReceptiveField:
+        prop: Any = backend_sl.Stateless.receptive_field
+        return prop.fget(self)
+
+      @property
+      @override
+      def receptive_field_per_step(
+          self,
+      ) -> dict[int, types_spec.ReceptiveField]:
+        prop: Any = backend_sl.Stateless.receptive_field_per_step
+        return prop.fget(self)
+
+    layer = DummyStateless()
+    self.assertEqual(layer.receptive_field_per_step, {0: (0, 0)})
+    self.assertEqual(layer.receptive_field, (0, 0))
 
 
 class EmittingTest(SequenceLayerTest):
@@ -797,6 +969,108 @@ class StatelessEmittingTest(SequenceLayerTest):
       self.assertEqual(state, 'state')
       self.assertEqual(emits, 'emits')
       m_layer.assert_called_once_with(x, training=False, constants=None)
+
+  def test_stateless_emitting_receptive_field_defaults(self) -> None:
+    backend_sl = self.sl
+
+    class DummyStatelessEmitting(
+        DefaultTestLayer, backend_sl.StatelessEmitting
+    ):
+      """Mock StatelessEmitting delegating RF to backend StatelessEmitting."""
+
+      @property
+      @override
+      def receptive_field(self) -> types_spec.ReceptiveField:
+        prop: Any = backend_sl.StatelessEmitting.receptive_field
+        return prop.fget(self)
+
+      @property
+      @override
+      def receptive_field_per_step(
+          self,
+      ) -> dict[int, types_spec.ReceptiveField]:
+        prop: Any = backend_sl.StatelessEmitting.receptive_field_per_step
+        return prop.fget(self)
+
+    layer = DummyStatelessEmitting()
+    self.assertEqual(layer.receptive_field_per_step, {0: (0, 0)})
+    self.assertEqual(layer.receptive_field, (0, 0))
+
+
+class StatelessPointwiseTest(SequenceLayerTest):
+  """Abstract tests for StatelessPointwise layer behaviors."""
+
+  def create_sequence(self) -> types_spec.Sequence:
+    """Creates a default test sequence."""
+    return self.sl.Sequence(
+        self.xp.zeros((2, 3, 5)), self.xp.zeros((2, 3), dtype=self.xp.bool_)
+    )
+
+  def create_layer(self) -> types_spec.StatelessPointwise:
+    """Creates a stateless pointwise layer."""
+    backend_sl = self.sl
+
+    class DummyLayer(DefaultTestLayer, backend_sl.StatelessPointwise):
+      """Mock StatelessPointwise delegating mixin members to the backend."""
+
+      @override
+      def get_output_shape(self, *args, **kwargs):
+        return backend_sl.StatelessPointwise.get_output_shape(
+            self, *args, **kwargs
+        )
+
+      @override
+      def get_initial_state(self, *args, **kwargs):
+        return backend_sl.StatelessPointwise.get_initial_state(
+            self, *args, **kwargs
+        )
+
+      @override
+      def step(self, *args, **kwargs):
+        return backend_sl.StatelessPointwise.step(self, *args, **kwargs)
+
+      @property
+      @override
+      def receptive_field(self) -> types_spec.ReceptiveField:
+        prop: Any = backend_sl.StatelessPointwise.receptive_field
+        return prop.fget(self)
+
+      @property
+      @override
+      def receptive_field_per_step(
+          self,
+      ) -> dict[int, types_spec.ReceptiveField]:
+        prop: Any = backend_sl.StatelessPointwise.receptive_field_per_step
+        return prop.fget(self)
+
+    return DummyLayer()
+
+  def test_stateless_pointwise_behaviors(self) -> None:
+    layer = self.create_layer()
+
+    self.assertEqual(layer.get_output_shape([1, 2, 3, 5]), (1, 2, 3, 5))
+    self.assertEqual(
+        layer.get_initial_state(
+            32,
+            DummyChannelSpec(shape=(2, 3), dtype=np.float32),
+            training=False,
+        ),
+        (),
+    )
+
+    x = self.create_sequence()
+    with unittest.mock.patch.object(
+        layer, 'layer', return_value='layer_out'
+    ) as mock_layer:
+      out, state = layer.step(
+          x, 'mock_state', training=True, constants={'c': 1}
+      )
+      self.assertEqual(out, 'layer_out')
+      self.assertEqual(state, 'mock_state')
+      mock_layer.assert_called_once_with(x, training=True, constants={'c': 1})
+
+    self.assertEqual(layer.receptive_field_per_step, {0: (0, 0)})
+    self.assertEqual(layer.receptive_field, (0, 0))
 
 
 class StatelessPointwiseFunctorTest(SequenceLayerTest):
@@ -923,3 +1197,187 @@ class HashableArrayTest(SequenceLayerTest):
     # Check hashability
     h = hash(ha)
     self.assertIsInstance(h, int)
+
+
+class CheckDecoratorsTest(SequenceLayerTest):
+  """Abstract tests for check_layer* and check_step* decorators."""
+
+  def _make_validated_steppable(
+      self,
+  ) -> tuple[types_spec.Steppable, dict[str, int]]:
+    backend_sl: Any = self.sl
+    xp = self.xp
+    counters = {'shape': 0, 'body': 0}
+
+    class ValidatedSteppable(DefaultTestLayer, backend_sl.Steppable):
+      """Mock Steppable with decorated layer/step methods."""
+
+      @override
+      def get_output_shape(
+          self,
+          input_shape: types_spec.ShapeLike,
+          *,
+          constants: types_spec.Constants | None = None,
+      ) -> types_spec.Shape:
+        del constants
+        counters['shape'] += 1
+        shape = tuple(input_shape)
+        if shape != (2,):
+          raise ValueError(f'Expected channel shape (2,), got {shape}.')
+        return (4,)
+
+      @override
+      def get_output_dtype(
+          self,
+          input_dtype: types_spec.DType,
+          *,
+          constants: types_spec.Constants | None = None,
+      ) -> types_spec.DType:
+        del constants
+        return input_dtype
+
+      @backend_sl.check_layer
+      @override
+      def layer(
+          self,
+          x: types_spec.Sequence,
+          *,
+          training: bool,
+          constants: types_spec.Constants | None = None,
+      ) -> types_spec.Sequence:
+        del training, constants
+        counters['body'] += 1
+        return backend_sl.Sequence(
+            xp.concatenate([x.values, x.values], axis=-1), x.mask
+        )
+
+      @backend_sl.check_layer_with_emits
+      @override
+      def layer_with_emits(
+          self,
+          x: types_spec.Sequence,
+          *,
+          training: bool,
+          constants: types_spec.Constants | None = None,
+      ) -> tuple[types_spec.Sequence, types_spec.Emits]:
+        del training, constants
+        counters['body'] += 1
+        return (
+            backend_sl.Sequence(
+                xp.concatenate([x.values, x.values], axis=-1), x.mask
+            ),
+            ('emit',),
+        )
+
+      @backend_sl.check_step
+      @override
+      def step(
+          self,
+          x: types_spec.Sequence,
+          state: types_spec.State,
+          *,
+          training: bool,
+          constants: types_spec.Constants | None = None,
+      ) -> tuple[types_spec.Sequence, types_spec.State]:
+        del state, training, constants
+        counters['body'] += 1
+        return (
+            backend_sl.Sequence(
+                xp.concatenate([x.values, x.values], axis=-1), x.mask
+            ),
+            ('next_state',),
+        )
+
+      @backend_sl.check_step_with_emits
+      @override
+      def step_with_emits(
+          self,
+          x: types_spec.Sequence,
+          state: types_spec.State,
+          *,
+          training: bool,
+          constants: types_spec.Constants | None = None,
+      ) -> tuple[types_spec.Sequence, types_spec.State, types_spec.Emits]:
+        del state, training, constants
+        counters['body'] += 1
+        return (
+            backend_sl.Sequence(
+                xp.concatenate([x.values, x.values], axis=-1), x.mask
+            ),
+            ('next_state',),
+            ('emit',),
+        )
+
+    return ValidatedSteppable(), counters
+
+  def test_check_decorators_reject_non_sequence(self) -> None:
+    steppable, counters = self._make_validated_steppable()
+    for non_seq in (
+        self.xp.zeros((1, 2, 2), dtype=self.xp.float32),
+        [[1.0, 2.0]],
+    ):
+      bad_input: Any = non_seq
+      for call_fn in (
+          lambda x=bad_input: steppable.layer(x, training=False),
+          lambda x=bad_input: steppable.layer_with_emits(x, training=False),
+          lambda x=bad_input: steppable.step(x, (), training=False),
+          lambda x=bad_input: steppable.step_with_emits(x, (), training=False),
+      ):
+        with self.assertRaises(ValueError):
+          call_fn()
+    self.assertEqual(counters, {'shape': 0, 'body': 0})
+
+  def test_check_decorators_validate_output_spec_before_body(self) -> None:
+    steppable, counters = self._make_validated_steppable()
+    xp = self.xp
+
+    # When get_output_shape raises ValueError, the wrapped body is never called.
+    bad_seq = self.sl.Sequence(
+        xp.zeros((1, 2, 3), dtype=xp.float32),
+        xp.array([[True, False]]),
+    )
+    for call_fn in (
+        lambda: steppable.layer(bad_seq, training=False),
+        lambda: steppable.layer_with_emits(bad_seq, training=False),
+        lambda: steppable.step(bad_seq, (), training=False),
+        lambda: steppable.step_with_emits(bad_seq, (), training=False),
+    ):
+      with self.assertRaises(ValueError):
+        call_fn()
+    self.assertEqual(counters, {'shape': 4, 'body': 0})
+
+    # Valid Sequence input runs get_output_spec once per call and returns
+    # literal-verified outputs.
+    counters['shape'] = 0
+    good_seq = self.sl.Sequence(
+        xp.array([[[1.0, 2.0], [3.0, 4.0]]], dtype=xp.float32),
+        xp.array([[True, False]]),
+    )
+    expected_values = np.array(
+        [[[1.0, 2.0, 1.0, 2.0], [3.0, 4.0, 3.0, 4.0]]], dtype=np.float32
+    )
+    expected_mask = np.array([[True, False]], dtype=bool)
+
+    y_layer = steppable.layer(good_seq, training=False)
+    self.assertAllEqual(y_layer.values, expected_values)
+    self.assertAllEqual(y_layer.mask, expected_mask)
+
+    y_lwe, emits_lwe = steppable.layer_with_emits(good_seq, training=False)
+    self.assertAllEqual(y_lwe.values, expected_values)
+    self.assertAllEqual(y_lwe.mask, expected_mask)
+    self.assertEqual(emits_lwe, ('emit',))
+
+    y_step, state_step = steppable.step(good_seq, (), training=False)
+    self.assertAllEqual(y_step.values, expected_values)
+    self.assertAllEqual(y_step.mask, expected_mask)
+    self.assertEqual(state_step, ('next_state',))
+
+    y_swe, state_swe, emits_swe = steppable.step_with_emits(
+        good_seq, (), training=False
+    )
+    self.assertAllEqual(y_swe.values, expected_values)
+    self.assertAllEqual(y_swe.mask, expected_mask)
+    self.assertEqual(state_swe, ('next_state',))
+    self.assertEqual(emits_swe, ('emit',))
+
+    self.assertEqual(counters, {'shape': 4, 'body': 4})

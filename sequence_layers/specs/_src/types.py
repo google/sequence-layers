@@ -383,9 +383,9 @@ class SequenceLayerConfig(metaclass=abc.ABCMeta):
   by `test_utils.ModuleSpecTest`); `copy` relies on this.
   """
 
-  @abc.abstractmethod
   def make(self) -> Any:
     """Creates the sequence layer."""
+    raise NotImplementedError('Subclasses must implement make().')
 
   def copy(self, **kwargs: Any) -> Any:
     """Returns a copy of the config with the given fields replaced.
@@ -397,6 +397,7 @@ class SequenceLayerConfig(metaclass=abc.ABCMeta):
       AttributeError: A kwarg is not a field of the config.
       TypeError: The config is not a dataclass, or contains unhashable fields.
     """
+    raise NotImplementedError('Subclasses must implement copy().')
 
 
 class Steppable[
@@ -681,9 +682,10 @@ class Steppable[
   @property
   @abc.abstractmethod
   def receptive_field_per_step(self) -> dict[int, ReceptiveField]:
-    """Returns the receptive field per step.
+    """Returns the range of the receptive field of this layer per step.
 
-    By default, returns {0: self.receptive_field}.
+    Keys are contiguous output steps starting from `0`. When the receptive
+    field does not vary across steps, returns `{0: (start, end)}`.
     """
 
 

@@ -198,6 +198,20 @@ class InitializersTest(test_utils_spec.SequenceLayerTest):
     with self.assertRaises(ValueError):
       init(self.random_key(0), (8,), self.xp.float32)
 
+  @parameterized.named_parameters(
+      ('fan_in_truncated_normal', 'fan_in', (0, 8), 'truncated_normal'),
+      ('fan_out_normal', 'fan_out', (8, 0), 'normal'),
+      ('fan_avg_uniform', 'fan_avg', (0, 0), 'uniform'),
+      ('fan_geo_avg_uniform', 'fan_geo_avg', (0, 8), 'uniform'),
+  )
+  def test_variance_scaling_zero_fan(self, mode, shape, distribution):
+    init = self.sl.initializers.variance_scaling(
+        scale=1.0, mode=mode, distribution=distribution
+    )
+    w = init(self.random_key(0), shape, self.xp.float32)
+    self.assertEqual(w.shape, shape)
+    self.assertEqual(w.dtype, self.xp.float32)
+
   # On a (50, 200) weight, using the formulas above test_variance_scaling:
   # glorot is fan_avg with scale 1 (var = 1 / 125), lecun is fan_in with
   # scale 1 (var = 1 / 50) and he is fan_in with scale 2 (var = 2 / 50).

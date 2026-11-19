@@ -20,7 +20,7 @@ keywords = []
 dependencies = [
     "einops",
     "flax",
-    "jax",
+    "jax>=0.12",
     "jaxtyping",
     "numpy",
     "orbax-export",

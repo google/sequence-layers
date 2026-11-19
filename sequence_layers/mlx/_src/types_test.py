@@ -62,6 +62,12 @@ class StatelessEmittingTest(
   pass
 
 
+class StatelessPointwiseTest(
+    test_utils.SequenceLayerTest, spec.StatelessPointwiseTest
+):
+  pass
+
+
 class StatelessPointwiseFunctorTest(
     test_utils.SequenceLayerTest, spec.StatelessPointwiseFunctorTest
 ):
@@ -69,6 +75,12 @@ class StatelessPointwiseFunctorTest(
 
 
 class HashableArrayTest(test_utils.SequenceLayerTest, spec.HashableArrayTest):
+  pass
+
+
+class CheckDecoratorsTest(
+    test_utils.SequenceLayerTest, spec.CheckDecoratorsTest
+):
   pass
 
 

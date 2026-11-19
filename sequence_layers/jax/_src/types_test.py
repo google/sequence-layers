@@ -247,6 +247,12 @@ class StatelessEmittingTest(
   pass
 
 
+class StatelessPointwiseTest(
+    test_utils.SequenceLayerTest, spec.StatelessPointwiseTest
+):
+  pass
+
+
 class StatelessPointwiseFunctorTest(
     test_utils.SequenceLayerTest, spec.StatelessPointwiseFunctorTest
 ):
@@ -284,7 +290,9 @@ class DTypeAnnotationTest(test_utils.SequenceLayerTest):
         fn(bad_str)
 
 
-class CheckDecoratorsTest(test_utils.SequenceLayerTest):
+class CheckDecoratorsTest(
+    test_utils.SequenceLayerTest, spec.CheckDecoratorsTest
+):
 
   def test_check_decorators_validate_input_spec_before_body(self):
     spec_calls = 0
