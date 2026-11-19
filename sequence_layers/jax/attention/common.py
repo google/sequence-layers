@@ -651,7 +651,7 @@ class QueryAndKeyValueProjection(QueryKeyValueProjectionConfig):
   # Kernel initializer and sharding for the key/value projection.
   # The variable shape is [input_dimension, 2, num_kv_heads, units_per_head].
   kv_kernel_init: nn.initializers.Initializer = (
-      input_projection_default_kernel_init
+      stacked_input_projection_default_kernel_init
   )
   kv_kernel_sharding: types.Sharding | None = None
 

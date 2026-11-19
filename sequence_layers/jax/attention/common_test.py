@@ -18,6 +18,7 @@ import jax.numpy as jnp
 import numpy as np
 import sequence_layers.jax as sl
 from sequence_layers.jax import attention
+from sequence_layers.jax import meta
 from sequence_layers.jax import simple
 from sequence_layers.jax import test_utils
 from sequence_layers.jax import utils
@@ -3876,6 +3877,222 @@ class KVCacheStateTest(test_utils.SequenceLayerTest):
     )
     with self.assertRaisesRegex(ValueError, 'non-None mask'):
       ringbuffer_cache.prepare_bundle_step(bad_bundle)
+
+
+class InputProjectionTest(test_utils.SequenceLayerTest):
+
+  def test_default_kernel_initializers(self):
+    combined = common.CombinedQueryKeyValueProjection()
+    self.assertIs(
+        combined.qkv_kernel_init,
+        common.stacked_input_projection_default_kernel_init,
+    )
+
+    separate = common.SeparateQueryKeyValueProjection()
+    self.assertIs(
+        separate.q_kernel_init, common.input_projection_default_kernel_init
+    )
+    self.assertIs(
+        separate.k_kernel_init, common.input_projection_default_kernel_init
+    )
+    self.assertIs(
+        separate.v_kernel_init, common.input_projection_default_kernel_init
+    )
+
+    q_and_kv = common.QueryAndKeyValueProjection()
+    self.assertIs(
+        q_and_kv.q_kernel_init, common.input_projection_default_kernel_init
+    )
+    self.assertIs(
+        q_and_kv.kv_kernel_init,
+        common.stacked_input_projection_default_kernel_init,
+    )
+
+    q_and_shared_kv = common.QueryAndSharedKeyValueProjection()
+    self.assertIs(
+        q_and_shared_kv.q_kernel_init,
+        common.input_projection_default_kernel_init,
+    )
+    self.assertIs(
+        q_and_shared_kv.kv_kernel_init,
+        common.input_projection_default_kernel_init,
+    )
+
+  @parameterized.product(
+      projection_case=(
+          (
+              'combined_qkv',
+              common.CombinedQueryKeyValueProjection(share_kv_projection=False),
+              8,
+              8,
+              True,
+              {
+                  'query_key_value_projection': (3, 8),
+              },
+          ),
+          (
+              'combined_shared_kv',
+              common.CombinedQueryKeyValueProjection(share_kv_projection=True),
+              8,
+              8,
+              False,
+              {
+                  'query_key_value_projection': (2, 8),
+              },
+          ),
+          (
+              'separate_qkv',
+              common.SeparateQueryKeyValueProjection(),
+              8,
+              4,
+              True,
+              {
+                  'query_projection': (None, 8),
+                  'key_projection': (None, 4),
+                  'value_projection': (None, 4),
+              },
+          ),
+          (
+              'q_and_kv',
+              common.QueryAndKeyValueProjection(),
+              8,
+              4,
+              True,
+              {
+                  'query_projection': (None, 8),
+                  'key_value_projection': (2, 4),
+              },
+          ),
+          (
+              'q_and_shared_kv',
+              common.QueryAndSharedKeyValueProjection(),
+              8,
+              4,
+              False,
+              {
+                  'query_projection': (None, 8),
+                  'shared_key_value_projection': (None, 4),
+              },
+          ),
+      ),
+      input_dim=(64, 256),
+      use_bias=(False, True),
+  )
+  def test_default_init_statistics(
+      self,
+      projection_case,
+      input_dim: int,
+      use_bias: bool,
+  ):
+    (
+        case_name,
+        config,
+        num_query_heads,
+        num_kv_heads,
+        expect_distinct_kv,
+        expected_submodules,
+    ) = projection_case
+    # Keep units_per_head distinct from input_dim, num_heads, and stacked dims
+    # so any wrong fan-in axis shifts std by >= 41%.
+    units_per_head = 32
+    module = config.make(
+        num_query_heads=num_query_heads,
+        num_kv_heads=num_kv_heads,
+        units_per_head=units_per_head,
+        use_bias=use_bias,
+        precision=None,
+        compute_dtype=None,
+        param_dtype=jnp.float32,
+    )
+
+    init_key, input_key = jax.random.split(jax.random.PRNGKey(0))
+    x = types.Sequence(
+        jax.random.normal(input_key, (8, 16, input_dim), dtype=jnp.float32),
+        jnp.ones((8, 16), dtype=jnp.bool_),
+    )
+    raw_variables = module.init(init_key, x, method=module.get_qkv)
+    params = meta.unbox(raw_variables)['params']
+    self.assertSameElements(params.keys(), expected_submodules.keys())
+
+    # Flax lecun_normal draws truncated_normal([-2, 2]) scaled by
+    # 1 / (sqrt(fan_in) * std(truncnorm(-2, 2))) for target std 1/sqrt(fan_in).
+    expected_std = 1.0 / np.sqrt(input_dim)
+    truncnorm_std = 0.8796256610342397
+    truncation_limit = (2.0 / truncnorm_std) * expected_std * (1.0 + 1e-5)
+
+    slices_by_shape: dict[tuple[int, ...], list[jax.Array]] = {}
+    for name, (num_stacked, num_heads) in expected_submodules.items():
+      sub_params = params[name]
+      kernel = sub_params['kernel']
+      expected_kernel_shape = (
+          (input_dim, num_heads, units_per_head)
+          if num_stacked is None
+          else (input_dim, num_stacked, num_heads, units_per_head)
+      )
+      self.assertEqual(kernel.shape, expected_kernel_shape, msg=case_name)
+      self.assertEqual(kernel.dtype, jnp.float32, msg=case_name)
+
+      kernel_slices = (
+          [kernel]
+          if num_stacked is None
+          else [kernel[:, i] for i in range(num_stacked)]
+      )
+      for idx, kernel_slice in enumerate(kernel_slices):
+        label = f'{case_name}/{name}[{idx}] (input_dim={input_dim})'
+        mean = float(jnp.mean(kernel_slice))
+        std = float(jnp.std(kernel_slice))
+        max_abs = float(jnp.max(jnp.abs(kernel_slice)))
+        self.assertAlmostEqual(mean, 0.0, delta=0.05 * expected_std, msg=label)
+        self.assertAlmostEqual(
+            std, expected_std, delta=0.08 * expected_std, msg=label
+        )
+        # Distinguishes truncated_normal([-2, 2]) from uniform (max sqrt(3))
+        # and untruncated normal (max > 2.274 for N >= 8192).
+        self.assertGreater(max_abs, 1.8 * expected_std, msg=label)
+        self.assertLessEqual(max_abs, truncation_limit, msg=label)
+        slices_by_shape.setdefault(kernel_slice.shape, []).append(kernel_slice)
+
+      if use_bias:
+        self.assertIn('bias', sub_params, msg=f'{case_name}/{name}')
+        bias = sub_params['bias']
+        self.assertEqual(
+            bias.shape, expected_kernel_shape[1:], msg=f'{case_name}/{name}'
+        )
+        self.assertAllEqual(bias, jnp.zeros_like(bias))
+      else:
+        self.assertNotIn('bias', sub_params, msg=f'{case_name}/{name}')
+
+    # Stacked slices and separate same-shape kernels must be independent draws.
+    for same_shape_slices in slices_by_shape.values():
+      for i in range(len(same_shape_slices)):
+        for j in range(i + 1, len(same_shape_slices)):
+          self.assertFalse(
+              bool(jnp.array_equal(same_shape_slices[i], same_shape_slices[j])),
+              msg=case_name,
+          )
+
+    # LeCun normal + zero bias preserves unit variance on N(0, 1) inputs.
+    queries, keys, values = module.apply(
+        raw_variables, x, method=module.get_qkv
+    )
+    for proj_name, seq in (
+        ('queries', queries),
+        ('keys', keys),
+        ('values', values),
+    ):
+      label = f'{case_name}/{proj_name} (input_dim={input_dim})'
+      self.assertAlmostEqual(
+          float(jnp.mean(seq.values)), 0.0, delta=0.08, msg=label
+      )
+      self.assertAlmostEqual(
+          float(jnp.std(seq.values)), 1.0, delta=0.08, msg=label
+      )
+    if expect_distinct_kv:
+      self.assertFalse(
+          bool(jnp.array_equal(keys.values, values.values)), msg=case_name
+      )
+    else:
+      self.assertAllEqual(keys.values, values.values)
 
 
 if __name__ == '__main__':
