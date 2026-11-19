@@ -280,20 +280,22 @@ class SequenceEmbeddingTest(test_utils.SequenceLayerTest):
 
 class SequenceDenseTest(test_utils.SequenceLayerTest):
 
-  def test_sequence_dense(self):
+  @parameterized.parameters(((5,),), ((3, 5),), ((2, 3, 5),))
+  def test_sequence_dense(self, channel_shape):
     key = jax.random.PRNGKey(1234)
     batch_size = 2
     # We need to support more steps than the input time dim because
     # verify_contract() pads the input in various ways.
     input_time, num_steps = 4, 8
-    input_dim, output_dim = 5, 6
+    input_dim = channel_shape[-1]
+    output_dim = 6
     l = time_varying.SequenceDense.Config(
         features=output_dim,
         num_steps=num_steps,
         bias_init=nn.initializers.normal(),
         name='sequence_dense',
     ).make()
-    x = test_utils.random_sequence(batch_size, input_time, input_dim)
+    x = test_utils.random_sequence(batch_size, input_time, *channel_shape)
     l = self.init_and_bind_layer(key, l, x)
     self.assertTrue(l.supports_step)
     self.assertEqual(l.block_size, 1)
@@ -301,7 +303,7 @@ class SequenceDenseTest(test_utils.SequenceLayerTest):
     self.assertEqual(l.name, 'sequence_dense')
     self.assertEqual(
         l.get_output_shape_for_sequence(x),
-        (output_dim,),
+        (*channel_shape[:-1], output_dim),
     )
 
     y = self.verify_contract(l, x, training=False)
@@ -337,6 +339,23 @@ class SequenceDenseTest(test_utils.SequenceLayerTest):
 
     expected = types.Sequence.concatenate_sequences(ys).mask_invalid()
     self.assertSequencesClose(y, expected)
+
+  def test_rank2_rejected(self):
+    l = time_varying.SequenceDense.Config(features=6, num_steps=4).make()
+    x_rank2 = test_utils.random_sequence(2, 3)
+    with self.assertRaises(ValueError):
+      l.get_output_shape(())
+    with self.assertRaises(ValueError):
+      l.init(jax.random.PRNGKey(0), x_rank2, training=False)
+    l_bound = self.init_and_bind_layer(
+        jax.random.PRNGKey(0), l, test_utils.random_sequence(2, 3, 5)
+    )
+    with self.assertRaises(ValueError):
+      l_bound.get_initial_state(
+          2, types.ChannelSpec((), jnp.float32), training=False
+      )
+    with self.assertRaises(ValueError):
+      l_bound.layer(x_rank2, training=False)
 
   def test_out_of_range(self):
     key = jax.random.PRNGKey(1234)
@@ -538,14 +557,15 @@ class SequenceDenseTest(test_utils.SequenceLayerTest):
 
 class MaskedDenseTest(test_utils.SequenceLayerTest):
 
-  def test_causality(self):
+  @parameterized.parameters(((4,),), ((3, 4),))
+  def test_causality(self, channel_shape):
     key = jax.random.PRNGKey(1234)
     batch_size = 2
     num_steps = 3
-    input_dim, output_dim = 4, 5
+    output_dim = 5
 
-    input_shape = (batch_size, num_steps, input_dim)
-    output_shape = (batch_size, num_steps, output_dim)
+    input_shape = (batch_size, num_steps, *channel_shape)
+    output_shape = (batch_size, num_steps, *channel_shape[:-1], output_dim)
 
     l = time_varying.MaskedDense.Config(
         features=output_dim,
@@ -565,48 +585,61 @@ class MaskedDenseTest(test_utils.SequenceLayerTest):
     self.assertEqual(y.shape, output_shape)
 
     # Confirm that autoregressive causality is obeyed.
-    # Take Jacobian of y=[By, Ty, O] wrt x=[Bx, Tx, I].
-    jac = jax.jacfwd(forward_fn)(x.values)  # [By, Ty, O, Bx, Tx, I]
-
+    # Take Jacobian of y=[By, Ty, *Cy, O] wrt x=[Bx, Tx, *Cx, I].
+    jac = jax.jacfwd(forward_fn)(x.values)  # [By, Ty, *Cy, O, Bx, Tx, *Cx, I]
     self.assertEqual(jac.shape, output_shape + input_shape)
 
-    # Reduce Jacobian across channel dim to get boolean connectedness.
-    # [By, Ty, O, Bx, Tx, I] -> [By, Ty, Bx, Tx]
-    connected = jnp.any(jnp.not_equal(jac, 0.0), axis=[2, 5])
+    # Reduce Jacobian across trailing feature dims to get boolean connectedness.
+    # [By, Ty, *Cy, O, Bx, Tx, *Cx, I] -> [By, Ty, *Cy, Bx, Tx, *Cx]
+    out_feat_axis = len(output_shape) - 1
+    in_feat_axis = len(output_shape) + len(input_shape) - 1
+    connected = jnp.any(
+        jnp.not_equal(jac, 0.0), axis=(out_feat_axis, in_feat_axis)
+    )
 
+    extra_shape = channel_shape[:-1]
     for by in range(batch_size):
       for bx in range(batch_size):
-        for ty in range(num_steps):  # y[by, ty]
-          if bx == by:
-            # For matching batch index, y[n] is only connected to x[<=n].
-            for tx in range(ty + 1):  # x[bx=by, tx<=ty]
-              self.assertTrue(connected[by, ty, bx, tx])
-            for tx in range(ty + 1, num_steps):  # x[bx=by, tx>ty]
-              self.assertFalse(connected[by, ty, bx, tx])
-          else:
-            # For non-matching batch index, nothing is connected.
-            for tx in range(num_steps):  # x[bx!=by, tx]
-              self.assertFalse(connected[by, ty, bx, tx])
+        for ty in range(num_steps):  # y[by, ty, *cy]
+          for cy in np.ndindex(extra_shape):
+            for cx in np.ndindex(extra_shape):
+              if bx == by and cx == cy:
+                # For matching batch and intermediate channel index, y[n] is
+                # only connected to x[<=n].
+                for tx in range(ty + 1):  # x[bx=by, tx<=ty, cx=cy]
+                  self.assertTrue(connected[(by, ty, *cy, bx, tx, *cx)])
+                for tx in range(ty + 1, num_steps):  # x[bx=by, tx>ty, cx=cy]
+                  self.assertFalse(connected[(by, ty, *cy, bx, tx, *cx)])
+              else:
+                # For non-matching batch or intermediate channel index, nothing
+                # is connected.
+                for tx in range(num_steps):  # x[bx!=by or cx!=cy, tx]
+                  self.assertFalse(connected[(by, ty, *cy, bx, tx, *cx)])
 
-  def test_masked_dense(self):
+  @parameterized.parameters(((5,),), ((3, 5),), ((2, 3, 5),))
+  def test_masked_dense(self, channel_shape):
     key = jax.random.PRNGKey(1234)
     batch_size = 2
     # We need to support more steps than the input time dim because
     # verify_contract() pads the input in various ways.
     input_time, num_steps = 4, 8
-    input_dim, output_dim = 5, 6
+    input_dim = channel_shape[-1]
+    output_dim = 6
 
     l = time_varying.MaskedDense.Config(
         features=output_dim,
         num_steps=num_steps,
         bias_init=nn.initializers.normal(),
     ).make()
-    x = test_utils.random_sequence(batch_size, input_time, input_dim)
+    x = test_utils.random_sequence(batch_size, input_time, *channel_shape)
     l = self.init_and_bind_layer(key, l, x)
     self.assertTrue(l.supports_step)
     self.assertEqual(l.block_size, 1)
     self.assertEqual(l.output_ratio, 1)
-    self.assertEqual(l.get_output_shape_for_sequence(x), (output_dim,))
+    self.assertEqual(
+        l.get_output_shape_for_sequence(x),
+        (*channel_shape[:-1], output_dim),
+    )
 
     # Don't use NaN for padding invariance checks since they can pass through
     # the causality mask.
@@ -633,6 +666,23 @@ class MaskedDenseTest(test_utils.SequenceLayerTest):
             }
         },
     )
+
+  def test_rank2_rejected(self):
+    l = time_varying.MaskedDense.Config(features=6, num_steps=4).make()
+    x_rank2 = test_utils.random_sequence(2, 3)
+    with self.assertRaises(ValueError):
+      l.get_output_shape(())
+    with self.assertRaises(ValueError):
+      l.init(jax.random.PRNGKey(0), x_rank2, training=False)
+    l_bound = self.init_and_bind_layer(
+        jax.random.PRNGKey(0), l, test_utils.random_sequence(2, 3, 5)
+    )
+    with self.assertRaises(ValueError):
+      l_bound.get_initial_state(
+          2, types.ChannelSpec((), jnp.float32), training=False
+      )
+    with self.assertRaises(ValueError):
+      l_bound.layer(x_rank2, training=False)
 
   @parameterized.product(
       test_utils.standard_dtype_configs(),
@@ -727,13 +777,14 @@ class MaskedDenseTest(test_utils.SequenceLayerTest):
 
 class MaskedDenseV2Test(test_utils.SequenceLayerTest):
 
-  def test_v1_v2_equivalence(self):
+  @parameterized.parameters(((3,),), ((2, 3),), ((2, 4, 3),))
+  def test_v1_v2_equivalence(self, channel_shape):
     key = jax.random.PRNGKey(1234)
     batch_size = 2
     num_steps = 4
-    input_dim, output_dim = 3, 5
+    output_dim = 5
 
-    input_shape = (batch_size, num_steps, input_dim)
+    input_shape = (batch_size, num_steps, *channel_shape)
     x = test_utils.random_sequence(*input_shape, random_lengths=False)
 
     l_v1 = time_varying.MaskedDense.Config(
@@ -758,34 +809,44 @@ class MaskedDenseV2Test(test_utils.SequenceLayerTest):
         .bind(v2_params)
     )
 
-    # Compare layer() mode
+    # Compare layer() mode (including zero-length sequence)
     y_v1 = l_v1.layer(x, training=False)
     y_v2 = l_v2.layer(x, training=False)
     chex.assert_trees_all_close(y_v1.values, y_v2.values, rtol=1e-6, atol=1e-6)
 
-    # Compare step() mode
-    state_v1 = l_v1.get_initial_state(
-        batch_size, x.channel_spec, training=False
+    x_empty = x[:, :0]
+    chex.assert_trees_all_close(
+        l_v1.layer(x_empty, training=False).values,
+        l_v2.layer(x_empty, training=False).values,
+        rtol=1e-6,
+        atol=1e-6,
     )
-    state_v2 = l_v2.get_initial_state(
-        batch_size, x.channel_spec, training=False
-    )
-    for i in range(num_steps):
-      x_i = x[:, i : i + 1]
-      y_v1_step, state_v1 = l_v1.step(x_i, state_v1, training=False)
-      y_v2_step, state_v2 = l_v2.step(x_i, state_v2, training=False)
-      chex.assert_trees_all_close(
-          y_v1_step.values, y_v2_step.values, rtol=1e-6, atol=1e-6
-      )
 
-  def test_causality(self):
+    # Compare step() mode (both single-step and multi-step)
+    for step_size in (1, 2):
+      state_v1 = l_v1.get_initial_state(
+          batch_size, x.channel_spec, training=False
+      )
+      state_v2 = l_v2.get_initial_state(
+          batch_size, x.channel_spec, training=False
+      )
+      for i in range(0, num_steps, step_size):
+        x_i = x[:, i : i + step_size]
+        y_v1_step, state_v1 = l_v1.step(x_i, state_v1, training=False)
+        y_v2_step, state_v2 = l_v2.step(x_i, state_v2, training=False)
+        chex.assert_trees_all_close(
+            y_v1_step.values, y_v2_step.values, rtol=1e-6, atol=1e-6
+        )
+
+  @parameterized.parameters(((4,),), ((3, 4),))
+  def test_causality(self, channel_shape):
     key = jax.random.PRNGKey(1234)
     batch_size = 2
     num_steps = 3
-    input_dim, output_dim = 4, 5
+    output_dim = 5
 
-    input_shape = (batch_size, num_steps, input_dim)
-    output_shape = (batch_size, num_steps, output_dim)
+    input_shape = (batch_size, num_steps, *channel_shape)
+    output_shape = (batch_size, num_steps, *channel_shape[:-1], output_dim)
 
     l = time_varying.MaskedDenseV2.Config(
         features=output_dim,
@@ -805,48 +866,61 @@ class MaskedDenseV2Test(test_utils.SequenceLayerTest):
     self.assertEqual(y.shape, output_shape)
 
     # Confirm that autoregressive causality is obeyed.
-    # Take Jacobian of y=[By, Ty, O] wrt x=[Bx, Tx, I].
-    jac = jax.jacfwd(forward_fn)(x.values)  # [By, Ty, O, Bx, Tx, I]
-
+    # Take Jacobian of y=[By, Ty, *Cy, O] wrt x=[Bx, Tx, *Cx, I].
+    jac = jax.jacfwd(forward_fn)(x.values)  # [By, Ty, *Cy, O, Bx, Tx, *Cx, I]
     self.assertEqual(jac.shape, output_shape + input_shape)
 
-    # Reduce Jacobian across channel dim to get boolean connectedness.
-    # [By, Ty, O, Bx, Tx, I] -> [By, Ty, Bx, Tx]
-    connected = jnp.any(jnp.not_equal(jac, 0.0), axis=[2, 5])
+    # Reduce Jacobian across trailing feature dims to get boolean connectedness.
+    # [By, Ty, *Cy, O, Bx, Tx, *Cx, I] -> [By, Ty, *Cy, Bx, Tx, *Cx]
+    out_feat_axis = len(output_shape) - 1
+    in_feat_axis = len(output_shape) + len(input_shape) - 1
+    connected = jnp.any(
+        jnp.not_equal(jac, 0.0), axis=(out_feat_axis, in_feat_axis)
+    )
 
+    extra_shape = channel_shape[:-1]
     for by in range(batch_size):
       for bx in range(batch_size):
-        for ty in range(num_steps):  # y[by, ty]
-          if bx == by:
-            # For matching batch index, y[n] is only connected to x[<=n].
-            for tx in range(ty + 1):  # x[bx=by, tx<=ty]
-              self.assertTrue(connected[by, ty, bx, tx])
-            for tx in range(ty + 1, num_steps):  # x[bx=by, tx>ty]
-              self.assertFalse(connected[by, ty, bx, tx])
-          else:
-            # For non-matching batch index, nothing is connected.
-            for tx in range(num_steps):  # x[bx!=by, tx]
-              self.assertFalse(connected[by, ty, bx, tx])
+        for ty in range(num_steps):  # y[by, ty, *cy]
+          for cy in np.ndindex(extra_shape):
+            for cx in np.ndindex(extra_shape):
+              if bx == by and cx == cy:
+                # For matching batch and intermediate channel index, y[n] is
+                # only connected to x[<=n].
+                for tx in range(ty + 1):  # x[bx=by, tx<=ty, cx=cy]
+                  self.assertTrue(connected[(by, ty, *cy, bx, tx, *cx)])
+                for tx in range(ty + 1, num_steps):  # x[bx=by, tx>ty, cx=cy]
+                  self.assertFalse(connected[(by, ty, *cy, bx, tx, *cx)])
+              else:
+                # For non-matching batch or intermediate channel index, nothing
+                # is connected.
+                for tx in range(num_steps):  # x[bx!=by or cx!=cy, tx]
+                  self.assertFalse(connected[(by, ty, *cy, bx, tx, *cx)])
 
-  def test_masked_dense_v2(self):
+  @parameterized.parameters(((5,),), ((3, 5),), ((2, 3, 5),))
+  def test_masked_dense_v2(self, channel_shape):
     key = jax.random.PRNGKey(1234)
     batch_size = 2
     # We need to support more steps than the input time dim because
     # verify_contract() pads the input in various ways.
     input_time, num_steps = 4, 8
-    input_dim, output_dim = 5, 6
+    input_dim = channel_shape[-1]
+    output_dim = 6
 
     l = time_varying.MaskedDenseV2.Config(
         features=output_dim,
         num_steps=num_steps,
         bias_init=nn.initializers.normal(),
     ).make()
-    x = test_utils.random_sequence(batch_size, input_time, input_dim)
+    x = test_utils.random_sequence(batch_size, input_time, *channel_shape)
     l = self.init_and_bind_layer(key, l, x)
     self.assertTrue(l.supports_step)
     self.assertEqual(l.block_size, 1)
     self.assertEqual(l.output_ratio, 1)
-    self.assertEqual(l.get_output_shape_for_sequence(x), (output_dim,))
+    self.assertEqual(
+        l.get_output_shape_for_sequence(x),
+        (*channel_shape[:-1], output_dim),
+    )
 
     # Don't use NaN for padding invariance checks since they can pass through
     # the causality mask.
@@ -868,6 +942,28 @@ class MaskedDenseV2Test(test_utils.SequenceLayerTest):
         variables,
         {'params': expected_params},
     )
+
+  def test_rank2_rejected(self):
+    l = time_varying.MaskedDenseV2.Config(features=6, num_steps=4).make()
+    x_rank2 = test_utils.random_sequence(2, 3)
+    with self.assertRaises(ValueError):
+      l.get_output_shape(())
+    with self.assertRaises(ValueError):
+      l.init(jax.random.PRNGKey(0), x_rank2, training=False)
+    l_bound = self.init_and_bind_layer(
+        jax.random.PRNGKey(0), l, test_utils.random_sequence(2, 3, 5)
+    )
+    with self.assertRaises(ValueError):
+      l_bound.get_initial_state(
+          2, types.ChannelSpec((), jnp.float32), training=False
+      )
+    with self.assertRaises(ValueError):
+      l_bound.layer(x_rank2, training=False)
+    state = l_bound.get_initial_state(
+        2, types.ChannelSpec((5,), jnp.float32), training=False
+    )
+    with self.assertRaises(ValueError):
+      l_bound.step(x_rank2, state, training=False)
 
   @parameterized.product(
       test_utils.standard_dtype_configs(),

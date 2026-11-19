@@ -55,6 +55,14 @@ def _round_up_to_multiple_of(x: int, multiple_of: int) -> int:
   return (x + multiple_of - 1) // multiple_of * multiple_of
 
 
+def _add_step_bias(y: jax.Array, step_bias: jax.Array) -> jax.Array:
+  """Adds a [time_delta, features] bias to a [batch, time_delta, ..., features] array."""
+  return y + jnp.reshape(
+      step_bias,
+      (1, step_bias.shape[0]) + (1,) * (y.ndim - 3) + (step_bias.shape[1],),
+  )
+
+
 class SequenceEmbedding(types.SequenceLayer):
   """Computes sequence embeddings of integer input codes.
 
@@ -362,11 +370,10 @@ class SequenceDense(types.SequenceLayer):
   ) -> types.Shape:
     del constants
     input_shape = tuple(input_shape)
-    # TODO(b/563517607): Support rank > 3 inputs.
-    if len(input_shape) != 1 or input_shape[0] <= 0:
+    if not input_shape or any(d <= 0 for d in input_shape):
       raise ValueError(
-          'SequenceDense requires rank 3 input with positive channels.'
-          f' Got: {input_shape=}'
+          'SequenceDense requires at least rank 3 input with positive'
+          f' channels. Got: {input_shape=}'
       )
     return input_shape[:-1] + (self.config.features,)
 
@@ -389,7 +396,12 @@ class SequenceDense(types.SequenceLayer):
       training: bool,
       constants: types.Constants | None = None,
   ) -> types.State:
-    del batch_size, input_spec, training, constants
+    del batch_size, training, constants
+    if not input_spec.shape or any(d <= 0 for d in input_spec.shape):
+      raise ValueError(
+          'SequenceDense requires at least rank 3 input with positive'
+          f' channels. Got: {input_spec=}'
+      )
     # TODO(b/338656992): Support continuous batching by removing the unbatched
     # state.
     return jnp.array(0, dtype=jnp.int32)
@@ -450,7 +462,10 @@ class SequenceDense(types.SequenceLayer):
       )
 
     ret = jnp.einsum(
-        '...ti,tio->...to', inputs, step_kernel, precision=self.config.precision
+        'bt...i,tio->bt...o',
+        inputs,
+        step_kernel,
+        precision=self.config.precision,
     )
     if bias is not None:
       step_bias = jax.lax.dynamic_slice_in_dim(
@@ -458,7 +473,7 @@ class SequenceDense(types.SequenceLayer):
       )
       if pad_amount:
         step_bias = jnp.pad(step_bias, ((0, pad_amount), (0, 0)))
-      ret = utils.bias_add(ret, step_bias)
+      ret = _add_step_bias(ret, step_bias)
     if self.config.activation is not None:
       ret = self.config.activation(ret)
 
@@ -507,7 +522,9 @@ class MaskedDense(types.SequenceLayer):
   class Config(types.SequenceLayerConfig):
     """Config for MaskedDense."""
 
+    # The number of output features for the masked dense layer.
     features: int
+    # The number of valid timesteps for the MaskedDense layer.
     num_steps: int
     # Whether to use a bias.
     use_bias: bool = True
@@ -571,10 +588,9 @@ class MaskedDense(types.SequenceLayer):
   ) -> types.Shape:
     del constants
     input_shape = tuple(input_shape)
-    # TODO(b/563517607): Support rank > 3 inputs.
-    if len(input_shape) != 1 or input_shape[0] <= 0:
+    if not input_shape or any(d <= 0 for d in input_shape):
       raise ValueError(
-          'MaskedDense requires rank 3 input with positive channels.'
+          'MaskedDense requires at least rank 3 input with positive channels.'
           f' Got: {input_shape=}'
       )
     return input_shape[:-1] + (self.config.features,)
@@ -588,14 +604,11 @@ class MaskedDense(types.SequenceLayer):
       constants: types.Constants | None = None,
   ) -> types.State:
     del training, constants
-    # TODO(b/563517607): Support rank > 3 inputs.
-    if len(input_spec.shape) != 1 or input_spec.shape[0] <= 0:
+    if not input_spec.shape or any(d <= 0 for d in input_spec.shape):
       raise ValueError(
-          'MaskedDense requires rank 3 input with positive channels.'
+          'MaskedDense requires at least rank 3 input with positive channels.'
           f' Got: {input_spec=}'
       )
-
-    input_dim = input_spec.shape[0]
 
     # When executing step-by-step, we need a buffer for tracking past inputs.
     # TODO(b/338656992): Support continuous batching by removing the unbatched
@@ -603,7 +616,7 @@ class MaskedDense(types.SequenceLayer):
     t0 = jnp.array(0, dtype=jnp.int32)
     input_buffer = types.MaskedSequence(
         jnp.zeros(
-            (batch_size, self.config.num_steps, input_dim),
+            (batch_size, self.config.num_steps, *input_spec.shape),
             dtype=input_spec.dtype,
         ),
         jnp.zeros((batch_size, self.config.num_steps), dtype=types.MASK_DTYPE),
@@ -620,7 +633,7 @@ class MaskedDense(types.SequenceLayer):
       training: bool,
       constants: types.Constants | None = None,
   ) -> tuple[types.Sequence, types.State]:
-    """Steps forward, input shape: [..., block_size, num_groups]."""
+    """Steps forward, input shape: [batch, block_size, ..., features]."""
     del training, constants
 
     num_steps = self.config.num_steps
@@ -637,9 +650,9 @@ class MaskedDense(types.SequenceLayer):
     # e.g., [0, x0, x1, x2] -> [x0, x1, x2, 0]
     step_input = jnp.roll(input_buffer.values, shift=end_time, axis=1)
 
-    # Construct a [T, T', I, O] kernel tensor to project [B, T, I] input to
-    # [B, T', O] output, where T represents the input time dimension and T'
-    # represents the output time dimension, and T = T' = num_steps.
+    # Construct a [T, T', I, O] kernel tensor to project [B, T, ..., I] input
+    # to [B, T', ..., O] output, where T represents the input time dimension
+    # and T' represents the output time dimension, and T = T' = num_steps.
     kernel_shape = (
         num_steps,
         num_steps,
@@ -698,17 +711,17 @@ class MaskedDense(types.SequenceLayer):
     )
 
     ret = jnp.einsum(
-        'BTI,TtIO->BtO',
+        'BT...I,TtIO->Bt...O',
         step_input,
         masked_step_kernel,
         precision=self.config.precision,
     )
-    if self.config.use_bias:
-      # Bias is [T', O].  Slice for current output timesteps.
+    if bias is not None:
+      # Bias is [T', O]. Slice for current output timesteps.
       step_bias = jax.lax.dynamic_slice_in_dim(
           bias, start_time, time_delta, axis=0
       )
-      ret = utils.bias_add(ret, step_bias)
+      ret = _add_step_bias(ret, step_bias)
 
     if self.config.activation is not None:
       ret = self.config.activation(ret)
@@ -758,7 +771,9 @@ class MaskedDenseV2(types.SequenceLayer):
   class Config(types.SequenceLayerConfig):
     """Config for MaskedDenseV2."""
 
+    # The number of output features for the masked dense layer.
     features: int
+    # The number of valid timesteps for the MaskedDenseV2 layer.
     num_steps: int
     # Whether to use a bias.
     use_bias: bool = True
@@ -822,11 +837,10 @@ class MaskedDenseV2(types.SequenceLayer):
   ) -> types.Shape:
     del constants
     input_shape = tuple(input_shape)
-    # TODO(b/563517607): Support rank > 3 inputs.
-    if len(input_shape) != 1 or input_shape[0] <= 0:
+    if not input_shape or any(d <= 0 for d in input_shape):
       raise ValueError(
-          'MaskedDenseV2 requires rank 3 input with positive channels.'
-          f' Got: {input_shape=}'
+          'MaskedDenseV2 requires at least rank 3 input with positive'
+          f' channels. Got: {input_shape=}'
       )
     return input_shape[:-1] + (self.config.features,)
 
@@ -839,14 +853,11 @@ class MaskedDenseV2(types.SequenceLayer):
       constants: types.Constants | None = None,
   ) -> types.State:
     del training, constants
-    # TODO(b/563517607): Support rank > 3 inputs.
-    if len(input_spec.shape) != 1 or input_spec.shape[0] <= 0:
+    if not input_spec.shape or any(d <= 0 for d in input_spec.shape):
       raise ValueError(
-          'MaskedDenseV2 requires rank 3 input with positive channels.'
-          f' Got: {input_spec=}'
+          'MaskedDenseV2 requires at least rank 3 input with positive'
+          f' channels. Got: {input_spec=}'
       )
-
-    input_dim = input_spec.shape[0]
 
     # When executing step-by-step, we need a buffer for tracking past inputs.
     # TODO(b/338656992): Support continuous batching by removing the unbatched
@@ -854,7 +865,7 @@ class MaskedDenseV2(types.SequenceLayer):
     t0 = jnp.array(0, dtype=jnp.int32)
     input_buffer = types.MaskedSequence(
         jnp.zeros(
-            (batch_size, self.config.num_steps, input_dim),
+            (batch_size, self.config.num_steps, *input_spec.shape),
             dtype=input_spec.dtype,
         ),
         jnp.zeros((batch_size, self.config.num_steps), dtype=types.MASK_DTYPE),
@@ -924,15 +935,15 @@ class MaskedDenseV2(types.SequenceLayer):
 
     if time_delta == 0:
       ret = jnp.zeros(
-          (x.shape[0], 0, self.config.features),
+          (x.shape[0], 0, *x.shape[2:-1], self.config.features),
           dtype=self.get_output_dtype(x.dtype),
       )
     else:
       outputs = []
       for t in range(time_delta):
-        x_slice = inputs[:, : t + 1, :]
+        x_slice = inputs[:, : t + 1]
         y_t = jnp.einsum(
-            'bti,tio->bo',
+            'bt...i,tio->b...o',
             x_slice,
             kernels[t],
             precision=self.config.precision,
@@ -959,7 +970,7 @@ class MaskedDenseV2(types.SequenceLayer):
       training: bool,
       constants: types.Constants | None = None,
   ) -> tuple[types.Sequence, types.State]:
-    """Steps forward, input shape: [..., block_size, num_groups]."""
+    """Steps forward, input shape: [batch, block_size, ..., features]."""
     del training, constants
 
     num_steps = self.config.num_steps
@@ -991,9 +1002,9 @@ class MaskedDenseV2(types.SequenceLayer):
       # without materializing a padded 4D tensor.
       def make_branch(t: int):
         def branch_fn(buf: jax.Array) -> jax.Array:
-          x_slice = buf[:, : t + 1, :]
+          x_slice = buf[:, : t + 1]
           y_t = jnp.einsum(
-              'bti,tio->bo',
+              'bt...i,tio->b...o',
               x_slice,
               kernels[t],
               precision=self.config.precision,
@@ -1024,7 +1035,7 @@ class MaskedDenseV2(types.SequenceLayer):
       )
 
       ret = jnp.einsum(
-          'BTI,TtIO->BtO',
+          'BT...I,TtIO->Bt...O',
           step_input,
           step_kernel,
           precision=self.config.precision,
@@ -1033,7 +1044,7 @@ class MaskedDenseV2(types.SequenceLayer):
         step_bias = jax.lax.dynamic_slice_in_dim(
             bias, start_time, time_delta, axis=0
         )
-        ret = utils.bias_add(ret, step_bias)
+        ret = _add_step_bias(ret, step_bias)
 
     if self.config.activation is not None:
       ret = self.config.activation(ret)

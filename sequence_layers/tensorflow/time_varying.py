@@ -171,11 +171,17 @@ class SequenceDense(types.SequenceLayer):
     if self._built:
       return
     with self.name_scope:
-      # TODO(ebattenberg): Support additional channel dims like standard Dense
-      # layer.
-      if x.values.shape.rank != 3:
-        raise ValueError('SequenceDense requires rank 3 input.')
-      input_dim = x.values.shape[2]
+      if x.values.shape.rank is None or x.values.shape.rank < 3:
+        raise ValueError(
+            'SequenceDense requires at least rank 3 input. Got:'
+            f' {x.values.shape}'
+        )
+      input_dim = x.values.shape[-1]
+      if input_dim is None:
+        raise ValueError(
+            'SequenceDense requires known input feature dimension. Got:'
+            f' {x.values.shape}'
+        )
       kernel_shape = [self._num_steps, input_dim, self._units]
       self._kernel = tf.Variable(
           lambda: self._kernel_initializer(kernel_shape),
@@ -194,13 +200,21 @@ class SequenceDense(types.SequenceLayer):
       constants: types.Constants | None = None,
   ) -> tf.TensorShape:
     del constants
+    if input_shape.rank == 0:
+      raise ValueError(
+          f'SequenceDense requires at least rank 3 input. Got: {input_shape}'
+      )
     input_shape.with_rank_at_least(1)
     return input_shape[:-1].concatenate(self._units)
 
   def get_initial_state(
       self, x: types.Sequence, constants: types.Constants | None = None
   ) -> types.State:
-    del x, constants
+    del constants
+    if x.values.shape.rank is None or x.values.shape.rank < 3:
+      raise ValueError(
+          f'SequenceDense requires at least rank 3 input. Got: {x.values.shape}'
+      )
     return tf.zeros(shape=(), dtype=tf.int32)
 
   @tf.Module.with_name_scope
@@ -211,8 +225,12 @@ class SequenceDense(types.SequenceLayer):
       training: bool,
       constants: types.Constants | None = None,
   ) -> tuple[types.Sequence, types.State]:
-    """Steps forward, input shape: [..., block_size, num_groups]."""
+    """Steps forward, input shape: [batch, block_size, ..., features]."""
     del training, constants
+    if x.values.shape.rank is None or x.values.shape.rank < 3:
+      raise ValueError(
+          f'SequenceDense requires at least rank 3 input. Got: {x.values.shape}'
+      )
     self._build(x)
 
     start_time = state
@@ -224,12 +242,23 @@ class SequenceDense(types.SequenceLayer):
         # self._units is required to prevent loss of channel dim shape.
         self._kernel, [start_time, 0, 0], [time_delta, -1, self._units]
     )
-    net = tf.einsum('BTI,TIO->BTO', x.values, step_kernel)
+    extra_dims = ''.join(
+        chr(ord('a') + i) for i in range(x.values.shape.rank - 3)
+    )
+    net = tf.einsum(
+        f'BT{extra_dims}I,TIO->BT{extra_dims}O', x.values, step_kernel
+    )
     if self._use_bias:
       # Slice [T, O] bias to be used with current timesteps.
       step_bias = tf.slice(
           self._bias, [start_time, 0], [time_delta, self._units]
       )
+      bias_shape = (
+          [1, time_delta] + [1] * (x.values.shape.rank - 3) + [self._units]
+      )
+      if isinstance(time_delta, tf.Tensor):
+        bias_shape = tf.stack(bias_shape)
+      step_bias = tf.reshape(step_bias, bias_shape)
       net += step_bias
     net = self._activation_fn(net)
     y = types.Sequence(values=net, mask=x.mask).mask_invalid()
@@ -305,19 +334,25 @@ class MaskedDense(types.SequenceLayer):
     if self._built:
       return
     with self.name_scope:
-      # TODO(ebattenberg): Support additional channel dims like standard Dense.
-      if x.values.shape.rank != 3:
-        raise ValueError('MaskedDense requires rank 3 input.')
-      self._input_dim = x.values.shape[2]
+      if x.values.shape.rank is None or x.values.shape.rank < 3:
+        raise ValueError(
+            f'MaskedDense requires at least rank 3 input. Got: {x.values.shape}'
+        )
+      self._input_dim = x.values.shape[-1]
+      if self._input_dim is None:
+        raise ValueError(
+            'MaskedDense requires known input feature dimension. Got:'
+            f' {x.values.shape}'
+        )
       num_steps = self._num_steps
 
       # TODO(ebattenberg): Consider ways to eliminate unused (masked off)
       # weights (e.g., construct a masked kernel Tensor from smaller
       # sub-variables.)
 
-      # Construct a [T, T', I, O] kernel tensor to project [B, T, I] input to
-      # [B, T', O] output, where T represents the input time dimension and T'
-      # represents the output time dimension, and T = T' = num_steps.
+      # Construct a [T, T', I, O] kernel tensor to project [B, T, ..., I] input
+      # to [B, T', ..., O] output, where T represents the input time dimension
+      # and T' represents the output time dimension, and T = T' = num_steps.
       kernel_shape = [num_steps, num_steps, self._input_dim, self._units]
       # Note that the mask is applied to the initializer and as a constraint to
       # keep the masked values from drifting due to things like weight decay.
@@ -327,7 +362,7 @@ class MaskedDense(types.SequenceLayer):
           name='kernel',
       )
       if self._use_bias:
-        # Bias is applied to [B, T', O] kernel output.
+        # Bias is applied to [B, T', ..., O] kernel output.
         self._bias = tf.Variable(
             lambda: self._bias_initializer([num_steps, self._units]),
             name='bias',
@@ -340,6 +375,10 @@ class MaskedDense(types.SequenceLayer):
       constants: types.Constants | None = None,
   ) -> tf.TensorShape:
     del constants
+    if input_shape.rank == 0:
+      raise ValueError(
+          f'MaskedDense requires at least rank 3 input. Got: {input_shape}'
+      )
     input_shape.with_rank_at_least(1)
     return input_shape[:-1].concatenate(self._units)
 
@@ -349,12 +388,19 @@ class MaskedDense(types.SequenceLayer):
     del constants
     self._build(x)
 
-    batch_size = utils.smart_dimension_size(x.values, 0)
+    dims = list(
+        utils.smart_dimension_size(x.values, range(x.values.shape.rank))
+    )
+    batch_size = dims[0]
+    channel_dims = dims[2:]
+    buf_shape = [batch_size, self._num_steps] + channel_dims
+    if any(isinstance(d, tf.Tensor) for d in buf_shape):
+      buf_shape = tf.stack(buf_shape)
     # When executing step-by-step, we need a buffer for tracking past inputs.
     t0 = tf.zeros(shape=(), dtype=tf.int32)
     input_buffer = types.Sequence(
         tf.zeros(
-            (batch_size, self._num_steps, self._input_dim),
+            buf_shape,
             dtype=x.values.dtype,
         ),
         tf.zeros((batch_size, self._num_steps), dtype=x.mask.dtype),
@@ -369,8 +415,12 @@ class MaskedDense(types.SequenceLayer):
       training: bool,
       constants: types.Constants | None = None,
   ) -> tuple[types.Sequence, types.State]:
-    """Steps forward, input shape: [..., block_size, num_groups]."""
+    """Steps forward, input shape: [batch, block_size, ..., features]."""
     del training, constants
+    if x.values.shape.rank is None or x.values.shape.rank < 3:
+      raise ValueError(
+          f'MaskedDense requires at least rank 3 input. Got: {x.values.shape}'
+      )
     self._build(x)
 
     start_time, input_buffer = state
@@ -404,12 +454,25 @@ class MaskedDense(types.SequenceLayer):
     # regions are zero as well (so we don't pollute the gradient statistics).
     masked_step_kernel = step_mask * step_kernel
 
-    net = tf.einsum('BTI,TtIO->BtO', step_input, masked_step_kernel)
+    extra_dims = ''.join(
+        chr(ord('a') + i) for i in range(x.values.shape.rank - 3)
+    )
+    net = tf.einsum(
+        f'BT{extra_dims}I,TtIO->Bt{extra_dims}O',
+        step_input,
+        masked_step_kernel,
+    )
     if self._use_bias:
-      # Bias is [T', O].  Slice for current output timesteps.
+      # Bias is [T', O]. Slice for current output timesteps.
       step_bias = tf.slice(
           self._bias, [start_time, 0], [time_delta, self._units]
       )
+      bias_shape = (
+          [1, time_delta] + [1] * (x.values.shape.rank - 3) + [self._units]
+      )
+      if isinstance(time_delta, tf.Tensor):
+        bias_shape = tf.stack(bias_shape)
+      step_bias = tf.reshape(step_bias, bias_shape)
       net += step_bias
     net = self._activation_fn(net)
     y = types.Sequence(values=net, mask=x.mask).mask_invalid()

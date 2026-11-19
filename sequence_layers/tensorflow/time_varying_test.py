@@ -90,13 +90,14 @@ class SequenceEmbeddingTest(
         self.assertEqual(variable.dtype, utils.variable_dtype())
 
 
-class SequenceDenseTest(test_util.SequenceLayerTest):
+class SequenceDenseTest(test_util.SequenceLayerTest, parameterized.TestCase):
 
-  def test_sequence_dense(self):
+  @parameterized.parameters(((4,),), ((3, 4),), ((2, 3, 4),))
+  def test_sequence_dense(self, channel_shape):
     batch_size = 2
     num_steps = 3
-    input_dim, output_dim = 4, 5
-    x = self.random_sequence(batch_size, num_steps, input_dim)
+    output_dim = 5
+    x = self.random_sequence(batch_size, num_steps, *channel_shape)
     l = sl.SequenceDense(units=output_dim, num_steps=num_steps)
     y_layer = l.layer(x, training=False)
     state = l.get_initial_state(x)
@@ -104,19 +105,21 @@ class SequenceDenseTest(test_util.SequenceLayerTest):
       y_step, state = l.step(x[:, t:t + 1], state, training=False)
       self.assertSequencesClose(y_step, y_layer[:, t:t + 1])
 
-  def test_sequence_dense_contract(self):
+  @parameterized.parameters(((5,),), ((3, 5),))
+  def test_sequence_dense_contract(self, channel_shape):
     batch_size = 2
     # We need to support more steps than the input time dim because
     # verify_contract() pads the input in various ways.
     input_time, num_steps = 4, 7
-    input_dim, output_dim = 5, 6
-    x = self.random_sequence(batch_size, input_time, input_dim)
+    output_dim = 6
+    x = self.random_sequence(batch_size, input_time, *channel_shape)
     with tf.name_scope('test'):
       l = sl.SequenceDense(units=output_dim, num_steps=num_steps)
     self.assertEqual(l.block_size, 1)
     self.assertEqual(l.output_ratio, 1)
     self.assertEqual(
-        l.get_output_shape_for_sequence(x), tf.TensorShape(output_dim)
+        l.get_output_shape_for_sequence(x),
+        tf.TensorShape((*channel_shape[:-1], output_dim)),
     )
     self.verify_contract(l, x, training=False)
 
@@ -127,23 +130,34 @@ class SequenceDenseTest(test_util.SequenceLayerTest):
         [v.name for v in l.variables],
         ['test/sequence_dense/kernel:0', 'test/sequence_dense/bias:0'],
     )
-    self.verify_tflite_step(l, x)
+    if len(channel_shape) == 1:
+      self.verify_tflite_step(l, x)
+
+  def test_rank2_rejected(self):
+    l = sl.SequenceDense(units=5, num_steps=3)
+    x_rank2 = self.random_sequence(2, 3)
+    with self.assertRaises(ValueError):
+      l.get_output_shape(tf.TensorShape(()))
+    with self.assertRaises(ValueError):
+      l.get_initial_state(x_rank2)
+    with self.assertRaises(ValueError):
+      l.layer(x_rank2, training=False)
 
 
-class MaskedDenseTest(test_util.SequenceLayerTest):
+class MaskedDenseTest(test_util.SequenceLayerTest, parameterized.TestCase):
 
-  def test_masked_dense(self):
+  @parameterized.parameters(((4,),), ((3, 4),), ((2, 3, 4),))
+  def test_masked_dense(self, channel_shape):
     batch_size = 2
     num_steps = 8
-    input_dim, output_dim = 4, 5
-    input_shape = [batch_size, num_steps, input_dim]
+    output_dim = 5
+    input_shape = [batch_size, num_steps, *channel_shape]
     x = self.random_sequence(*input_shape, random_lengths=False)
     l = sl.MaskedDense(units=output_dim, num_steps=num_steps)
     y_layer = l.layer(x, training=False)
     state = l.get_initial_state(x)
     # Verify that step is equivalent to layer for fixed length sequences.
     for t in range(num_steps):
-      print(t)
       y_step, state = l.step(x[:, t:t + 1], state, training=False)
       self.assertSequencesClose(y_step, y_layer[:, t:t + 1])
 
@@ -187,19 +201,21 @@ class MaskedDenseTest(test_util.SequenceLayerTest):
             for tx in range(num_steps):  # x[bx!=by, tx]
               self.assertFalse(connected[by, ty, bx, tx])
 
-  def test_masked_dense_contract(self):
+  @parameterized.parameters(((5,),), ((3, 5),))
+  def test_masked_dense_contract(self, channel_shape):
     batch_size = 2
     # We need to support more steps than the input time dim because
     # verify_contract() pads the input in various ways.
     input_time, num_steps = 4, 7
-    input_dim, output_dim = 5, 6
-    x = self.random_sequence(batch_size, input_time, input_dim)
+    output_dim = 6
+    x = self.random_sequence(batch_size, input_time, *channel_shape)
     with tf.name_scope('test'):
       l = sl.MaskedDense(units=output_dim, num_steps=num_steps)
     self.assertEqual(l.block_size, 1)
     self.assertEqual(l.output_ratio, 1)
     self.assertEqual(
-        l.get_output_shape_for_sequence(x), tf.TensorShape(output_dim)
+        l.get_output_shape_for_sequence(x),
+        tf.TensorShape((*channel_shape[:-1], output_dim)),
     )
     # pad_nan=False because the nans can pass through the causality mask.
     self.verify_contract(l, x, training=False, pad_nan=False)
@@ -213,6 +229,16 @@ class MaskedDenseTest(test_util.SequenceLayerTest):
     )
     # The tf.roll() used in the step method isn't currently supported by TFLite.
     # self.verify_tflite_step(l, x)
+
+  def test_rank2_rejected(self):
+    l = sl.MaskedDense(units=5, num_steps=3)
+    x_rank2 = self.random_sequence(2, 3)
+    with self.assertRaises(ValueError):
+      l.get_output_shape(tf.TensorShape(()))
+    with self.assertRaises(ValueError):
+      l.get_initial_state(x_rank2)
+    with self.assertRaises(ValueError):
+      l.layer(x_rank2, training=False)
 
 
 if __name__ == '__main__':
