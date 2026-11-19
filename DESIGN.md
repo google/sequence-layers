@@ -102,8 +102,9 @@ timesteps affecting each output timestep. Key details:
 
 *   For layers with `output_ratio != 1`, the receptive field is relative to
     `t_i = t_o // output_ratio`.
-*   `receptive_field_per_step` tracks step-specific receptive fields (used by
-    combinators like `Serial` for precise composition).
+*   Layers implement `receptive_field_per_step` (`{step: (start, end)}`, steps
+    `0..n-1`); the base class derives `receptive_field` as the union, and
+    `Serial` composes step receptive fields directly.
 *   Special cases: infinite receptive fields (e.g., LSTM → `(-inf, 0)`), `None`
     for timesteps with no receptive field (e.g., transposed convolution holes).
 
@@ -128,6 +129,8 @@ verified via the `verify_contract` test utility:
 4.  **Masked Inputs/Outputs:** Layers must NOT assume input `values` are masked.
     If a layer's computation requires masked inputs (e.g., it mixes information
     across timesteps), it must call `mask_invalid()` on the input before use.
+
+These properties also hold for all-invalid and zero-length (`T == 0`) inputs.
 
 The `verify_contract` test helper method checks: layer-step output equivalence,
 gradient equivalence (parameters and inputs), consistency with metadata
@@ -157,7 +160,7 @@ this via two properties:
 ## 6. Combinators
 
 Layers are composed into larger architectures using backend-agnostic
-combinators:
+combinators, for example:
 
 *   **`Serial`:** Executes a list of layers sequentially. Automatically handles
     the nesting and plumbing of sub-layer states into a single aggregate state.
@@ -167,9 +170,7 @@ combinators:
 *   **`Repeat`:** Repeats a layer `N` times, using control flow primitives like
     `scan` to minimize compilation time.
 *   **`Blockwise`:** Overrides `block_size` to a multiple of the child layer's
-    `block_size` (`jax.Blockwise` is a pure metadata wrapper that delegates
-    `layer` and `step` directly to the child layer, whereas
-    `tensorflow.Blockwise` executes `layer` in blocks via `step`).
+    `block_size`, delegating `layer` and `step` directly to the child layer.
 
 --------------------------------------------------------------------------------
 
@@ -194,63 +195,73 @@ enforce equivalence in interfaces and behaviors.
 
 1.  **Interface equivalence via protocols.** Shared abstract classes and
     [protocols](https://typing.python.org/en/latest/spec/glossary.html#term-structural)
-    in `specs/*.py` define standardized layer names, Config classes, methods,
-    and signatures. All backends inherit from these. Config fields that are
-    semantically identical across backends (e.g., `kernel_size`, `axis`,
-    `filters`) must be declared in the spec Config, even if backends narrow the
-    type.
+    in `specs/_src/*.py` define standardized layer names, `Config` classes,
+    methods, and type-preserving signatures. All backends inherit from these.
+    Layers infer input feature shapes from upstream output specs, so `Config`
+    classes omit input sizes.
 2.  **Behavior equivalence via shared tests.** Backend-agnostic test cases in
-    `specs/*_behaviors.py` verify that implementations produce equivalent
-    results (e.g., step-layer equivalence, expected outputs). All backend test
-    files must inherit from the corresponding behaviors file; backend-specific
-    extensions are added on top. The `verify_contract` utility is the primary
-    tool for verifying the
+    behavior files (`specs/**/*_behaviors.py`) verify that implementations
+    produce equivalent results (e.g., step-layer equivalence, expected outputs).
+    Each backend's tests for a ported module inherit from that module's
+    behaviors file. The `verify_contract` utility is the primary tool for
+    verifying the
     [SequenceLayer Contract (§4)](#4-the-sequencelayer-contract-critical).
 3.  **Implementation sharing via pure functions.** Where frameworks share a
-    NumPy-compatible API, backend-generic pure functions (e.g.,
-    `compute_flash_attention`) can be shared, as long as direct inspectability
-    of high-level layer semantics is preserved.
-
-**Model conversion** across backends is a future goal: given interface,
-behavior, and parameter equivalence, cross-platform weight transfer should be
-possible.
+    NumPy-compatible API, backend-generic pure functions can be shared, as long
+    as direct inspectability of high-level layer semantics is preserved.
 
 ### Package Structure
 
-SequenceLayers supports multiple frameworks (JAX, MLX) via a three-tier package
+SequenceLayers supports multiple frameworks (JAX, MLX) via a three-package
 structure:
 
 ```
 specs/          ← Backend-agnostic protocols, contracts, and shared behaviors
-  types.py           Protocols for Sequence, SequenceLayer, Config, etc.
-  types_behaviors.py Behavioral tests (step-layer equiv, etc.)
-  backend.py         Protocol for backend-specific ops (xp, nn)
-  test_utils.py      Shared test infrastructure
+  _src/<m>{,_behaviors}.py  Layer/Config specs, ModuleSpec, contract tests
+  backend.py, initializers.py, test_utils.py
+                            Public submodule specs
 
-jax/            ← JAX-native implementations (the production backend)
-  types.py           Inherits from specs, implements via Flax
-  backend.py         JAX backend: xp=jnp, nn=jax.nn
-  test_utils.py      JAX-specific test setup
+jax/            ← JAX-native implementations (the Flax reference backend)
+  __init__.py               Flat sl.<Symbol> exports + public submodules
+  _src/<m>{,_test}.py       Private implementation modules (some existing JAX
+                            modules still live at jax/<m>.py)
+  backend.py, typing.py, initializers.py, test_utils.py, ...
+                            Public submodules, used by module name
 
 mlx/            ← MLX-native implementations
-  types.py           Inherits from specs, implements via mlx.nn
-  backend.py         MLX backend: xp=mx, nn=mlx.nn
-  test_utils.py      MLX-specific test setup
+  __init__.py               Flat sl.<Symbol> exports + public submodules
+  _src/<m>{,_test}.py       Private implementation modules
+  backend.py, typing.py, initializers.py, test_utils.py, ...
+                            Public submodules, used by module name
 ```
+
+Flat-exported modules live in private `_src/` packages (`<backend>/_src/<m>.py`,
+`specs/_src/<m>{,_behaviors}.py`) and `<backend>/__init__.py` re-exports their
+`__all__` as `sl.<Symbol>` (some existing JAX modules still live at
+`jax/<m>.py`); modules imported by name (`backend`, `typing`, `initializers`,
+`test_utils`) stay as public submodules at `<backend>/<module>.py`.
 
 **Key principles:**
 
-*   **`specs/` is purely declarative.** It defines *what* backends must do
-    (protocols, type constraints), not *how*. Default implementations belong in
-    the backend-specific files.
-*   **Tests are shared via mandatory inheritance.** `specs/*_behaviors.py`
-    defines backend-agnostic test cases. Every backend test file must inherit
-    from the corresponding behaviors file. A module is not considered fully
-    ported until all backends inherit from the shared behaviors.
-*   **Direct inspectability is preserved.** Users of `jax/types.py` see full
-    implementations and docstrings without needing to read `specs/`.
-*   **`ModuleSpec` completeness.** Every public class in a `specs/<module>.py`
-    file must have an entry in that module's `ModuleSpec` protocol. `__all__`
-    should be derived from `ModuleSpec` to keep exports aligned.
+*   **`specs/` is purely declarative.** Defines *what* backends must do
+    (protocols, type constraints), not *how*; default implementations belong in
+    backend files.
+*   **Construction & immutable configs.** Layers are constructed via
+    `config.make()` or `Layer(config)`, and every concrete `Config` is a
+    `@dataclasses.dataclass(frozen=True)`.
+*   **Shape inference & lazy allocation.** Layers infer input feature shapes
+    from upstream `get_output_spec` (no `in_features` in `Config`), and
+    `get_output_shape` / `get_output_dtype` / `get_output_spec` don't depend on
+    allocated parameters. Backends without eager parameter allocation (e.g.,
+    MLX) allocate input-shaped parameters lazily on the layer itself rather than
+    maintaining a separate wrapper class; on eager/stateful backends (e.g.,
+    MLX), parameters and submodules are stored as public attributes so parameter
+    discovery (`parameters()`, `load_weights`, `nn.quantize`) sees them.
+*   **Native backend types & external conversion.** Public backend APIs accept
+    and return only native framework types; constructors and `Config`s don't
+    check for or convert other backends' types. Cross-backend config, dtype, and
+    weight conversion lives outside backend packages, verified by layer and step
+    parity tests.
 
-See `AGENTS.md` for detailed development conventions.
+See `AGENTS.md` for concrete porting, `ModuleSpec`, testing, and toolchain
+conventions.

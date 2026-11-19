@@ -2,7 +2,7 @@
 
 This guide outlines the coding standards, structural conventions, and toolchain
 rules for developing `SequenceLayers`. These guidelines ensure consistent layer
-design, strict typing, and cross-backend compatibility (JAX, MLX, TF) across the
+design, strict typing, and cross-backend compatibility (JAX and MLX) across the
 codebase.
 
 > [!IMPORTANT] Read `DESIGN.md` (§7) for the architectural rationale behind
@@ -28,20 +28,21 @@ scenarios (or a **Full Port** combining them):
 
 1.  **Interface Extraction**: JAX and MLX implementations exist but don't
     inherit from a shared interface. Find shared config fields, layer classes,
-    methods, and arguments. Codify the shared interface in `specs/*.py`. Both
-    backends should inherit from the spec class (in appropriate MRO order; see
-    rule 4), provided it does not break JAX backward compatibility.
+    methods, and arguments. Codify the shared interface in `specs/_src/<m>.py`.
+    Both backends should inherit from the spec class (in appropriate MRO order;
+    see rule 4), provided it does not break JAX backward compatibility.
 2.  **Test Unification**: JAX and MLX implementations exist but don't share
-    tests. Given the unified interface in `specs/*.py`, refactor shared test
-    logic into `specs/*_behaviors.py`. *Prefer JAX tests as the basis when they
-    cover equivalent features.*
-3.  **Full Port / Feature Porting**: A JAX-only layer needs an MLX port. **Start
-    by abstracting the tests** (TDD): codify the interface in `specs/*.py` and
-    tests in `specs/*_behaviors.py` (preferring JAX tests as basis), then create
-    or update `mlx/*(_test).py`.
+    tests. Given the unified interface in `specs/_src/<m>.py`, refactor shared
+    test logic into `specs/_src/<m>_behaviors.py`. *Prefer JAX tests as the
+    basis when they cover equivalent features.*
+3.  **Full Port / Feature Porting**: A JAX-only layer needs a port to another
+    backend (e.g., MLX). **Start by abstracting the tests** (TDD): codify the
+    interface in `specs/_src/<m>.py` and tests in `specs/_src/<m>_behaviors.py`
+    (preferring JAX tests as basis), then create or update
+    `<backend>/_src/<m>{,_test}.py` (e.g., `mlx/_src/<m>{,_test}.py`).
 4.  **Backend-specific supersets**: When a backend implements extra features
-    beyond the shared spec, common functionality goes in `specs/*_behaviors.py`,
-    while backend-specific extensions stay in `<backend>/*_test.py`. Consider
+    beyond the shared spec, common functionality goes in the behaviors file,
+    while backend-specific extensions stay in that backend's test file. Consider
     whether extended features could be generalized into the shared spec.
 
 --------------------------------------------------------------------------------
@@ -61,6 +62,11 @@ scenarios (or a **Full Port** combining them):
     implement the abstract member on the mock class instead of adding a body to
     `specs/`.
 
+    Exception: where tests instantiate a spec base class, a method may be a
+    concrete stub that raises `NotImplementedError` (e.g.,
+    `SequenceLayerConfig.make` in `specs/_src/types.py`), while the backend
+    version stays `@abc.abstractmethod`.
+
     `specs/test_utils.py` may contain concrete code of these kinds:
 
     -   Module-level utilities in `ModuleSpec` that `<backend>/test_utils.py`
@@ -75,78 +81,87 @@ scenarios (or a **Full Port** combining them):
 
     Trivial pass-throughs, e.g. a `make_layer` that only calls `config.make()`,
     don't qualify; call the backend directly.
-2.  **Generics and specialization**: Spec classes (layers and Configs) are
-    generic (e.g., over `DTypeT`, `SequenceT`). Backends specialize with
-    concrete types.
+2.  **Generics and typing**: Spec layer classes are generic (e.g., over
+    `SequenceT` and `ShapeDTypeT`); backends specialize them with concrete
+    types. `{jax,mlx}/typing.py` share one annotation vocabulary, ports keep
+    JAX's `jt.*` annotations, and backend `_src/types.py` modules alias spec
+    types they reuse unchanged (e.g., `PaddingMode = spec.PaddingMode`).
 3.  **Rigid signatures / LSP**: Match spec parameter names and signatures
-    exactly. No `**kwargs`. Include all protocol parameters (e.g., `training:
-    bool`) even if unused by a particular backend — this maintains Liskov
-    Substitution Principle compliance.
+    exactly, preserving `ParamSpec` / `**P` annotations. No `**kwargs`. Include
+    all protocol parameters (e.g., `training: bool`) even if unused by a
+    particular backend — this maintains Liskov Substitution Principle
+    compliance.
 4.  **MRO**: The abstract spec class should be the last one inherited. Example:
-    `class StatelessEmitting(Emitting, spec.StatelessEmitting)`
-5.  **Circular import prevention**: When submodules import root-level aliases
-    from `__init__.py`, ensure all root-level alias imports are placed at the
-    **top** of `__init__.py`, before importing any submodule classes.
-6.  **Decoupled instantiation**: Use `Layer.from_config(config)` factory methods
-    on the framework-specific class, not `Config.make(backend=...)`. Spec
-    configs remain abstract. Every concrete `Config` is declared as a
-    `@dataclasses.dataclass(frozen=True)` (`copy` relies on it; enforced by
-    `ModuleSpecTest.test_configs_are_frozen_dataclasses`).
-7.  **Deferred initialization for stateless backends**: Backends without eager
-    parameter allocation (e.g., MLX) should use lazy submodule creation within
-    `_ensure_initialized` rather than maintaining a separate wrapper class. The
-    public class accepts a `Config` and lazily creates its internal submodules
-    on the first call to `layer()`.
-8.  **Config specs nested**: In `specs/` files, `Config` classes are nested
+    `class StatelessEmitting(Emitting, spec.StatelessEmitting)` (except
+    `abc.ABC` on intermediate abstract bases; see Toolchain rule 6).
+5.  **Construction & lazy allocation**: See `DESIGN.md` (§7) for `config.make()`
+    / `Layer(config)`, frozen `Config` dataclasses (checked by
+    `ModuleSpecTest.test_configs_are_frozen_dataclasses`), and lazy parameter
+    allocation.
+6.  **Config specs nested**: In `specs/` files, `Config` classes are nested
     within the layer classes they configure, paralleling the structure in
     backend implementations.
-9.  **Config field completeness**: Config fields that are semantically identical
+7.  **Config field completeness**: Config fields that are semantically identical
     across backends must be declared in the spec Config. Use the broadest common
     type (e.g., `int` if both JAX and MLX use `int`). Fields that are
     backend-specific (e.g., `kernel_sharding`, `rng_collection`) stay only in
     the backend Config.
-10. **Field name compatibility**: Spec field names must match the existing JAX
+8.  **Field name compatibility**: Spec field names must match the existing JAX
     field name for backward compatibility. If a rename is justified, document
     the reason in the spec docstring and provide a backward-compatible alias in
     JAX.
-11. **Inline per-field comments (no `Attributes:` blocks)**: Document fields on
+9.  **Inline per-field comments (no `Attributes:` blocks)**: Document fields on
     dataclasses, `Config` classes, and `PyTreeNode` / struct classes using
     detailed inline `#` comments placed directly above each field (as in
-    `Dense.Config`), rather than listing fields in an `Attributes:` section of
-    the class docstring.
-12. **Spell out `config` (never `cfg`)**: Always spell out `config` in
+    `jax/dense.py`'s `Dense.Config`), rather than listing fields in an
+    `Attributes:` section of the class docstring.
+10. **Spell out `config` (never `cfg`)**: Always spell out `config` in
     identifier and parameter names (e.g., `config`, `router_config`,
     `expert_config`) rather than abbreviating as `cfg`.
+11. **Internal helpers**: See `DESIGN.md` (§7) for the `_src/` vs.
+    public-submodule layout. Internal helpers omitted from `__all__` are
+    `_`-prefixed when file-local and unprefixed when shared across sibling
+    modules.
+12. **Follow JAX's structure**: Use JAX's layer names and module split unless
+    there is a reason to diverge (e.g., efficiency or a cleaner typed design),
+    and explain the divergence in the change description.
 
 ### Testing
 
-1.  **Behavior tests via inheritance**: `specs/*_behaviors.py` defines
-    backend-agnostic test cases. `<backend>/*_test.py` inherits from these.
+1.  **Behavior tests via inheritance**: Behavior files
+    (`specs/**/*_behaviors.py`) define backend-agnostic test cases, and backend
+    test files inherit from them.
     -   No `abc.ABC` in behavior test classes (they won't be discovered by
         pytest since files are named `*_behaviors.py`, not `*_test.py`).
     -   No cross-importing between behavior files. Prefer duplicating small
         helpers or using shared bases in non-behavior modules.
-    -   Inherit from `test_utils.SequenceLayerTest` (or similar shared base). In
-        `<backend>/*_test.py`, subclass `test_utils.SequenceLayerTest` first
-        (MRO convention).
-2.  **Backend-native syntax in tests**: In `<backend>/*_test.py`, use
+    -   Behavior classes inherit from `test_utils_spec.SequenceLayerTest` (or a
+        similar shared base). Backend test classes subclass the backend's
+        `test_utils.SequenceLayerTest` first (MRO convention). Shared tests
+        access the backend package under test via `self.sl` (e.g.,
+        `self.sl.<ClassName>`), provided by `SequenceLayerTest`.
+2.  **Backend-native syntax in tests**: In backend test files, use
     backend-specific types (`jnp`, `sl.Sequence`, etc.). Import the backend as
     `sl` (e.g., `import sequence_layers.mlx as sl`).
 3.  **Avoid `super()` in diamond test hierarchies**: When dealing with diamond
     inheritance (test base + backend-specific mock), `super()` calls can be
     brittle. Use explicit class delegation (e.g.,
-    `backend_sl.types.Stateless.step(self, ...)`).
+    `backend_sl.Stateless.step(self, ...)`).
 4.  **Capture `self.sl` before nested classes**: Capture `backend_sl = self.sl`
-    in the outer method before defining a local mock class (like `DummyLayer`)
-    to avoid scoping issues with static analysis tools.
-5.  **Reach backend ops via `self.xp` and `self.nn`**: Shared behavior tests
-    (`specs/*_behaviors.py`) must not import backend libraries directly.
+    before a nested mock class whenever methods inside that class need the
+    backend package, since the inner method's `self` shadows the test's `self`.
+5.  **Reach backend ops via `self.xp` and `self.nn`**: Behavior files must not
+    import backend libraries directly.
     -   Use `self.xp` for array/dtype ops and `self.nn` for activations. Each
-        backend's `SequenceLayerTest` wires these to the normalized
-        `<backend>.backend.xp` / `.nn` wrappers (rather than raw `jnp`, `mx`,
-        `flax.linen`, or `mlx.nn`, whose APIs differ, e.g. `swish` vs. `silu`).
-        If a test needs an op or dtype the `specs/backend.py` protocol lacks,
-        add it to the protocol and both wrappers.
+        backend's `SequenceLayerTest` wires these to the name-normalized
+        `<backend>.backend.xp` / `.nn` wrappers, since raw `jnp`, `mx`,
+        `flax.linen`, and `mlx.nn` APIs differ (e.g. `swish` vs. `silu`). If a
+        test needs an op or dtype the `specs/backend.py` protocol lacks, add it
+        to the protocol and both wrappers.
+    -   The `nn` wrappers give consistent names but keep each framework's native
+        behavior (e.g., `gelu` approximates in JAX and is exact in MLX). For
+        defined semantics, use layer configs such as
+        `Gelu.Config(approximate=...)`.
     -   In `@parameterized` decorators (evaluated at class definition, before
         `self` exists), use `test_utils_spec.standard_dtype_configs(...)` or
         pass accessor lambdas such as `('float16', lambda xp: xp.float16)` or
@@ -157,71 +172,75 @@ scenarios (or a **Full Port** combining them):
     class should call `self.verify_contract(l, x, training=False)` to verify the
     SequenceLayer Contract (layer-step equivalence, padding invariance, batching
     invariance).
-7.  **`test_utils.main()` entry point**: `<backend>/*_test.py` files end with
-    `if __name__ == '__main__': test_utils.main()`, not `absltest.main()`, so
-    every backend test runs through the backend's own test setup.
+7.  **`test_utils.main()` entry point**: Backend test files end with
+    `if __name__ == '__main__': test_utils.main()`, so the test runner is named
+    in one place and can be changed there.
+8.  **Expected values and negative controls**: In new shared tests, check
+    against precomputed expected values or an independent reference (e.g.,
+    NumPy, or comparing JAX and MLX outputs), rather than calling `self.nn.<fn>`
+    or re-deriving the layer's formula. Check that each new assertion fails on a
+    known-wrong answer. Keep existing goldens in `jax/*_test.py` as they are.
+9.  **`ModuleSpecTest`**: Each `<m>_behaviors.py` next to a spec module
+    `<m>.py` defines `class ModuleSpecTest(test_utils_spec.ModuleSpecTest)`
+    checking `self.sl` against `<m>_spec.ModuleSpec`.
 
 ### ModuleSpec
 
 1.  **Collocation**: Define `ModuleSpec` protocols in the specific spec module
-    they describe (e.g., `specs/simple.py`, `specs/types.py`), not in
+    they describe (e.g., `specs/_src/simple.py`, `specs/_src/types.py`), not in
     `specs/__init__.py`.
-2.  **`__all__` from `ModuleSpec.__dict__`**: Files defining `ModuleSpec` should
-    derive `__all__` dynamically to keep exports aligned with the protocol.
+2.  **`__all__` from `ModuleSpec`**: Each spec module derives `__all__` from
+    `ModuleSpec` properties and adds `'ModuleSpec'`.
 3.  **Protocol alignment**: Keep protocols aligned with usage in shared tests.
     When exposing new modules or utilities via backend implementations, update
     the relevant `ModuleSpec`.
 4.  **Completeness**: Every public spec class or function in a `specs/` module
     must have an entry in `ModuleSpec`, except shared test bases in
-    `specs/test_utils.py` that only `specs/*_behaviors.py` subclass (e.g.,
+    `specs/test_utils.py` that only behavior files subclass (e.g.,
     `ModuleSpecTest`). Helpers meant only to assist downstream backend
     implementations must be `_`-prefixed so they are unambiguously excluded from
     `ModuleSpec` and `__all__`. Group each kind under its own section banner. A
     missing entry for any other public symbol is a bug.
-5.  **Top-level entries track completed ports**: `specs.ModuleSpec` lists only
-    submodules that have a spec and an implementation in every backend. The CL
-    that ports a module (adding its spec and its last missing backend
-    implementation) also adds the module's entry.
+5.  **Top-level composition**: `specs.ModuleSpec` combines every ported module's
+    `ModuleSpec` (subclassing flat `_src/` protocols and declaring properties
+    for public submodules); add a module once every backend implements it.
 
 --------------------------------------------------------------------------------
 
 ## Toolchain Rules 🔧
 
-*Apply to files checked with pyrefly (currently `specs/` and new files).*
+*Apply to all Python files.*
 
 1.  **PEP 695 syntax**: Use `class Foo[T]:` instead of `TypeVar` +
     `Generic[...]`. Legacy files may use the older syntax.
 2.  **Pyrefly priority**: Pyrefly over Pylint for structural correctness and
-    type safety. Use `from typing import ...` (no `import typing`). Fix warnings
-    up-front; never add `# type: ignore` without justification. If proposing
-    disables, prefer disabling in Pylint over Pyrefly.
+    type safety. Prefer `from typing import ...` over `import typing` in new
+    code. Fix type errors at the source: checks reject added
+    `# pyrefly: ignore`, `# type: ignore`, and `# pytype: disable`/`skip-file`
+    comments (include a minimal repro in the description if a checker is wrong).
 3.  **`@override` mandatory**: Implementations of abstract methods in backends
     must be decorated with `@override` (from `typing`).
 4.  **Import naming**:
-    -   Import other modules of the same backend package without an alias (e.g.,
-        `from sequence_layers.jax import backend`). The only aliases are fixed
-        conventions: `sl` for the backend package, `spec` / `<module>_spec` for
-        `specs/` modules (below), and the usual third-party ones (`jnp`, `mx`,
-        `nn`).
-    -   In backend implementations (`jax/<module>.py`, `mlx/<module>.py`), if
-        the imported specification defines the exact current file's protocol,
-        always import as **`spec`** (e.g., `jax/dense.py` imports
-        `specs/dense.py as spec`). Secondary specifications must be aliased
-        using `<module>_spec` (e.g., `test_utils.py` imports `specs/types.py as
-        types_spec`).
+    -   Import sibling modules of the same backend package without an alias.
+        Fixed aliases are `sl` (backend package), `jt` (`<backend>.typing`),
+        `spec` / `<module>_spec` (`specs/` modules), and standard third-party
+        aliases (`jnp`, `mx`, `nn`).
+    -   Import a module's own spec or behaviors file as `spec`; alias other
+        `specs/` imports as `<module>_spec`.
 5.  **Lint disable policy**: Broad-scoped disables are only allowed for these
     cases:
-    -   `specs/*_behaviors.py`: `# pylint: disable=abstract-method` and `#
-        pyrefly: ignore-errors[bad-instantiation]` at the file level (test
-        classes inherit abstract methods implemented in backend test files).
+    -   Behavior files (`specs/**/*_behaviors.py`):
+        `# pylint: disable=abstract-method` at the file level (test classes
+        inherit abstract methods implemented in backend test files).
     -   `ModuleSpec` protocols: `# pylint: disable=invalid-name` and `# pylint:
-        disable=missing-function-docstring` at the class level.
+        disable=missing-function-docstring` on or directly above the
+        `ModuleSpec` class.
     -   JAX layer implementations (e.g., `jax/dense.py`): `# pylint:
         disable=abstract-method,abstract-class-instantiated` at the file level
         (Pylint cannot see through Flax's metaclass wrappers; compliance is
         guaranteed by Pyrefly and runtime tests).
-6.  **Intermediate abstract base classes (ADR-010)**: For intermediate partially
-    abstract classes (`Stateless`, `StatelessEmitting`, `SequenceLayerConfig`),
+6.  **Intermediate abstract base classes**: For intermediate partially abstract
+    classes (`Stateless`, `StatelessEmitting`, `SequenceLayerConfig`),
     explicitly add **`abc.ABC`** directly to the inheritance list (`class
     Stateless(..., abc.ABC):`). Do **not** use `# pytype:
     disable=ignored-abstractmethod` or `# pylint: disable=abstract-method`
@@ -230,10 +249,6 @@ scenarios (or a **Full Port** combining them):
 7.  **Module deletion hygiene**: When deleting or renaming a module, verify all
     `__init__.py` aliases, `__all__` exports, and BUILD target specifications
     are cleanly updated.
-8.  **MLX simplicity parity**: Keep MLX implementations exactly as
-    straightforward and declarative as their JAX counterparts without defensive
-    duck-typing guards right in constructors (`from_array`, `make`). Handle
-    cross-backend conversion cleanly inside `convert_config()`.
 
 --------------------------------------------------------------------------------
 
@@ -244,16 +259,17 @@ scenarios (or a **Full Port** combining them):
 1.  **Format**: `pyink <file>`, `isort <file>`.
 2.  **Lint**: `pylint <file>` — fix all warnings. Do not claim "false positive"
     without demonstrating it.
-3.  **Static analysis**: `pyrefly check <file>` — for pyrefly-checked files.
+3.  **Static analysis**: `pyrefly check <file>`.
 
 > [!IMPORTANT] Do not fix pre-existing errors in files you did not modify.
 
-**Tests**: Scope depends on what you changed:
+**Tests**: Run `pytest` (`pip install -e '.[dev,mlx]'`). As a rule of thumb
+while iterating (run the full test suite before sending a PR):
 
-What you changed         | Test scope
------------------------- | ----------------------------------------------
-`<backend>/*.py` only    | That backend's `*_test.py` files
-`specs/*.py` (protocols) | Static analysis usually suffices. Run
-                         | `<backend>/*_test.py` if you added or changed
-                         | abstract methods/signatures.
-`specs/*_behaviors.py`   | **All** inheriting `<backend>/*_test.py` files
+What you changed            | Test scope
+--------------------------- | --------------------------------------------
+Type annotations only       | Static analysis
+`<backend>/**/*.py` only    | That backend's test files
+`specs/_src/*.py`           | Static analysis; backend test files if
+                            | abstract methods or signatures changed
+`specs/**/*_behaviors.py`   | **All** backend test files that inherit them
