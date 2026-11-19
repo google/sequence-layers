@@ -184,20 +184,11 @@ def _step_by_step(
     stream_constants_list: list[Any] | None = None,
 ) -> tuple[types.Sequence, Any]:
   """Applies step-by-step processing to the sequence using MLX step functions."""
-  batch = x.values.shape[0] if hasattr(x, 'values') else x.shape[0]
-  time = x.values.shape[1] if hasattr(x, 'values') else x.shape[1]
+  batch, time = x.shape[:2]
   remainder = time % block_size
   if remainder != 0:
-    pad_amount = block_size - remainder
-    x = x.pad_time(0, pad_amount, valid=False)
-    time = x.values.shape[1]
-
-  # Pad to multiple of block_size.
-  num_blocks = (time + block_size - 1) // block_size
-  padded_time = num_blocks * block_size
-  pad_amount = padded_time - time
-  x = x.pad_time(0, pad_amount, valid=False)
-  time = padded_time
+    x = x.pad_time(0, block_size - remainder, valid=False)
+    time = x.shape[1]
 
   input_spec = types.ShapeDType(x.channel_shape, x.dtype)
 
@@ -212,8 +203,8 @@ def _step_by_step(
   if stream_source and stream_constants_list is None:
     padded_stream_source = {}
     for name, seq in stream_source.items():
-      if hasattr(seq, 'pad_time'):
-        pad_back = max(0, time - seq.values.shape[1])
+      if isinstance(seq, types.Sequence):
+        pad_back = max(0, time - seq.shape[1])
         padded_stream_source[name] = seq.pad_time(0, pad_back, valid=False)
       else:
         padded_stream_source[name] = seq
@@ -223,11 +214,8 @@ def _step_by_step(
     for t in range(0, time, block_size):
       step_dict = {}
       for name, seq in stream_source.items():
-        if hasattr(seq, 'values') and hasattr(seq, 'mask'):
-          step_dict[name] = types.Sequence(
-              seq.values[:, t : t + block_size],
-              seq.mask[:, t : t + block_size],
-          )
+        if isinstance(seq, types.Sequence):
+          step_dict[name] = seq[:, t : t + block_size]
       stream_constants_list.append(step_dict)
 
   init_constants = dict(constants) if constants else {}
@@ -237,15 +225,17 @@ def _step_by_step(
   state = layer.get_initial_state(
       batch, input_spec, constants=init_constants or None, training=False
   )
+  out_spec = layer.get_output_spec(input_spec, constants=init_constants or None)
 
-  outputs_values = []
-  outputs_masks = []
+  output_blocks: list[types.Sequence] = [
+      types.MaskedSequence(
+          mx.zeros((batch, 0, *out_spec.shape), out_spec.dtype),
+          mx.zeros((batch, 0), mx.bool_),
+      )
+  ]
 
   for t in range(0, time, block_size):
-    x_block = types.Sequence(
-        x.values[:, t : t + block_size],
-        x.mask[:, t : t + block_size],
-    )
+    x_block = x[:, t : t + block_size]
 
     step_constants = dict(constants) if constants else {}
     if stream_constants_list:
@@ -256,13 +246,9 @@ def _step_by_step(
     y_block, state = layer.step(
         x_block, state, constants=step_constants or None, training=False
     )
-    outputs_values.append(y_block.values)
-    outputs_masks.append(y_block.mask)
+    output_blocks.append(y_block)
 
-  y_values = mx.concatenate(outputs_values, axis=1)
-  y_mask = mx.concatenate(outputs_masks, axis=1)
-
-  return types.Sequence(y_values, y_mask), state
+  return types.Sequence.concatenate_sequences(output_blocks), state
 
 
 def named_product(

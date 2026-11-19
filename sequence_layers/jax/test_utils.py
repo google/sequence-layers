@@ -970,7 +970,7 @@ class SequenceLayerTest(
           f'{y_layer.dtype=} does not match the output spec {y_spec.dtype=}.'
       )
 
-    if not y_layer.values.size:
+    if x.values.size and not y_layer.values.size:
       raise ValueError(
           f'Layer output is empty, probably unintended: {y_layer=}.'
       )

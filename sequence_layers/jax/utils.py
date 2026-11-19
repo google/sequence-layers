@@ -251,6 +251,7 @@ def step_by_step_static(
         training=training,
         constants=constants,
     )
+  out_spec = l.get_output_spec(x.channel_spec, constants=constants)
   input_block_size = l.block_size * blocks_per_step
   x, _, num_blocks = _pad_to_multiple(x, input_block_size)
 
@@ -272,7 +273,12 @@ def step_by_step_static(
   # If static unrolling, run a for loop over num_blocks, strided slice
   # the block from x, and run transition_fn to get the output block
   # and next state.
-  output_blocks = []
+  output_blocks: list[types.Sequence] = [
+      types.MaskedSequence(
+          jnp.zeros((x.shape[0], 0, *out_spec.shape), out_spec.dtype),
+          jnp.zeros((x.shape[0], 0), jnp.bool_),
+      )
+  ]
   output_emits = []
 
   def read_block(x: types.Sequence, b: int) -> types.Sequence:
@@ -322,7 +328,9 @@ def step_by_step_static(
     else:
       return jnp.concatenate(ts, axis=1)
 
-  output_emits = jax.tree_util.tree_map(concatenate, *output_emits)
+  output_emits = (
+      jax.tree_util.tree_map(concatenate, *output_emits) if output_emits else ()
+  )
   return output, state, output_emits
 
 

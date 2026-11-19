@@ -447,6 +447,130 @@ class VerifyContractTest(test_utils_spec.SequenceLayerTest):
         layer, x, training=False, constants=constants, stream_constants=True
     )
 
+  def test_verify_contract_all_masked_sequence(self):
+    layer = self.get_dummy_layer(mismatch=False)
+
+    x = self.sl.Sequence(
+        self.xp.array(np.ones((2, 5, 10))),
+        self.xp.array(np.zeros((2, 5), dtype=bool)),
+    ).mask_invalid()
+
+    y = self.verify_contract(layer, x, training=False)
+    self.assertEqual(y.shape, (2, 5, 10))
+    self.assertAllEqual(y.mask, np.zeros((2, 5), dtype=bool))
+
+  def test_verify_contract_zero_length_sequence(self):
+    backend_sl: Any = self.sl
+
+    class SliceToTwoChannels(backend_sl.PreservesType, backend_sl.Stateless):
+      """Slices the channel axis down to 2 channels ((B, T, C) -> (B, T, 2))."""
+
+      @property
+      def receptive_field(self) -> types_spec.ReceptiveField:
+        return (0, 0)
+
+      def get_output_shape(
+          self,
+          input_shape: types_spec.ShapeLike,
+          *,
+          constants: types_spec.Constants | None = None,
+      ) -> types_spec.Shape:
+        del input_shape, constants
+        return (2,)
+
+      def layer(
+          self,
+          x: types_spec.Sequence,
+          *,
+          training: bool,
+          constants: types_spec.Constants | None = None,
+      ) -> types_spec.Sequence:
+        del training, constants
+        return x[:, :, :2]
+
+    # Output channels (2) != input channels (4): when T == 0, step unrolling
+    # executes zero steps, catching seeding from input_spec ((2, 0, 4)).
+    x = self.sl.Sequence(
+        self.xp.zeros((2, 0, 4), dtype=self.xp.float32),
+        self.xp.zeros((2, 0), dtype=self.xp.bool_),
+    )
+    layer = self.init_layer(SliceToTwoChannels(), x, bind_only=True)
+
+    y = self.verify_contract(layer, x, training=False)
+    self.assertEqual(y.shape, (2, 0, 2))
+    self.assertEqual(y.dtype, self.xp.float32)
+    self.assertAllEqual(y.mask, np.zeros((2, 0), dtype=bool))
+
+  @parameterized.named_parameters(
+      ('shorter_than_block_size', [[True], [False]], [[1.0], [0.0]]),
+      (
+          'across_multiple_blocks',
+          [[True, True, True], [True, True, False]],
+          [[1.0, 2.0, 3.0], [1.0, 2.0, 0.0]],
+      ),
+  )
+  def test_verify_contract_partial_block(self, mask, expected_values):
+    xp = self.xp
+    backend_sl: Any = self.sl
+
+    class AddStepIndexBlock2(GenericDummyLayer, backend_sl.SequenceLayer):
+      """Block-size 2 layer adding 1-based timestep index [1, 2, ...] to x."""
+
+      @property
+      @override
+      def block_size(self) -> int:
+        return 2
+
+      @override
+      def get_initial_state(
+          self,
+          batch_size: int,
+          input_spec: types_spec.ChannelSpec,
+          *,
+          training: bool,
+          constants: types_spec.Constants | None = None,
+      ) -> types_spec.State:
+        del training, constants
+        return xp.zeros((batch_size, 1), dtype=input_spec.dtype)
+
+      @override
+      def layer(
+          self,
+          x: types_spec.Sequence,
+          *,
+          training: bool,
+          constants: types_spec.Constants | None = None,
+      ) -> types_spec.Sequence:
+        del training, constants
+        t = xp.array(1 + np.arange(x.shape[1]), dtype=x.dtype)
+        return x.apply_values(lambda v: v + t).mask_invalid()
+
+      @override
+      @backend_sl.check_step
+      def step(
+          self,
+          x: types_spec.Sequence,
+          state: types_spec.State,
+          *,
+          training: bool,
+          constants: types_spec.Constants | None = None,
+      ) -> tuple[types_spec.Sequence, types_spec.State]:
+        del training, constants
+        t = state + xp.array(1 + np.arange(x.shape[1]), dtype=x.dtype)
+        y = x.apply_values(lambda v: v + t).mask_invalid()
+        return y, state + x.shape[1]
+
+    mask_np = np.array(mask, dtype=bool)
+    x = self.sl.Sequence(
+        self.xp.zeros(mask_np.shape, dtype=self.xp.float32),
+        self.xp.array(mask_np),
+    ).mask_invalid()
+    layer = self.init_layer(AddStepIndexBlock2(), x, bind_only=True)
+
+    y = self.verify_contract(layer, x, training=False)
+    self.assertAllClose(y.values, np.array(expected_values, dtype=np.float32))
+    self.assertAllEqual(y.mask, mask_np)
+
 
 @dataclasses.dataclass(frozen=True)
 class _DummyConfig(types_spec.SequenceLayerConfig):
