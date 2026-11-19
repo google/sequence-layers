@@ -1904,6 +1904,27 @@ class Conv1DTransposeTest(test_utils.SequenceLayerTest):
 
     self.assertSequencesClose(y, y_tf)
 
+  @parameterized.parameters(
+      (2, 2, 3, 'causal', {0: (0, 0), 1: (-1, -1)}),
+      (2, 2, 2, 'causal', {0: (-1, 0), 1: None}),
+      (3, 3, 2, 'causal', {0: (0, 0), 1: (-1, -1), 2: (0, 0)}),
+  )
+  def test_dilated_strided_transpose_conv_receptive_field(
+      self, kernel_size, strides, dilation_rate, padding, expected_rf_per_step
+  ):
+    key = jax.random.PRNGKey(0)
+    l = convolution.Conv1DTranspose.Config(
+        filters=2,
+        kernel_size=kernel_size,
+        strides=strides,
+        dilation_rate=dilation_rate,
+        padding=padding,
+    ).make()
+    x = test_utils.random_sequence(2, 5, 3, low_length=1)
+    l = self.init_and_bind_layer(key, l, x)
+    self.assertEqual(l.receptive_field_per_step, expected_rf_per_step)
+    self.verify_contract(l, x, training=False)
+
 
 class SincFilter1DTest(test_utils.SequenceLayerTest):
 

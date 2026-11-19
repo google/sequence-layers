@@ -16,7 +16,6 @@
 import abc
 import dataclasses
 import fractions
-import math
 import typing
 from typing import Callable, Protocol, Sequence as TypingSequence
 
@@ -307,12 +306,17 @@ def _compute_conv_transpose_output_length(
 ):
   """Returns the output time for a transpose convolution, matching Keras."""
   # Based on google3/third_party/py/tf_keras/utils/conv_utils.py.
-  if isinstance(padding, str):
-    padding = types.validate_padding(padding)
-
   effective_kernel_size = utils.convolution_effective_kernel_size(
       kernel_size, dilation_rate
   )
+  if not isinstance(padding, str):
+    pad_left, pad_right = types.validate_explicit_padding(padding)
+    dilated_time = max(0, (time - 1) * stride + 1)
+    return max(
+        0, dilated_time + pad_left + pad_right - effective_kernel_size + 1
+    )
+
+  padding = types.validate_padding(padding)
 
   match padding:
     case (
@@ -336,6 +340,9 @@ def transpose_conv_explicit_padding(
     padding: types.PaddingModeString | tuple[int, int],
 ) -> tuple[int, int]:
   """Returns the explicit padding for the desired transpose convolution mode."""
+  if not isinstance(padding, str):
+    return types.validate_explicit_padding(padding)
+
   effective_kernel_size = utils.convolution_effective_kernel_size(
       kernel_size, dilation_rate
   )
@@ -389,18 +396,16 @@ def transpose_conv_receptive_field_per_step(
   # Shift in transposed conv kernel in the first step, i.e., the number of
   # kernel items are unused in the first step.
   shift_left = effective_kernel_size - explicit_padding[0] - 1
-  start = -math.ceil(float(explicit_padding[0] + 1) / stride) + 1
-  end = math.ceil(float(shift_left) / stride) - 1
-  rf_per_step = {}
+  taps = np.arange(kernel_size, dtype=np.int64) * dilation_rate
+  rf_per_step: dict[int, types.ReceptiveField] = {}
   for i in range(stride):
-    if (explicit_padding[0] + 1) % stride == 0 or (
-        i < ((explicit_padding[0] + 1)) % stride
-    ):
-      start_i = start
+    numerators = i + shift_left - taps
+    valid = (numerators % stride) == 0
+    if np.any(valid):
+      offsets = numerators[valid] // stride
+      rf_per_step[i] = (int(offsets.min()), int(offsets.max()))
     else:
-      start_i = start + 1
-    end_i = end if i < -shift_left % stride else end + 1
-    rf_per_step[i] = (start_i, end_i) if start_i <= end_i else None
+      rf_per_step[i] = None
   return rf_per_step
 
 

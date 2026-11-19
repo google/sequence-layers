@@ -584,6 +584,48 @@ class Conv2DTransposeTest(test_utils.SequenceLayerTest):
         )
         chex.assert_trees_all_equal(y.mask, mask_golden)
 
+  @parameterized.parameters(
+      ((1, 1), 'causal'),
+      ((0, 2), 'causal'),
+      ((1, 1), 'valid'),
+  )
+  def test_conv2d_transpose_explicit_spatial_padding(
+      self, spatial_padding, time_padding
+  ):
+    key = jax.random.PRNGKey(0)
+    l = convolution.Conv2DTranspose.Config(
+        filters=2,
+        kernel_size=(2, 3),
+        strides=(2, 2),
+        time_padding=time_padding,
+        spatial_padding=spatial_padding,
+    ).make()
+    x = test_utils.random_sequence(2, 4, 5, 3, low_length=1)
+    l = self.init_and_bind_layer(key, l, x)
+    y = self.verify_contract(l, x, training=False)
+
+    kernel = flax.core.meta.unbox(l.variables['params']['kernel'])
+    bias = flax.core.meta.unbox(l.variables['params']['bias'])
+    explicit_time_pad = convolution.transpose_conv_explicit_padding(
+        2, 2, 1, time_padding
+    )
+    golden = jax.lax.conv_transpose(
+        x.mask_invalid().values,
+        kernel,
+        strides=(2, 2),
+        padding=(explicit_time_pad, spatial_padding),
+        rhs_dilation=(1, 1),
+        dimension_numbers=('NHWC', 'HWIO', 'NHWC'),
+    )
+    golden = golden + bias.reshape((1, 1, 1, -1))
+    golden = golden * y.mask[:, :, jnp.newaxis, jnp.newaxis]
+    self.assertAllClose(
+        y.values,
+        golden,
+        atol=1e-5,
+        rtol=1e-5,
+    )
+
   @parameterized.product(
       input_dtype=[jnp.float32, jnp.bfloat16],
       param_dtype=[jnp.float32],
