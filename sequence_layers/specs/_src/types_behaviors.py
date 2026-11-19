@@ -190,7 +190,7 @@ class DefaultTestLayer(types_spec.SequenceLayer):
       *,
       constants: types_spec.Constants | None = None,
   ) -> types_spec.DType:
-    return np.float64
+    return input_dtype
 
   @override
   def get_output_spec(
@@ -434,23 +434,26 @@ class SequenceTest(SequenceLayerTest):
         x.mask, self.xp.array(np.ones(values.shape[:2], dtype=bool))
     )
 
-  def test_astype(self) -> None:
-    values_np = np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32)
+  @parameterized.named_parameters(
+      *test_utils_spec.standard_dtype_configs(input=True, named=True),
+      {'testcase_name': 'i-fp16', 'input_dtype': lambda xp: xp.float16},
+      {'testcase_name': 'i-int32', 'input_dtype': lambda xp: xp.int32},
+  )
+  def test_astype(self, input_dtype) -> None:
+    values_np = np.array([[1.5, -2.25], [3.0, 4.0]], dtype=np.float32)
     mask_np = np.array([[True, False], [False, True]], dtype=bool)
 
     values = self.xp.array(values_np)
     mask = self.xp.array(mask_np)
+    dtype = input_dtype(self.xp)
 
     x = self.sl.Sequence(values, mask)
 
-    y = x.astype(self.xp.int32)
+    y = x.astype(dtype)
 
-    # Check values match casted version
     self.assertAllEqual(y.mask, mask)
-    # y.values might be mlx array, values.astype(dtype) might be numpy if values
-    # was numpy? values is backend array. values.astype(dtype) should work if
-    # dtype is backend dtype.
-    self.assertAllEqual(y.values, values.astype(self.xp.int32))
+    self.assertEqual(y.dtype, dtype)
+    self.assertAllEqual(y.values, values.astype(dtype))
 
   def test_mask_invalid_idempotent(self) -> None:
     values = self.xp.array([
@@ -510,9 +513,20 @@ class SteppableTest(SequenceLayerTest):
   def create_steppable(self) -> types_spec.Steppable:
     """Creates a basic Steppable instance."""
     backend_sl = self.sl
+    backend_xp = self.xp
 
     class DefaultSteppable(DefaultTestLayer, backend_sl.Steppable):
       """Mock layer for testing."""
+
+      @override
+      def get_output_dtype(
+          self,
+          input_dtype: types_spec.DType,
+          *,
+          constants: types_spec.Constants | None = None,
+      ) -> types_spec.DType:
+        del input_dtype, constants
+        return backend_xp.bfloat16
 
       @override
       def layer_with_emits(self, *args, **kwargs):
@@ -536,10 +550,10 @@ class SteppableTest(SequenceLayerTest):
 
   def test_get_output_spec(self) -> None:
     layer = self.create_steppable()
-    input_spec = DummyChannelSpec(shape=(2, 3), dtype=np.float32)
+    input_spec = DummyChannelSpec(shape=(2, 3), dtype=self.xp.float32)
     output_spec = layer.get_output_spec(input_spec)
     self.assertEqual(output_spec.shape, (2, 3, 1))
-    self.assertEqual(output_spec.dtype, np.float64)
+    self.assertEqual(output_spec.dtype, self.xp.bfloat16)
 
   def create_sequence(self) -> types_spec.Sequence:
     """Creates a test sequence."""
@@ -828,7 +842,7 @@ class StatelessTest(SequenceLayerTest):
     self.assertEqual(
         layer.get_initial_state(
             32,
-            DummyChannelSpec(shape=(2, 3), dtype=np.float32),
+            DummyChannelSpec(shape=(2, 3), dtype=self.xp.float32),
             training=False,
         ),
         (),
@@ -954,7 +968,7 @@ class StatelessEmittingTest(SequenceLayerTest):
     self.assertEqual(
         layer.get_initial_state(
             32,
-            DummyChannelSpec(shape=(2, 3), dtype=np.float32),
+            DummyChannelSpec(shape=(2, 3), dtype=self.xp.float32),
             training=False,
         ),
         (),

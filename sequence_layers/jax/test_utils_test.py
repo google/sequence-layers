@@ -15,6 +15,7 @@
 
 import fractions
 from typing import override
+from unittest import mock
 
 from absl.testing import parameterized
 import jax
@@ -207,43 +208,117 @@ class VerifyContractTest(test_utils.SequenceLayerTest, spec.VerifyContractTest):
       self.verify_contract(wrong_rf_layer, x, training=False)
 
 
-class StandardDtypeConfigsTest(test_utils.SequenceLayerTest):
+class StandardDtypeConfigsTest(
+    test_utils.SequenceLayerTest, spec.StandardDtypeConfigsTest
+):
 
-  @parameterized.parameters(
-      (
-          dict(),
-          {
-              'p-fp32_i-fp32_c-None',  # default
-              'p-bf16_i-bf16_c-bf16',  # praxis
-              'p-fp32_i-bf16_c-bf16',
-              'p-bf16_i-fp32_c-None',
-              'p-fp32_i-fp32_c-bf16',
-          },
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='defaults',
+          kwargs={},
+          expected=[
+              {
+                  'param_dtype': jnp.float32,
+                  'input_dtype': jnp.float32,
+                  'compute_dtype': None,
+              },
+              {
+                  'param_dtype': jnp.bfloat16,
+                  'input_dtype': jnp.bfloat16,
+                  'compute_dtype': jnp.bfloat16,
+              },
+          ],
       ),
-      (
-          dict(param=True, compute=True),
-          {
-              'p-fp32_c-None',  # default
-              'p-bf16_c-bf16',  # praxis
-              'p-fp32_c-bf16',
-              'p-bf16_c-None',
-              # 'p-fp32_c-bf16',  # duplicate
-          },
+      dict(
+          testcase_name='param_and_compute',
+          kwargs={'param': True, 'compute': True},
+          expected=[
+              {
+                  'param_dtype': jnp.float32,
+                  'compute_dtype': None,
+              },
+              {
+                  'param_dtype': jnp.bfloat16,
+                  'compute_dtype': jnp.bfloat16,
+              },
+          ],
       ),
-      (
-          dict(praxis_only=True),
-          {
-              'p-fp32_i-fp32_c-None',  # default
-              'p-bf16_i-bf16_c-bf16',  # praxis
-          },
+      dict(
+          testcase_name='named',
+          kwargs={'named': True},
+          expected=[
+              {
+                  'param_dtype': jnp.float32,
+                  'input_dtype': jnp.float32,
+                  'compute_dtype': None,
+                  'testcase_name': 'p-fp32_i-fp32_c-None',
+              },
+              {
+                  'param_dtype': jnp.bfloat16,
+                  'input_dtype': jnp.bfloat16,
+                  'compute_dtype': jnp.bfloat16,
+                  'testcase_name': 'p-bf16_i-bf16_c-bf16',
+              },
+          ],
       ),
   )
-  def test_standard_dtype_configs_returns_names(self, kwargs, expected):
-    names = {
-        c['testcase_name']
-        for c in test_utils.standard_dtype_configs(named=True, **kwargs)
-    }
-    self.assertEqual(expected, names)
+  def test_standard_dtype_configs_praxis_only(self, kwargs, expected):
+    self.assertEqual(
+        test_utils.standard_dtype_configs(praxis_only=True, **kwargs),
+        expected,
+    )
+
+  def test_standard_dtype_configs_praxis_only_shuffled_spec_order(self):
+    orig_spec_configs = test_utils.spec.standard_dtype_configs
+
+    def reversed_spec(*args, **kwargs):
+      return list(reversed(orig_spec_configs(*args, **kwargs)))
+
+    with mock.patch.object(
+        test_utils.spec, 'standard_dtype_configs', side_effect=reversed_spec
+    ):
+      self.assertEqual(
+          test_utils.standard_dtype_configs(praxis_only=True),
+          [
+              {
+                  'param_dtype': jnp.float32,
+                  'input_dtype': jnp.float32,
+                  'compute_dtype': None,
+              },
+              {
+                  'param_dtype': jnp.bfloat16,
+                  'input_dtype': jnp.bfloat16,
+                  'compute_dtype': jnp.bfloat16,
+              },
+          ],
+      )
+      self.assertEqual(
+          test_utils.standard_dtype_configs(
+              praxis_only=True, include_default=False
+          ),
+          [
+              {
+                  'param_dtype': jnp.bfloat16,
+                  'input_dtype': jnp.bfloat16,
+                  'compute_dtype': jnp.bfloat16,
+              },
+          ],
+      )
+      self.assertEqual(
+          test_utils.standard_dtype_configs(
+              param=True, compute=True, praxis_only=True
+          ),
+          [
+              {
+                  'param_dtype': jnp.float32,
+                  'compute_dtype': None,
+              },
+              {
+                  'param_dtype': jnp.bfloat16,
+                  'compute_dtype': jnp.bfloat16,
+              },
+          ],
+      )
 
 
 class NamedProductTest(test_utils.SequenceLayerTest, spec.NamedProductTest):

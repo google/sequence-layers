@@ -17,6 +17,7 @@
 
 from typing import override
 
+from absl.testing import parameterized
 from sequence_layers import specs
 from sequence_layers.specs import backend as backend_spec
 from sequence_layers.specs import test_utils as test_utils_spec
@@ -34,7 +35,7 @@ class ModuleSpecTest(test_utils_spec.ModuleSpecTest):
         backend.nn: backend_spec.nn,
     }
 
-  def test_xp_dtypes(self):
+  def test_xp_dtypes_distinct(self):
     dtypes = (
         self.xp.bool_,
         self.xp.int32,
@@ -44,6 +45,15 @@ class ModuleSpecTest(test_utils_spec.ModuleSpecTest):
         self.xp.complex64,
     )
     self.assertLen(set(dtypes), len(dtypes))
-    for dtype in dtypes:
-      with self.subTest(dtype=dtype):
-        self.assertEqual(self.xp.zeros((1,), dtype).dtype, dtype)
+
+  @parameterized.named_parameters(
+      ('bool_', lambda xp: xp.bool_),
+      ('int32', lambda xp: xp.int32),
+      ('float16', lambda xp: xp.float16),
+      ('bfloat16', lambda xp: xp.bfloat16),
+      ('float32', lambda xp: xp.float32),
+      ('complex64', lambda xp: xp.complex64),
+  )
+  def test_xp_dtypes(self, get_dtype):
+    dtype = get_dtype(self.xp)
+    self.assertEqual(self.xp.zeros((1,), dtype).dtype, dtype)

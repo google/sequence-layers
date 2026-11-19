@@ -92,6 +92,12 @@ def cast_from_to(tree, from_dtype: types.DType, to_dtype: types.DType):
   )
 
 
+_PRAXIS_DTYPE_CONFIGS = (
+    (jnp.float32, jnp.float32, None),
+    (jnp.bfloat16, jnp.bfloat16, jnp.bfloat16),
+)
+
+
 def standard_dtype_configs(
     param: bool | None = None,
     input: bool | None = None,  # pylint: disable=redefined-builtin
@@ -101,9 +107,10 @@ def standard_dtype_configs(
     compute_dtype: str = 'compute_dtype',
     expected: bool = False,
     expected_dtype: str = 'expected_dtype',
-    praxis_only: bool = False,
     include_default: bool = True,
     named: bool = False,
+    *,
+    praxis_only: bool = False,
 ) -> list[dict[str, types.DType | None | str]]:
   """Returns a list of standard dtype configurations; restrictable via flags.
 
@@ -114,121 +121,52 @@ def standard_dtype_configs(
     compute: (see above)
     param_dtype: Key to use for parameter dtypes in the returned configs.
     input_dtype: Key to use for input dtypes in the returned configs.
-    compute_dtype:  Key to use for compute dtypes in the returned configs.
+    compute_dtype: Key to use for compute dtypes in the returned configs.
     expected: Whether to include the expected dtype in the returned configs.
-    expected_dtype:  Key to use for expected dtypes in the returned configs.
-    praxis_only: Whether to only include Praxis-like configs (e.g., for
-      conversion/equivalence).
+    expected_dtype: Key to use for expected dtypes in the returned configs.
     include_default: Whether to include the default (fp32, fp32, None) dtype
       config.
     named: Whether to include a `testcase_name` in the returned configs.
+    praxis_only: JAX-only flag restricting to Praxis-compatible configs.
 
   Returns:
     A list of known configs mapping each class of dtype parameter to a dtype.
-    Each config will be ordered (param, input, compute), for use in unlabelled
-    parameter tuples. If named=True, the `testcase_name` will be prepended to
-    the config dictionary, with an abbreviated name for the dtype combination.
+    Each config is ordered `(param, input, compute)`, for use in unlabelled
+    parameter tuples. If `named=True`, `testcase_name` is included with an
+    abbreviated name for the dtype combination.
   """
-  if param is None and input is None and compute is None:
-    param = True
-    input = True
-    compute = True
-
-  results = []
-
-  if include_default:
-    results += [
-        # Tests W32A32 (this is the default):
-        {
-            param_dtype: jnp.float32,
-            input_dtype: jnp.float32,
-            compute_dtype: None,
-        },
-    ]
-
-  # Subset of configurations that we care about matching with Praxis.
-  results += [
-      # W16A16 (typical inference config):
-      {
-          param_dtype: jnp.bfloat16,
-          input_dtype: jnp.bfloat16,
-          compute_dtype: jnp.bfloat16,
-      },
-  ]
-
-  if not praxis_only:
-    results += [
-        # Tests W32A16 (typical training config):
-        {
-            param_dtype: jnp.float32,
-            input_dtype: jnp.bfloat16,
-            compute_dtype: jnp.bfloat16,
-        },
-        # Tests W16A32 w/ automatic promotion:
-        {
-            param_dtype: jnp.bfloat16,
-            input_dtype: jnp.float32,
-            compute_dtype: None,
-        },
-        # Tests W32A16 when inputs are float32:
-        {
-            param_dtype: jnp.float32,
-            input_dtype: jnp.float32,
-            compute_dtype: jnp.bfloat16,
-        },
-    ]
-
-  # Remove unneeded keys, deduplicate, then return:
-  keep = {
-      param_dtype: param,
-      input_dtype: input,
-      compute_dtype: compute,
-  }
-  keep_keys = tuple(k for k, v in keep.items() if v)
-
-  shorthands = {
-      jnp.float32: 'fp32',
-      jnp.bfloat16: 'bf16',
-      None: 'None',
-  }
-
-  found = set()
-  reduced = []
-  for result in results:
-    config_keys = tuple(k for k in result if keep[k])
-    assert keep_keys == config_keys, (
-        'Dtype configs should be ordered params, keys, compute. Expected'
-        f' {keep_keys}, got {config_keys}'
+  configs = spec.standard_dtype_configs(
+      param=param,
+      input=input,
+      compute=compute,
+      param_dtype=param_dtype,
+      input_dtype=input_dtype,
+      compute_dtype=compute_dtype,
+      expected=expected,
+      expected_dtype=expected_dtype,
+      include_default=include_default,
+      named=named,
+      xp=backend.xp,
+  )
+  if praxis_only:
+    flags = (
+        (True, True, True)
+        if (param, input, compute) == (None, None, None)
+        else (param, input, compute)
     )
-    config_vals = tuple(result[k] for k in config_keys)
-    if config_vals not in found:
-      found.add(config_vals)
-      # We still want to return the dictionary form:
-      config = {k: v for k, v in result.items() if keep[k]}
-      # If named=True, we want to add the testcase name first:
-      if named:
-        config |= {
-            'testcase_name': '_'.join(
-                f'{k[0]}-{shorthands[v]}' for k, v in config.items()
-            )
-        }
-
-      # We still want to return the dictionary form:
-      reduced.append(config)
-
-  if expected:
-    for reduced_config in reduced:
-      args = []
-      if param_dtype in reduced_config:
-        args.append(reduced_config[param_dtype])
-      if input_dtype in reduced_config:
-        args.append(reduced_config[input_dtype])
-      reduced_config[expected_dtype] = utils.get_promoted_dtype(
-          *args,
-          dtype=reduced_config.get(compute_dtype),
-      )
-
-  return reduced
+    keys = [
+        k
+        for k, keep in zip((param_dtype, input_dtype, compute_dtype), flags)
+        if keep
+    ]
+    by_dtypes = {tuple(c[k] for k in keys): c for c in configs}
+    # Iterate in _PRAXIS_DTYPE_CONFIGS order so output order stays canonical.
+    targets = dict.fromkeys(
+        tuple(d for d, keep in zip(cfg, flags) if keep)
+        for cfg in _PRAXIS_DTYPE_CONFIGS[0 if include_default else 1 :]
+    )
+    return [by_dtypes[t] for t in targets if t in by_dtypes]
+  return configs
 
 
 def zip_longest(

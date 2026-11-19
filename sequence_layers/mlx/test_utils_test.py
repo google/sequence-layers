@@ -21,6 +21,12 @@ class ModuleSpecTest(test_utils.SequenceLayerTest, spec.ModuleSpecTest):
   pass
 
 
+class StandardDtypeConfigsTest(
+    test_utils.SequenceLayerTest, spec.StandardDtypeConfigsTest
+):
+  pass
+
+
 class NamedProductTest(test_utils.SequenceLayerTest, spec.NamedProductTest):
   pass
 

@@ -63,8 +63,10 @@ scenarios (or a **Full Port** combining them):
 
     `specs/test_utils.py` may contain concrete code of these kinds:
 
-    -   Pure module-level utilities that backends re-export per `ModuleSpec`,
-        e.g. `zip_longest`, `named_product`.
+    -   Module-level utilities in `ModuleSpec` that `<backend>/test_utils.py`
+        exposes as thin wrappers (re-declaring the signature, defaults, and
+        docstring, and delegating the body to `spec.<fn>(...)`), e.g.
+        `standard_dtype_configs`, `zip_longest`, `named_product`.
     -   `_`-prefixed helpers for `<backend>/test_utils.py`, omitted from
         `ModuleSpec`, e.g. `_random_sequence_arrays`. Backends call them with a
         `protected-access` pylint disable.
@@ -146,10 +148,11 @@ scenarios (or a **Full Port** combining them):
         If a test needs an op or dtype the `specs/backend.py` protocol lacks,
         add it to the protocol and both wrappers.
     -   In `@parameterized` decorators (evaluated at class definition, before
-        `self` exists), pass accessor lambdas such as `('float16', lambda xp:
-        xp.float16)` or `('glorot_uniform', lambda inits:
-        inits.glorot_uniform())` and call them in the test body, rather than
-        passing attribute name strings to `getattr`.
+        `self` exists), use `test_utils_spec.standard_dtype_configs(...)` or
+        pass accessor lambdas such as `('float16', lambda xp: xp.float16)` or
+        `('glorot_uniform', lambda inits: inits.glorot_uniform())` and call them
+        in the test body, rather than passing attribute name strings to
+        `getattr`.
 6.  **`verify_contract` in every behavior test**: Each layer's behavior test
     class should call `self.verify_contract(l, x, training=False)` to verify the
     SequenceLayer Contract (layer-step equivalence, padding invariance, batching

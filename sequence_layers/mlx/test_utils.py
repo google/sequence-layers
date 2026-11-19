@@ -37,6 +37,55 @@ _T = TypeVar('_T')
 _TestFnT = Callable[..., None]
 
 
+def standard_dtype_configs(
+    param: bool | None = None,
+    input: bool | None = None,  # pylint: disable=redefined-builtin
+    compute: bool | None = None,
+    param_dtype: str = 'param_dtype',
+    input_dtype: str = 'input_dtype',
+    compute_dtype: str = 'compute_dtype',
+    expected: bool = False,
+    expected_dtype: str = 'expected_dtype',
+    include_default: bool = True,
+    named: bool = False,
+) -> list[dict[str, types.DType | None | str]]:
+  """Returns a list of standard dtype configurations; restrictable via flags.
+
+  Args:
+    param: If any of these three are set, restrict the returned configs to only
+      include args set to True (deduplicating if needed).
+    input: (see above)
+    compute: (see above)
+    param_dtype: Key to use for parameter dtypes in the returned configs.
+    input_dtype: Key to use for input dtypes in the returned configs.
+    compute_dtype: Key to use for compute dtypes in the returned configs.
+    expected: Whether to include the expected dtype in the returned configs.
+    expected_dtype: Key to use for expected dtypes in the returned configs.
+    include_default: Whether to include the default (fp32, fp32, None) dtype
+      config.
+    named: Whether to include a `testcase_name` in the returned configs.
+
+  Returns:
+    A list of known configs mapping each class of dtype parameter to a dtype.
+    Each config is ordered `(param, input, compute)`, for use in unlabelled
+    parameter tuples. If `named=True`, `testcase_name` is included with an
+    abbreviated name for the dtype combination.
+  """
+  return spec.standard_dtype_configs(
+      param=param,
+      input=input,
+      compute=compute,
+      param_dtype=param_dtype,
+      input_dtype=input_dtype,
+      compute_dtype=compute_dtype,
+      expected=expected,
+      expected_dtype=expected_dtype,
+      include_default=include_default,
+      named=named,
+      xp=backend.xp,
+  )
+
+
 def zip_longest(
     targets: Iterable[Iterable[Any]],
     sources: Iterable[_T],

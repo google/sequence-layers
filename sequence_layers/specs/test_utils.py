@@ -17,7 +17,7 @@ import abc
 import inspect
 import itertools
 import types
-from typing import Any, Callable, Iterable, Mapping, Protocol, runtime_checkable
+from typing import Any, Callable, Iterable, Mapping, Protocol, TypeAlias, runtime_checkable
 from typing import Sequence as TypingSequence
 from typing import TypeVar
 
@@ -109,6 +109,147 @@ def _module_as_instance(mod: types.ModuleType) -> object:
 # Public test utilities, re-exported by `<backend>.test_utils` per
 # ModuleSpec.
 # ==============================================================================
+
+DTypeAccessor: TypeAlias = Callable[[backend_spec.xp], types_spec.DType | None]
+
+_DTYPE_ACCESSORS: dict[str | None, DTypeAccessor] = {
+    'fp32': lambda xp: xp.float32,
+    'bf16': lambda xp: xp.bfloat16,
+    None: lambda xp: None,
+}
+
+
+def standard_dtype_configs(
+    param: bool | None = None,
+    input: bool | None = None,  # pylint: disable=redefined-builtin
+    compute: bool | None = None,
+    param_dtype: str = 'param_dtype',
+    input_dtype: str = 'input_dtype',
+    compute_dtype: str = 'compute_dtype',
+    expected: bool = False,
+    expected_dtype: str = 'expected_dtype',
+    include_default: bool = True,
+    named: bool = False,
+    *,
+    xp: backend_spec.xp | None = None,
+) -> list[dict[str, Any]]:
+  """Returns a list of standard dtype configurations; restrictable via flags.
+
+  Args:
+    param: If any of these three are set, restrict the returned configs to only
+      include args set to True (deduplicating if needed).
+    input: (see above)
+    compute: (see above)
+    param_dtype: Key to use for parameter dtypes in the returned configs.
+    input_dtype: Key to use for input dtypes in the returned configs.
+    compute_dtype: Key to use for compute dtypes in the returned configs.
+    expected: Whether to include the expected dtype in the returned configs.
+    expected_dtype: Key to use for expected dtypes in the returned configs.
+    include_default: Whether to include the default (fp32, fp32, None) dtype
+      config.
+    named: Whether to include a `testcase_name` in the returned configs.
+    xp: Optional backend `xp` namespace. When None (default in shared
+      `specs/*_behaviors.py` tests), dtype entries are `DTypeAccessor` callables
+      `lambda xp: ...` to be resolved with `self.xp` inside the test body. When
+      provided (as in `<backend>.test_utils.standard_dtype_configs`), dtype
+      entries are resolved to concrete backend dtypes (or None).
+
+  Returns:
+    A list of known configs mapping each class of dtype parameter to a dtype (or
+    `DTypeAccessor` when `xp is None`). Each config is ordered
+    `(param, input, compute)`, for use in unlabelled parameter tuples. If
+    `named=True`, `testcase_name` is included with an abbreviated name for the
+    dtype combination.
+  """
+  if param is None and input is None and compute is None:
+    param = True
+    input = True
+    compute = True
+
+  results: list[Mapping[str, str | None]] = []
+
+  if include_default:
+    # Tests W32A32 (this is the default):
+    results.append({
+        param_dtype: 'fp32',
+        input_dtype: 'fp32',
+        compute_dtype: None,
+    })
+
+  results.extend([
+      # W16A16 (typical inference config):
+      {
+          param_dtype: 'bf16',
+          input_dtype: 'bf16',
+          compute_dtype: 'bf16',
+      },
+      # Tests W32A16 (typical training config):
+      {
+          param_dtype: 'fp32',
+          input_dtype: 'bf16',
+          compute_dtype: 'bf16',
+      },
+      # Tests W16A32 w/ automatic promotion:
+      {
+          param_dtype: 'bf16',
+          input_dtype: 'fp32',
+          compute_dtype: None,
+      },
+      # Tests W32A16 when inputs are float32:
+      {
+          param_dtype: 'fp32',
+          input_dtype: 'fp32',
+          compute_dtype: 'bf16',
+      },
+  ])
+
+  keep = {
+      param_dtype: param,
+      input_dtype: input,
+      compute_dtype: compute,
+  }
+  keep_keys = tuple(k for k, v in keep.items() if v)
+
+  def _resolve(tag: str | None) -> Any:
+    accessor = _DTYPE_ACCESSORS[tag]
+    return accessor(xp) if xp is not None else accessor
+
+  found: set[tuple[str | None, ...]] = set()
+  reduced: list[dict[str, Any]] = []
+  for result in results:
+    config_keys = tuple(k for k in result if keep[k])
+    assert keep_keys == config_keys, (
+        'Dtype configs should be ordered params, keys, compute. Expected'
+        f' {keep_keys}, got {config_keys}'
+    )
+    config_vals = tuple(result[k] for k in config_keys)
+    if config_vals not in found:
+      found.add(config_vals)
+      symbolic_config = {k: v for k, v in result.items() if keep[k]}
+      config = {k: _resolve(v) for k, v in symbolic_config.items()}
+      if named:
+        config['testcase_name'] = '_'.join(
+            f'{k[0]}-{v}' for k, v in symbolic_config.items()
+        )
+      if expected:
+        compute_tag = symbolic_config.get(compute_dtype)
+        if compute_tag is not None:
+          expected_tag = compute_tag
+        else:
+          active_tags = [
+              symbolic_config[k]
+              for k in (param_dtype, input_dtype)
+              if k in symbolic_config and symbolic_config[k] is not None
+          ]
+          expected_tag = (
+              'bf16'
+              if active_tags and all(t == 'bf16' for t in active_tags)
+              else 'fp32'
+          )
+        config[expected_dtype] = _resolve(expected_tag)
+      reduced.append(config)
+
+  return reduced
 
 
 def zip_longest(
@@ -549,6 +690,21 @@ def _random_sequence_arrays(
 @runtime_checkable
 class ModuleSpec(Protocol):
   """Specification for sequence_layers.<backend>.test_utils."""
+
+  def standard_dtype_configs(
+      self,
+      param: bool | None = None,
+      input: bool | None = None,  # pylint: disable=redefined-builtin
+      compute: bool | None = None,
+      param_dtype: str = 'param_dtype',
+      input_dtype: str = 'input_dtype',
+      compute_dtype: str = 'compute_dtype',
+      expected: bool = False,
+      expected_dtype: str = 'expected_dtype',
+      include_default: bool = True,
+      named: bool = False,
+  ) -> list[dict[str, Any]]:
+    """Returns a list of standard dtype configurations."""
 
   def random_sequence(
       self,

@@ -35,6 +35,95 @@ class ModuleSpecTest(test_utils_spec.ModuleSpecTest):
     return {self.test_utils: test_utils_spec.ModuleSpec}
 
 
+class StandardDtypeConfigsTest(test_utils_spec.SequenceLayerTest):
+  """Abstract tests for standard_dtype_configs."""
+
+  @parameterized.parameters(
+      (
+          dict(),
+          {
+              'p-fp32_i-fp32_c-None',  # default
+              'p-bf16_i-bf16_c-bf16',
+              'p-fp32_i-bf16_c-bf16',
+              'p-bf16_i-fp32_c-None',
+              'p-fp32_i-fp32_c-bf16',
+          },
+      ),
+      (
+          dict(param=True, compute=True),
+          {
+              'p-fp32_c-None',  # default
+              'p-bf16_c-bf16',
+              'p-fp32_c-bf16',
+              'p-bf16_c-None',
+          },
+      ),
+      (
+          dict(param=True),
+          {
+              'p-fp32',
+              'p-bf16',
+          },
+      ),
+  )
+  def test_standard_dtype_configs_returns_names(self, kwargs, expected):
+    names = {
+        c['testcase_name']
+        for c in self.test_utils.standard_dtype_configs(named=True, **kwargs)
+    }
+    self.assertEqual(expected, names)
+    spec_names = {
+        c['testcase_name']
+        for c in test_utils_spec.standard_dtype_configs(named=True, **kwargs)
+    }
+    self.assertEqual(expected, spec_names)
+
+  def test_standard_dtype_configs_dtypes_and_accessors(self):
+    fp32 = self.xp.float32
+    bf16 = self.xp.bfloat16
+    expected = [
+        {
+            'param_dtype': fp32,
+            'input_dtype': fp32,
+            'compute_dtype': None,
+            'expected_dtype': fp32,
+        },
+        {
+            'param_dtype': bf16,
+            'input_dtype': bf16,
+            'compute_dtype': bf16,
+            'expected_dtype': bf16,
+        },
+        {
+            'param_dtype': fp32,
+            'input_dtype': bf16,
+            'compute_dtype': bf16,
+            'expected_dtype': bf16,
+        },
+        {
+            'param_dtype': bf16,
+            'input_dtype': fp32,
+            'compute_dtype': None,
+            'expected_dtype': fp32,
+        },
+        {
+            'param_dtype': fp32,
+            'input_dtype': fp32,
+            'compute_dtype': bf16,
+            'expected_dtype': bf16,
+        },
+    ]
+    self.assertEqual(
+        self.test_utils.standard_dtype_configs(expected=True),
+        expected,
+    )
+    resolved_from_spec = [
+        {k: fn(self.xp) for k, fn in c.items()}
+        for c in test_utils_spec.standard_dtype_configs(expected=True)
+    ]
+    self.assertEqual(resolved_from_spec, expected)
+
+
 class NamedProductTest(test_utils_spec.SequenceLayerTest):
   """Abstract tests for named_product."""
 
