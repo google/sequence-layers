@@ -887,6 +887,20 @@ class SequenceLayerConfigTest(SequenceLayerTest):
         + ', '.join(missing),
     )
 
+  def test_configs_are_frozen_dataclasses(self) -> None:
+    """Every concrete config in the backend is a frozen dataclass.
+
+    `SequenceLayerConfig.copy` relies on this.
+    """
+    for config_cls in self._public_config_classes():
+      with self.subTest(f'{config_cls.__module__}.{config_cls.__qualname__}'):
+        # `@dataclasses.dataclass` sets this on the decorated class itself;
+        # `dataclasses.is_dataclass` would also accept an undecorated subclass
+        # whose own fields are silently not dataclass fields.
+        params = vars(config_cls).get('__dataclass_params__')
+        self.assertIsNotNone(params, 'Missing @dataclasses.dataclass.')
+        self.assertTrue(params.frozen, 'Config dataclass is not frozen.')
+
   def test_copy_raises_on_mutable_attribute(self) -> None:
     @dataclasses.dataclass(slots=True)
     class ConfigWithSequence(self.sl.SequenceLayerConfig):

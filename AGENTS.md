@@ -96,8 +96,8 @@ scenarios (or a **Full Port** combining them):
     `abc.ABC` on intermediate abstract bases; see Toolchain rule 6).
 5.  **Construction & lazy allocation**: See `DESIGN.md` (§7) for `config.make()`
     / `Layer(config)`, frozen `Config` dataclasses (checked by
-    `ModuleSpecTest.test_configs_are_frozen_dataclasses`), and lazy parameter
-    allocation.
+    `SequenceLayerConfigTest.test_configs_are_frozen_dataclasses`), and lazy
+    parameter allocation.
 6.  **Config specs nested**: In `specs/` files, `Config` classes are nested
     within the layer classes they configure, paralleling the structure in
     backend implementations.

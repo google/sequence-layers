@@ -73,39 +73,45 @@ class xp(Protocol):
 
 @runtime_checkable
 class nn(Protocol):
-  """Protocol for neural network operations (activations)."""
+  """Protocol for neural network operations (activations).
+
+  Activations wrap each backend's native functions and can differ across
+  backends (e.g., `gelu` defaults to a tanh approximation in JAX and is exact
+  in MLX); for normalized semantics, use layer configs such as
+  `Gelu.Config(approximate=...)` or explicit callables.
+  """
 
   @abc.abstractmethod
   def relu(self, x: Array) -> Array:
-    """Computes ReLU activation."""
+    """Computes ReLU activation: `max(x, 0)`."""
 
   @abc.abstractmethod
   def sigmoid(self, x: Array) -> Array:
-    """Computes sigmoid activation."""
+    """Computes logistic sigmoid activation: `1 / (1 + exp(-x))`."""
 
   @abc.abstractmethod
   def tanh(self, x: Array) -> Array:
-    """Computes tanh activation."""
+    """Computes hyperbolic tangent activation: `tanh(x)`."""
 
   @abc.abstractmethod
   def swish(self, x: Array) -> Array:
-    """Computes swish activation."""
+    """Computes Swish (SiLU) activation: `x * sigmoid(x)`."""
 
   @abc.abstractmethod
   def gelu(self, x: Array) -> Array:
-    """Computes GeLU activation."""
+    """Computes the backend's native GeLU activation."""
 
   @abc.abstractmethod
   def elu(self, x: Array) -> Array:
-    """Computes ELU activation."""
+    """Computes ELU (`alpha = 1`): `x` where `x > 0`, else `exp(x) - 1`."""
 
   @abc.abstractmethod
   def softplus(self, x: Array) -> Array:
-    """Computes softplus activation."""
+    """Computes softplus activation: `log(1 + exp(x))`."""
 
   @abc.abstractmethod
   def softmax(self, x: Array, axis: int = -1) -> Array:
-    """Computes softmax activation."""
+    """Computes `exp(x) / sum(exp(x), axis=axis)` along `axis`."""
 
 
 # pylint: disable=invalid-name

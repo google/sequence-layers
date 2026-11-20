@@ -21,5 +21,9 @@ class ModuleSpecTest(test_utils.SequenceLayerTest, spec.ModuleSpecTest):
   pass
 
 
+class NNTest(test_utils.SequenceLayerTest, spec.NNTest):
+  pass
+
+
 if __name__ == '__main__':
   test_utils.main()

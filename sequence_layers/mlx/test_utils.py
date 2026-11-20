@@ -21,6 +21,7 @@ from typing import TypeVar
 
 from absl.testing import absltest
 import mlx.core as mx
+import mlx.utils
 import numpy as np
 from sequence_layers import specs
 import sequence_layers.mlx as sl
@@ -494,6 +495,26 @@ class SequenceLayerTest(
     y_step = y_step[:, l.output_latency :]
 
     self.assertSequencesClose(y_layer, y_step, atol=atol, rtol=rtol)
+
+    # layer() ran first above, so a layer that allocates parameters in layer()
+    # but not in step() (or with different shapes/dtypes) would pass. Step one
+    # block of a fresh layer and check it allocates the same parameter shapes
+    # and dtypes.
+    config = getattr(l, 'config', None)
+    if config is not None and x_padded.values.shape[1] > 0:
+      fresh = config.make()
+      _step_by_step(
+          fresh,
+          x_padded[:, :block_size],
+          block_size=block_size,
+          constants=constants,
+          stream_constants=stream_constants,
+          stream_constants_list=(stream_constants_list or [])[:1] or None,
+      )
+      self.assertEqual(
+          mlx.utils.tree_map(lambda a: (a.shape, a.dtype), fresh.parameters()),
+          mlx.utils.tree_map(lambda a: (a.shape, a.dtype), l.parameters()),
+      )
 
     return y_layer
 

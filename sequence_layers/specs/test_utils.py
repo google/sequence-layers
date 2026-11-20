@@ -41,27 +41,6 @@ class _AbcParameterizedTestCaseMeta(abc.ABCMeta, type(parameterized.TestCase)):
   """Metaclass for abstract parameterized test cases."""
 
 
-def _config_classes(mod: Any) -> list[type[Any]]:
-  """Returns the (possibly nested) SequenceLayerConfig subclasses of `mod`."""
-  configs = []
-  pending = [
-      cls
-      for _, cls in inspect.getmembers(mod, inspect.isclass)
-      if cls.__module__ == mod.__name__
-  ]
-  while pending:
-    cls = pending.pop()
-    if issubclass(cls, types_spec.SequenceLayerConfig):
-      configs.append(cls)
-    pending.extend(
-        nested
-        for nested in vars(cls).values()
-        if inspect.isclass(nested)
-        and nested.__qualname__.startswith(f'{cls.__qualname__}.')
-    )
-  return configs
-
-
 def _module_as_instance(mod: types.ModuleType) -> object:
   """Returns an instance whose class has `mod`'s public functions as methods.
 
@@ -608,26 +587,6 @@ class ModuleSpecTest(SequenceLayerTest):
         check_fn('mod', subject, protocol)
       else:
         check_fn(subject, protocol)  # pylint: disable=no-value-for-parameter
-
-  def test_configs_are_frozen_dataclasses(self) -> None:
-    """Every concrete config in the module is declared as a frozen dataclass.
-
-    `SequenceLayerConfig.copy` relies on this. Abstract configs (e.g. the
-    backend's `SequenceLayerConfig` base class) are exempt.
-    """
-    for mod in self.module_spec_pairs(self.sl):
-      if not inspect.ismodule(mod):
-        continue
-      for config_cls in _config_classes(mod):
-        if inspect.isabstract(config_cls):
-          continue
-        with self.subTest(f'{mod.__name__}.{config_cls.__qualname__}'):
-          # `@dataclasses.dataclass` sets this on the decorated class itself;
-          # `dataclasses.is_dataclass` would also accept an undecorated subclass
-          # whose own fields are silently not dataclass fields.
-          params = vars(config_cls).get('__dataclass_params__')
-          self.assertIsNotNone(params, 'Missing @dataclasses.dataclass.')
-          self.assertTrue(params.frozen, 'Config dataclass is not frozen.')
 
 
 # ==============================================================================

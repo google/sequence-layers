@@ -30,6 +30,7 @@ from typing import (
     Iterable,
     MutableMapping,
     Self,
+    TypeVar,
     cast,
     overload,
     override,
@@ -52,6 +53,12 @@ _ValuesArray = jt.Shaped[jt.ArrayT, 'B T *C']
 _MaskArray = jt.Bool[jt.ArrayT, 'B T']
 # An integer batched lengths tensor.
 _LengthsArray = jt.Int[jt.ArrayT, 'B']
+
+# Same as `sequence_layers.jax`, for annotations like
+# `sl.Sequence[..., sl.MaskT]`. Keep the bounds equal to the `Sequence` class
+# parameters'.
+ValuesT = TypeVar('ValuesT', bound=_ValuesArray)
+MaskT = TypeVar('MaskT', bound=_MaskArray)
 
 Shape = tuple[int, ...]
 ShapeLike = list[int] | tuple[int, ...]
@@ -100,6 +107,7 @@ __all__ = (
     'Emitting',
     'HashableArray',
     'MASK_DTYPE',
+    'MaskT',
     'MaskedSequence',
     'PaddingMode',
     'PaddingModeString',
@@ -118,6 +126,7 @@ __all__ = (
     'StatelessPointwise',
     'StatelessPointwiseFunctor',
     'Steppable',
+    'ValuesT',
     'asarray',
     'check_layer',
     'check_layer_with_emits',
@@ -475,15 +484,15 @@ class MaskedSequence[ValuesT: _ValuesArray, MaskT: _MaskArray](
     return Sequence(self.values, self.mask)
 
 
-def mask_invalid[ValuesT: _ValuesArray, MaskT: _MaskArray](
-    self: Sequence[ValuesT, MaskT],
+def mask_invalid[V: _ValuesArray, M: _MaskArray](
+    self: Sequence[V, M],
     mask_value: complex | None = None,
-) -> Sequence[ValuesT, MaskT]:
+) -> Sequence[V, M]:
   """Returns a sequence with invalid timesteps replaced."""
   expanded_mask = self.expanded_mask()
   if mask_value is None:
     masked_values = mx.zeros_like(self.values)
-    result_type: type[Sequence[ValuesT, MaskT]] = MaskedSequence
+    result_type: type[Sequence[V, M]] = MaskedSequence
   else:
     assert mask_value is not None  # Narrowed by the if branch above.
     masked_values = mx.full(
@@ -491,9 +500,9 @@ def mask_invalid[ValuesT: _ValuesArray, MaskT: _MaskArray](
         mask_value,
         self.values.dtype,
     )
-    result_type: type[Sequence[ValuesT, MaskT]] = Sequence
+    result_type: type[Sequence[V, M]] = Sequence
   masked_values = mx.where(expanded_mask, self.values, masked_values)
-  return result_type(cast(ValuesT, masked_values), self.mask)
+  return result_type(cast(V, masked_values), self.mask)
 
 
 # Defined outside of Sequence so mask_invalid can return MaskedSequence.
