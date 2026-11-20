@@ -768,6 +768,13 @@ def _make_all_layer_cases() -> tuple[_ZeroLengthCase, ...]:
               sl.Dense.Config(6),
           ]),
       ),
+      _ZeroLengthCase(
+          'Skip',
+          sl.Skip.Config([
+              sl.LayerNormalization.Config(),
+              sl.Dense.Config(6),
+          ]),
+      ),
   )
 
 

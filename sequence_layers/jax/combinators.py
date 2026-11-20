@@ -48,6 +48,7 @@ __all__ = (
     'Serial',
     'SerialCombinatorMixin',
     'SerialModules',
+    'Skip',
     'WrapperMixin',
     # go/keep-sorted end
 )
@@ -324,6 +325,47 @@ class SerialCombinatorMixin:
       assert child_layer.name is not None
       utils.insert_with_unique_key(emits, child_layer.name, emits_i)
     return x, emits
+
+  @nn.nowrap
+  def _step_without_emits(
+      self,
+      x: types.Sequence,
+      state: types.State,
+      *,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> tuple[types.Sequence, types.State]:
+    """Applies the layer to a block of inputs without computing emits."""
+    new_state = []
+    constants = _copy_constants(constants)
+    if not isinstance(state, tuple) or len(self.layers) != len(state):
+      raise ValueError(
+          f'{type(self)=} {self.path=} received unexpected state structure:'
+          f' {len(self.layers)=} !='
+          f' {len(state) if isinstance(state, tuple) else state}: {state=}'
+          f' {[type(l) for l in self.layers]=}'
+      )
+
+    for child_layer, state_i in zip(self.layers, state):
+      x, state_i = child_layer.step(
+          x, state_i, training=training, constants=constants
+      )
+      new_state.append(state_i)
+    return x, tuple(new_state)
+
+  @nn.nowrap
+  def _layer_without_emits(
+      self,
+      x: types.Sequence,
+      *,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> types.Sequence:
+    """Applies the layer to the input sequence without computing emits."""
+    constants = _copy_constants(constants)
+    for child_layer in self.layers:
+      x = child_layer.layer(x, training=training, constants=constants)
+    return x
 
 
 class Serial(SerialCombinatorMixin, types.Emitting):
@@ -1567,6 +1609,336 @@ class HyperConnection(SerialCombinatorMixin, types.Emitting):
     )
     h_out = self._depth_connection(h, y, a_r, beta)
     return self._reshape_from_streams(h_out), new_state, body_emits
+
+
+class _SkipShortcutSerial(Serial):
+  """Serial wrapper for Skip shortcut_layers that delegates step and layer."""
+
+  @types.check_step
+  def step(
+      self,
+      x: types.Sequence,
+      state: types.State,
+      *,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> tuple[types.Sequence, types.State]:
+    return self._step_without_emits(
+        x, state, training=training, constants=constants
+    )
+
+  @types.check_layer
+  def layer(
+      self,
+      x: types.Sequence,
+      *,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> types.Sequence:
+    return self._layer_without_emits(x, training=training, constants=constants)
+
+
+class Skip(SerialCombinatorMixin, types.Emitting):
+  """A skip wrapper that computes `y = concat([shortcut(x), layers(x)])`.
+
+  If `shortcut_layers` is not provided, the shortcut defaults to an identity
+  mapping (`y = concat([x, layers(x)])`). Outputs are broadcast-concatenated on
+  their final channel dimension.
+  """
+
+  @dataclasses.dataclass(frozen=True)
+  class Config(types.SequenceLayerConfig):
+    """Config for Skip."""
+
+    # Sequence of layers to apply in the skip body branch.
+    layers: TypingSequence[types.SequenceLayerConfig]
+    # Optional sequence of layers to apply to the shortcut branch before
+    # concatenating. Defaults to Identity when None.
+    shortcut_layers: TypingSequence[types.SequenceLayerConfig] | None = None
+    # If true, or a sequence of boolean values for each layer in `layers`,
+    # indicates whether to share this Skip's Flax parameter scope with that
+    # layer. This is useful to avoid representing the Skip layer in the
+    # parameter tree. If child layers have conflicting parameter names, a
+    # flax.errors.NameInUseError is thrown. No parameter sharing will occur.
+    share_scope: bool | TypingSequence[bool] = False
+    # An optional name for the layer.
+    name: str | None = None
+
+    def make(self) -> 'Skip':
+      return Skip(self, name=self.name)
+
+  config: Config
+
+  def setup(self) -> None:
+    self.layers = tuple(l.make() for l in self.config.layers)
+    if self.config.share_scope:
+      utils.setup_shared_scope(self, self.layers, self.config.share_scope)
+
+    if self.config.shortcut_layers is None:
+      self.shortcut_layer = simple.Identity()
+    else:
+      self.shortcut_layer = _SkipShortcutSerial(
+          Serial.Config(layers=self.config.shortcut_layers)
+      )
+
+    if self.shortcut_layer.output_ratio != super().output_ratio:
+      raise ValueError(
+          'Skip layers and shortcut_layers must have the same output '
+          f'ratio {super().output_ratio} != '
+          f'{self.shortcut_layer.output_ratio}.'
+      )
+    if self.shortcut_layer.input_latency != super().input_latency:
+      raise ValueError(
+          f'{self.name}: Skip layers and shortcut_layers must have the same'
+          f' input latency {super().input_latency} !='
+          f' {self.shortcut_layer.input_latency}. ({self.layers=},'
+          f' {self.shortcut_layer=})'
+      )
+    if self.supports_step and (
+        self.shortcut_layer.output_latency != super().output_latency
+    ):
+      raise ValueError(
+          f'{self.name}: Skip layers and shortcut_layers must have the same'
+          f' output latency {super().output_latency} !='
+          f' {self.shortcut_layer.output_latency}. ({self.layers=},'
+          f' {self.shortcut_layer=})'
+      )
+
+  @property
+  def supports_step(self) -> bool:
+    return super().supports_step and self.shortcut_layer.supports_step
+
+  @property
+  def input_latency(self) -> int:
+    return self.get_accumulated_input_latency(0)
+
+  @property
+  def output_latency(self) -> int:
+    return self.get_accumulated_output_latency(0)
+
+  @functools.cached_property
+  def receptive_field(self) -> types.ReceptiveField:
+    return utils.reduce_receptive_field_per_step(self.receptive_field_per_step)
+
+  @functools.cached_property
+  def receptive_field_per_step(self) -> dict[int, types.ReceptiveField]:
+    layers_rf_per_step = super().receptive_field_per_step
+    shortcut_rf_per_step = self.shortcut_layer.receptive_field_per_step
+    layers_output_ratio = super().output_ratio
+    shortcut_output_ratio = self.shortcut_layer.output_ratio
+    types.validate_receptive_field_per_step(layers_rf_per_step)
+    types.validate_receptive_field_per_step(shortcut_rf_per_step)
+    steps = range(math.lcm(len(layers_rf_per_step), len(shortcut_rf_per_step)))
+    rf_per_step = {}
+    for step in steps:
+      rf_abs = utils.receptive_field_union(
+          utils.receptive_field_at(
+              layers_rf_per_step, layers_output_ratio, step
+          ),
+          utils.receptive_field_at(
+              shortcut_rf_per_step, shortcut_output_ratio, step
+          ),
+      )
+      if rf_abs is not None:
+        offset = step // layers_output_ratio
+        rf_per_step[step] = (rf_abs[0] - offset, rf_abs[1] - offset)
+      else:
+        rf_per_step[step] = None
+    types.validate_receptive_field_per_step(rf_per_step)
+    return rf_per_step
+
+  def get_accumulated_input_latency(self, input_latency: int) -> int:
+    latency = super().get_accumulated_input_latency(input_latency)
+    shortcut_latency = self.shortcut_layer.get_accumulated_input_latency(
+        input_latency
+    )
+    if latency != shortcut_latency:
+      raise ValueError(
+          'Skip layers and shortcut_layers must have the same input'
+          f' latency {latency} != {shortcut_latency}. ({self.layers=},'
+          f' {self.shortcut_layer=})'
+      )
+    return latency
+
+  def get_accumulated_output_latency(self, output_latency: int) -> int:
+    latency = super().get_accumulated_output_latency(output_latency)
+    shortcut_latency = self.shortcut_layer.get_accumulated_output_latency(
+        output_latency
+    )
+    if latency != shortcut_latency:
+      raise ValueError(
+          'Skip layers and shortcut_layers must have the same output'
+          f' latency {latency} != {shortcut_latency}. ({self.layers=},'
+          f' {self.shortcut_layer=})'
+      )
+    return latency
+
+  @property
+  def block_size(self) -> int:
+    if self.shortcut_layer:
+      return int(np.lcm(super().block_size, self.shortcut_layer.block_size))
+    return super().block_size
+
+  @nn.nowrap
+  def get_output_shape(
+      self,
+      input_shape: types.ShapeLike,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.Shape:
+    layer_shape = super().get_output_shape(
+        input_shape, constants=_copy_constants(constants)
+    )
+    shortcut_shape = self.shortcut_layer.get_output_shape(
+        input_shape, constants=_copy_constants(constants)
+    )
+    return utils.sequence_broadcast_combine_output_channel_shape(
+        utils.CombinationMode.CONCAT, shortcut_shape, layer_shape
+    )
+
+  @nn.nowrap
+  def get_output_dtype(
+      self,
+      input_dtype: types.DType,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.DType:
+    layer_dtype = super().get_output_dtype(
+        input_dtype, constants=_copy_constants(constants)
+    )
+    shortcut_dtype = self.shortcut_layer.get_output_dtype(
+        input_dtype, constants=_copy_constants(constants)
+    )
+    return jnp.result_type(shortcut_dtype, layer_dtype)
+
+  @nn.nowrap
+  def _validate(
+      self,
+      x_spec: types.ShapeDType,
+      constants: types.Constants | None = None,
+  ) -> None:
+    self.get_output_shape(x_spec.shape, constants=constants)
+    self.get_output_dtype(x_spec.dtype, constants=constants)
+
+  @types.check_step
+  def step(
+      self,
+      x: types.Sequence,
+      state: types.State,
+      *,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> tuple[types.Sequence, types.State]:
+    self._validate(x.channel_spec, constants)
+    if not isinstance(state, tuple) or len(state) != 2:
+      raise ValueError(
+          f'{type(self)=} {self.path=} received unexpected state structure:'
+          f' expected (body_state, shortcut_state), got {state=}.'
+      )
+    body_state, shortcut_state = state
+    y_body, body_state = super()._step_without_emits(
+        x, body_state, training=training, constants=_copy_constants(constants)
+    )
+    y_shortcut, shortcut_state = self.shortcut_layer.step(
+        x,
+        shortcut_state,
+        training=training,
+        constants=_copy_constants(constants),
+    )
+    y = utils.sequence_broadcast_concat(y_shortcut, y_body)
+    return y, (body_state, shortcut_state)
+
+  @types.check_step_with_emits
+  def step_with_emits(
+      self,
+      x: types.Sequence,
+      state: types.State,
+      *,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> tuple[types.Sequence, types.State, types.Emits]:
+    self._validate(x.channel_spec, constants)
+    if not isinstance(state, tuple) or len(state) != 2:
+      raise ValueError(
+          f'{type(self)=} {self.path=} received unexpected state structure:'
+          f' expected (body_state, shortcut_state), got {state=}.'
+      )
+    body_state, shortcut_state = state
+    y_body, body_state, body_emits = super().step_with_emits(
+        x, body_state, training=training, constants=_copy_constants(constants)
+    )
+    y_shortcut, shortcut_state, shortcut_emits = (
+        self.shortcut_layer.step_with_emits(
+            x,
+            shortcut_state,
+            training=training,
+            constants=_copy_constants(constants),
+        )
+    )
+    y = utils.sequence_broadcast_concat(y_shortcut, y_body)
+    return y, (body_state, shortcut_state), (body_emits, shortcut_emits)
+
+  @types.check_layer
+  def layer(
+      self,
+      x: types.Sequence,
+      *,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> types.Sequence:
+    self._validate(x.channel_spec, constants)
+    y_body = super()._layer_without_emits(
+        x, training=training, constants=_copy_constants(constants)
+    )
+    y_shortcut = self.shortcut_layer.layer(
+        x,
+        training=training,
+        constants=_copy_constants(constants),
+    )
+    return utils.sequence_broadcast_concat(y_shortcut, y_body)
+
+  @types.check_layer_with_emits
+  def layer_with_emits(
+      self,
+      x: types.Sequence,
+      *,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> tuple[types.Sequence, types.Emits]:
+    self._validate(x.channel_spec, constants)
+    y_body, body_emits = super().layer_with_emits(
+        x, training=training, constants=_copy_constants(constants)
+    )
+    y_shortcut, shortcut_emits = self.shortcut_layer.layer_with_emits(
+        x,
+        training=training,
+        constants=_copy_constants(constants),
+    )
+    y = utils.sequence_broadcast_concat(y_shortcut, y_body)
+    return y, (body_emits, shortcut_emits)
+
+  def get_initial_state(
+      self,
+      batch_size: int,
+      input_spec: types.ShapeDType,
+      *,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> types.State:
+    self._validate(input_spec, constants)
+    body_state = super().get_initial_state(
+        batch_size,
+        input_spec,
+        training=training,
+        constants=_copy_constants(constants),
+    )
+    shortcut_state = self.shortcut_layer.get_initial_state(
+        batch_size,
+        input_spec,
+        training=training,
+        constants=_copy_constants(constants),
+    )
+    return body_state, shortcut_state
 
 
 def _finalize_repeat_scanned_emits(

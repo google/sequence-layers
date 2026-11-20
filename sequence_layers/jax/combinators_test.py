@@ -1800,6 +1800,516 @@ class HyperConnectionTest(test_utils.SequenceLayerTest):
     l.step(x, state, training=True, constants=constants)
 
 
+class SkipTest(test_utils.SequenceLayerTest):
+
+  def test_noop(self):
+    key = jax.random.PRNGKey(1234)
+    l = combinators.Skip.Config([]).make()
+
+    batch_size, time, channels = 2, 5, 3
+    x = test_utils.random_sequence(batch_size, time, channels)
+    l = self.init_and_bind_layer(key, l, x)
+
+    self.assertEqual(l.block_size, 1)
+    self.assertEqual(l.output_ratio, 1)
+    self.assertTrue(l.supports_step)
+    self.assertEqual(l.input_latency, 0)
+    self.assertEqual(l.output_latency, 0)
+    self.assertEqual(l.get_output_shape(x.channel_shape), (6,))
+    y = self.verify_contract(l, x, training=False)
+    self.assertEmpty(jax.tree_util.tree_leaves(l.variables))
+    self.assertSequencesEqual(
+        y,
+        x.apply_values_masked(lambda v: jnp.concatenate([v, v], axis=-1)),
+    )
+
+  def test_skip(self):
+    key = jax.random.PRNGKey(1234)
+    l = combinators.Skip.Config(
+        [
+            simple.Add.Config(-2.0),
+            simple.Scale.Config(3.0),
+        ],
+        name='skip',
+    ).make()
+
+    batch_size, time, channels = 2, 5, 4
+    x = test_utils.random_sequence(batch_size, time, channels, random_mask=True)
+    l = self.init_and_bind_layer(key, l, x)
+
+    self.assertEqual(l.block_size, 1)
+    self.assertEqual(l.output_ratio, 1)
+    self.assertTrue(l.supports_step)
+    self.assertEqual(l.input_latency, 0)
+    self.assertEqual(l.output_latency, 0)
+    self.assertEqual(l.name, 'skip')
+    self.assertEqual(l.get_output_shape(x.channel_shape), (8,))
+
+    y = self.verify_contract(l, x, training=False)
+    expected = types.Sequence(
+        jnp.concatenate([x.values, 3.0 * (x.values - 2.0)], axis=-1),
+        x.mask,
+    ).mask_invalid()
+    self.assertSequencesClose(y, expected)
+
+  def test_skip_stateful_and_with_shortcut(self):
+    key = jax.random.PRNGKey(1234)
+    l = combinators.Skip.Config(
+        [
+            convolution.Conv1D.Config(
+                filters=2,
+                kernel_size=3,
+                strides=2,
+                padding='causal',
+                name='conv1',
+            ),
+            convolution.Conv1D.Config(
+                filters=4,
+                kernel_size=2,
+                strides=1,
+                padding='causal',
+                name='conv2',
+            ),
+        ],
+        shortcut_layers=[
+            convolution.Conv1D.Config(
+                filters=3,
+                kernel_size=2,
+                strides=2,
+                padding='causal',
+                name='shortcut_conv',
+            ),
+        ],
+        name='skip',
+    ).make()
+
+    batch_size, channels = 2, 1
+    x = test_utils.random_sequence(batch_size, 2, channels)
+    l = self.init_and_bind_layer(key, l, x)
+
+    self.assertEqual(l.block_size, 2)
+    self.assertEqual(l.output_ratio, fractions.Fraction(1, 2))
+    self.assertTrue(l.supports_step)
+    self.assertEqual(l.input_latency, 0)
+    self.assertEqual(l.output_latency, 0)
+
+    chex.assert_trees_all_equal_shapes_and_dtypes(
+        flax.core.meta.unbox(l.variables),
+        {
+            'params': {
+                'conv1': {
+                    'bias': jnp.zeros((2,)),
+                    'kernel': jnp.zeros((3, 1, 2)),
+                },
+                'conv2': {
+                    'bias': jnp.zeros((4,)),
+                    'kernel': jnp.zeros((2, 2, 4)),
+                },
+                'shortcut_layer': {
+                    'shortcut_conv': {
+                        'bias': jnp.zeros((3,)),
+                        'kernel': jnp.zeros((2, 1, 3)),
+                    },
+                },
+            },
+        },
+    )
+
+    for time in range(1, 2 * l.block_size + 2):
+      x = test_utils.random_sequence(batch_size, time, channels)
+      self.assertEqual(l.get_output_shape(x.channel_shape), (7,))
+      self.verify_contract(l, x, training=False)
+
+  @parameterized.parameters(
+      ((), 4, (5,)),
+      ((3,), 4, (7,)),
+      ((5, 2), 4, (5, 6)),
+  )
+  def test_multidimensional_and_broadcast_shapes(
+      self, input_channel_shape, dense_features, expected_output_shape
+  ):
+    key = jax.random.PRNGKey(1234)
+    body = [dense.Dense.Config(dense_features)]
+    if not input_channel_shape:
+      body = [
+          simple.ExpandDims.Config(axis=-1),
+          dense.Dense.Config(dense_features),
+      ]
+    l = combinators.Skip.Config(body).make()
+    x = test_utils.random_sequence(2, 4, *input_channel_shape)
+    l = self.init_and_bind_layer(key, l, x)
+    self.assertEqual(l.get_output_shape(x.channel_shape), expected_output_shape)
+    self.verify_contract(l, x, training=False)
+
+  def test_incompatible_shapes_raise(self):
+    key = jax.random.PRNGKey(1234)
+    l = combinators.Skip.Config(
+        [dense.DenseShaped.Config([4, 2])],
+    ).make()
+    x = test_utils.random_sequence(2, 3, 5, 2)
+    with self.assertRaises(ValueError):
+      self.init_and_bind_layer(key, l, x)
+
+  def test_non_steppable(self):
+    l = combinators.Skip.Config([
+        convolution.Conv1D.Config(
+            filters=2, kernel_size=2, strides=1, padding='causal_valid'
+        ),
+        test_utils.NonSteppableLayer.Config(),
+    ]).make()
+    key = jax.random.PRNGKey(1234)
+    x = test_utils.random_sequence(2, 4, 3)
+    l = self.init_and_bind_layer(key, l, x)
+    self.assertFalse(l.supports_step)
+    self.verify_contract(l, x, training=False)
+
+  def test_output_ratio_and_latency_mismatch(self):
+    key = jax.random.PRNGKey(1234)
+    x = test_utils.random_sequence(2, 6, 3)
+
+    # Matching lookahead latency between body and shortcut succeeds.
+    l_valid = combinators.Skip.Config(
+        [
+            convolution.Conv1D.Config(
+                filters=2,
+                kernel_size=5,
+                strides=3,
+                padding='reverse_causal_valid',
+            ),
+        ],
+        shortcut_layers=[
+            convolution.Conv1D.Config(
+                filters=1,
+                kernel_size=5,
+                strides=3,
+                padding='reverse_causal_valid',
+            ),
+        ],
+    ).make()
+    l_valid = self.init_and_bind_layer(key, l_valid, x)
+    self.assertEqual(l_valid.input_latency, 4)
+    self.assertEqual(l_valid.output_latency, 1)
+    self.verify_contract(l_valid, x, training=False)
+
+    # Output ratio mismatch raises.
+    l_bad_ratio = combinators.Skip.Config([
+        convolution.Conv1D.Config(
+            filters=2, kernel_size=2, strides=2, padding='causal_valid'
+        ),
+    ]).make()
+    with self.assertRaises(ValueError):
+      self.init_and_bind_layer(key, l_bad_ratio, x)
+
+    # Input latency mismatch raises.
+    l_bad_latency = combinators.Skip.Config(
+        [
+            convolution.Conv1D.Config(
+                filters=2,
+                kernel_size=5,
+                strides=3,
+                padding='reverse_causal_valid',
+            ),
+        ],
+        shortcut_layers=[
+            convolution.Conv1D.Config(
+                filters=1,
+                kernel_size=3,
+                strides=3,
+                padding='reverse_causal_valid',
+            ),
+        ],
+    ).make()
+    with self.assertRaises(ValueError):
+      self.init_and_bind_layer(key, l_bad_latency, x)
+
+  def test_constants(self):
+    key = jax.random.PRNGKey(1234)
+    x = test_utils.random_sequence(2, 3, 5)
+    l = combinators.Skip.Config(
+        [test_utils.AssertConstantsLayer.Config()],
+        shortcut_layers=[test_utils.AssertConstantsLayer.Config()],
+    ).make()
+    constants = {'test': jnp.zeros(())}
+    l = self.init_and_bind_layer(key, l, x, constants=constants)
+    with self.assertRaises(ValueError):
+      l.get_initial_state(1, x.channel_spec, training=False)
+    state = l.get_initial_state(
+        1, x.channel_spec, training=False, constants=constants
+    )
+    with self.assertRaises(ValueError):
+      l.layer(x, training=True)
+    with self.assertRaises(ValueError):
+      l.step(x, state, training=True)
+    l.layer(x, training=True, constants=constants)
+    l.step(x, state, training=True, constants=constants)
+
+  def test_emits(self):
+    key = jax.random.PRNGKey(1234)
+    l = combinators.Skip.Config(
+        [simple.Emit.Config(name='emit')],
+        shortcut_layers=[simple.Emit.Config(name='shortcut_emit')],
+    ).make()
+    x = test_utils.random_sequence(2, 8, 3)
+    l = self.init_and_bind_layer(key, l, x)
+    y, emits = l.layer_with_emits(x, training=False)
+
+    body_emits, shortcut_emits = emits
+    self.assertEqual(body_emits['emit'].values.shape, (2, 8, 3))
+    self.assertEqual(shortcut_emits['shortcut_emit'].values.shape, (2, 8, 3))
+    self.assertEqual(y.values.shape, (2, 8, 6))
+    self.verify_contract(l, x, training=False)
+
+  @parameterized.parameters(
+      (jnp.float32, jnp.float32, jnp.float32, jnp.float32),
+      (jnp.float32, jnp.bfloat16, jnp.float32, jnp.float32),
+      (jnp.float32, jnp.bfloat16, jnp.bfloat16, jnp.bfloat16),
+      (jnp.int8, jnp.int32, jnp.int8, jnp.int32),
+      (jnp.int8, jnp.float32, jnp.int8, jnp.float32),
+  )
+  def test_dtype_promotion(
+      self, input_dtype, body_dtype, shortcut_dtype, expected_output_dtype
+  ):
+    l = (
+        combinators.Skip.Config(
+            [simple.Cast.Config(body_dtype)],
+            shortcut_layers=[simple.Cast.Config(shortcut_dtype)],
+        )
+        .make()
+        .bind({})
+    )
+
+    x = test_utils.random_sequence(2, 3, 5, dtype=input_dtype)
+    y = l.layer(x, training=False)
+
+    self.assertEqual(l.get_output_dtype(x.dtype), expected_output_dtype)
+    self.assertEqual(y.dtype, expected_output_dtype)
+    test_receptive_field = (
+        jnp.issubdtype(input_dtype, jnp.inexact)
+        and jnp.issubdtype(body_dtype, jnp.inexact)
+        and jnp.issubdtype(shortcut_dtype, jnp.inexact)
+    )
+    self.verify_contract(
+        l, x, training=False, test_receptive_field=test_receptive_field
+    )
+
+  def test_share_scope_and_invalid_state(self):
+    key = jax.random.PRNGKey(1234)
+    l = combinators.Skip.Config(
+        [
+            convolution.Conv1D.Config(
+                filters=1,
+                kernel_size=2,
+                strides=1,
+                padding='causal',
+                name='conv1',
+            ),
+            convolution.Conv1D.Config(
+                filters=2,
+                kernel_size=2,
+                strides=1,
+                padding='causal',
+                name='conv2',
+            ),
+        ],
+        share_scope=[True, False],
+        name='skip',
+    ).make()
+
+    x = test_utils.random_sequence(2, 3, 1)
+    l = self.init_and_bind_layer(key, l, x)
+    chex.assert_trees_all_equal_shapes_and_dtypes(
+        flax.core.meta.unbox(l.variables),
+        {
+            'params': {
+                'bias': jnp.zeros((1,)),
+                'kernel': jnp.zeros((2, 1, 1)),
+                'conv2': {
+                    'bias': jnp.zeros((2,)),
+                    'kernel': jnp.zeros((2, 1, 2)),
+                },
+            }
+        },
+    )
+    self.verify_contract(l, x, training=False)
+
+    with self.assertRaisesRegex(ValueError, 'unexpected state structure'):
+      l.step(x, (), training=False)
+    with self.assertRaisesRegex(ValueError, 'unexpected state structure'):
+      l.step(x, ((), ()), training=False)
+    with self.assertRaisesRegex(ValueError, 'unexpected state structure'):
+      l.step_with_emits(x, (), training=False)
+
+  def test_step_and_layer_do_not_call_with_emits(self):
+    class ForbidEmitsLayer(
+        types.PreservesType, types.PreservesShape, types.SequenceLayer
+    ):
+      """Stateful layer whose *_with_emits methods raise AssertionError."""
+
+      @dataclasses.dataclass(frozen=True)
+      class Config(types.SequenceLayerConfig):
+        scale: float = 1.0
+        name: str | None = None
+
+        def make(self) -> types.SequenceLayer:
+          return ForbidEmitsLayer(self, name=self.name)
+
+      config: Config
+
+      @property
+      def receptive_field_per_step(self) -> dict[int, types.ReceptiveField]:
+        return {0: (0, 0)}
+
+      def get_initial_state(
+          self,
+          batch_size: int,
+          input_spec: types.ChannelSpec,
+          *,
+          training: bool,
+          constants: types.Constants | None = None,
+      ) -> types.State:
+        del input_spec, training, constants
+        return jnp.zeros((batch_size,), dtype=jnp.int32)
+
+      @types.check_step
+      def step(
+          self,
+          x: types.Sequence,
+          state: types.State,
+          *,
+          training: bool,
+          constants: types.Constants | None = None,
+      ) -> tuple[types.Sequence, types.State]:
+        del training, constants
+        y = x.apply_values_masked(lambda v: v * self.config.scale)
+        return y, state + x.shape[1]
+
+      @types.check_step_with_emits
+      def step_with_emits(
+          self,
+          x: types.Sequence,
+          state: types.State,
+          *,
+          training: bool,
+          constants: types.Constants | None = None,
+      ) -> tuple[types.Sequence, types.State, types.Emits]:
+        raise AssertionError('step_with_emits should not be called')
+
+      @types.check_layer
+      def layer(
+          self,
+          x: types.Sequence,
+          *,
+          training: bool,
+          constants: types.Constants | None = None,
+      ) -> types.Sequence:
+        del training, constants
+        return x.apply_values_masked(lambda v: v * self.config.scale)
+
+      @types.check_layer_with_emits
+      def layer_with_emits(
+          self,
+          x: types.Sequence,
+          *,
+          training: bool,
+          constants: types.Constants | None = None,
+      ) -> tuple[types.Sequence, types.Emits]:
+        raise AssertionError('layer_with_emits should not be called')
+
+    key = jax.random.PRNGKey(1234)
+    x = test_utils.random_sequence(2, 4, 3, random_mask=True)
+
+    # Default identity shortcut + multi-layer body.
+    l_default_shortcut = self.init_and_bind_layer(
+        key,
+        combinators.Skip.Config([
+            ForbidEmitsLayer.Config(scale=2.0),
+            ForbidEmitsLayer.Config(scale=3.0),
+        ]).make(),
+        x,
+    )
+    y_layer = l_default_shortcut.layer(x, training=False)
+    state = l_default_shortcut.get_initial_state(
+        2, x.channel_spec, training=False
+    )
+    y_step, new_state = l_default_shortcut.step(x, state, training=False)
+    expected_default = types.Sequence(
+        jnp.concatenate([x.values, 6.0 * x.values], axis=-1),
+        x.mask,
+    ).mask_invalid()
+    self.assertSequencesClose(y_layer.mask_invalid(), expected_default)
+    self.assertSequencesClose(y_step.mask_invalid(), expected_default)
+    self.assertAllEqual(new_state[0][0], jnp.array([4, 4], dtype=jnp.int32))
+    self.assertAllEqual(new_state[0][1], jnp.array([4, 4], dtype=jnp.int32))
+    self.assertEqual(new_state[1], ())
+    with self.assertRaises(AssertionError):
+      l_default_shortcut.layer_with_emits(x, training=False)
+    with self.assertRaises(AssertionError):
+      l_default_shortcut.step_with_emits(x, state, training=False)
+
+    # Explicit shortcut_layers + body layers.
+    l_with_shortcut = self.init_and_bind_layer(
+        key,
+        combinators.Skip.Config(
+            [ForbidEmitsLayer.Config(scale=2.0)],
+            shortcut_layers=[
+                ForbidEmitsLayer.Config(scale=3.0),
+                ForbidEmitsLayer.Config(scale=4.0),
+            ],
+        ).make(),
+        x,
+    )
+    y_layer = l_with_shortcut.layer(x, training=False)
+    state = l_with_shortcut.get_initial_state(2, x.channel_spec, training=False)
+    y_step, new_state = l_with_shortcut.step(x, state, training=False)
+    expected_shortcut = types.Sequence(
+        jnp.concatenate([12.0 * x.values, 2.0 * x.values], axis=-1),
+        x.mask,
+    ).mask_invalid()
+    self.assertSequencesClose(y_layer.mask_invalid(), expected_shortcut)
+    self.assertSequencesClose(y_step.mask_invalid(), expected_shortcut)
+    self.assertAllEqual(new_state[0][0], jnp.array([4, 4], dtype=jnp.int32))
+    self.assertAllEqual(new_state[1][0], jnp.array([4, 4], dtype=jnp.int32))
+    self.assertAllEqual(new_state[1][1], jnp.array([4, 4], dtype=jnp.int32))
+
+    # Shortcut-only ForbidEmitsLayer also traps *_with_emits while allowing
+    # non-emitting layer and step calls.
+    l_shortcut_only = self.init_and_bind_layer(
+        key,
+        combinators.Skip.Config(
+            [simple.Scale.Config(2.0)],
+            shortcut_layers=[ForbidEmitsLayer.Config(scale=3.0)],
+        ).make(),
+        x,
+    )
+    state = l_shortcut_only.get_initial_state(2, x.channel_spec, training=False)
+    l_shortcut_only.layer(x, training=False)
+    l_shortcut_only.step(x, state, training=False)
+    with self.assertRaises(AssertionError):
+      l_shortcut_only.layer_with_emits(x, training=False)
+    with self.assertRaises(AssertionError):
+      l_shortcut_only.step_with_emits(x, state, training=False)
+
+    # Verify Flax RNG parity between layer and layer_with_emits across both
+    # body and shortcut branches.
+    l_dropout = combinators.Skip.Config(
+        [simple.Dropout.Config(0.5, rng_collection='dropout')],
+        shortcut_layers=[simple.Dropout.Config(0.5, rng_collection='dropout')],
+    ).make()
+    x_ones = types.Sequence(
+        jnp.ones((2, 16, 4)), jnp.ones((2, 16), dtype=jnp.bool_)
+    )
+    rngs = {'dropout': jax.random.PRNGKey(42)}
+    y_no_emits = l_dropout.apply(
+        {}, x_ones, training=True, rngs=rngs, method=l_dropout.layer
+    )
+    assert isinstance(y_no_emits, types.Sequence)
+    y_with_emits, _ = l_dropout.apply(
+        {}, x_ones, training=True, rngs=rngs, method=l_dropout.layer_with_emits
+    )
+    assert isinstance(y_with_emits, types.Sequence)
+    self.assertSequencesEqual(y_no_emits, y_with_emits)
+
+
 class BidirectionalTest(test_utils.SequenceLayerTest):
 
   @parameterized.parameters(
