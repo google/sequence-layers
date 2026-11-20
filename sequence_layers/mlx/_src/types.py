@@ -1034,6 +1034,23 @@ class SequenceLayer(
 class SequenceLayerConfig(spec.SequenceLayerConfig, abc.ABC):
   """Base class for SequenceLayer configuration objects."""
 
+  def __post_init__(self) -> None:
+    """Normalizes field values after the dataclass `__init__`.
+
+    Converts mutable inputs to immutable ones, so e.g. `Serial.Config([a, b])`
+    equals `Serial.Config((a, b))`. Subclasses can extend `__post_init__` to
+    validate fields, calling `super().__post_init__()` first.
+
+    Normalizations:
+      - Lists become tuples.
+    """
+    if dataclasses.is_dataclass(self):
+      for field in dataclasses.fields(self):
+        value = getattr(self, field.name, None)
+        if isinstance(value, list):
+          # The dataclass is frozen, so assign through `object.__setattr__`.
+          object.__setattr__(self, field.name, tuple(value))
+
   @abc.abstractmethod
   @override
   def make(self) -> SequenceLayer:

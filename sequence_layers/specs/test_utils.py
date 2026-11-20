@@ -16,6 +16,7 @@
 import abc
 import inspect
 import itertools
+import sys
 import types
 from typing import Any, Callable, Iterable, Mapping, Protocol, TypeAlias, runtime_checkable
 from typing import Sequence as TypingSequence
@@ -522,6 +523,61 @@ class SequenceLayerTest[
             f'Default for {field_name} in {config_cls.__name__} does not'
             ' match!',
         )
+
+  def _public_config_classes(
+      self, *, include_non_layer_configs: bool = False
+  ) -> list[type[Any]]:
+    """Returns all public concrete Config classes loaded under `self.sl`.
+
+    Scans the already-imported `self.sl` submodules (skipping tests, examples,
+    and `test_utils`), including `Config` classes nested in layers.
+
+    Args:
+      include_non_layer_configs: When True, also include concrete dataclass
+        classes named `Config` that do not subclass `SequenceLayerConfig`.
+    """
+    sl_module: Any = self.sl
+    prefix = f'{sl_module.__name__}.'
+    excluded = {f'{prefix}test_utils', f'{prefix}attention.test_utils'}
+    modules = [
+        module
+        for name, module in list(sys.modules.items())
+        if name.startswith(prefix)
+        and not name.endswith('_test')
+        and not name.startswith(f'{prefix}examples')
+        and name not in excluded
+        and isinstance(module, types.ModuleType)
+    ]
+    configs: set[type[Any]] = set()
+    for module in modules:
+      pending = [
+          cls
+          for name, cls in vars(module).items()
+          if inspect.isclass(cls)
+          and cls.__module__ == module.__name__
+          and not name.startswith('_')
+      ]
+      while pending:
+        cls = pending.pop()
+        if issubclass(
+            cls, sl_module.SequenceLayerConfig
+        ) and not inspect.isabstract(cls):
+          configs.add(cls)
+        elif (
+            include_non_layer_configs
+            and cls.__name__ == 'Config'
+            and hasattr(cls, '__dataclass_fields__')
+            and not inspect.isabstract(cls)
+        ):
+          configs.add(cls)
+        pending.extend(
+            nested
+            for name, nested in vars(cls).items()
+            if inspect.isclass(nested)
+            and not name.startswith('_')
+            and nested.__qualname__ == f'{cls.__qualname__}.{name}'
+        )
+    return sorted(configs, key=lambda c: f'{c.__module__}.{c.__qualname__}')
 
 
 # ==============================================================================

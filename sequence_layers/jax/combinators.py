@@ -343,10 +343,6 @@ class Serial(SerialCombinatorMixin, types.Emitting):
     # An optional name for the layer.
     name: str | None = None
 
-    def __post_init__(self):
-      # Use hashable types for sequences.
-      object.__setattr__(self, 'layers', tuple(self.layers))
-
     def make(self) -> 'Serial':
       return Serial(self, name=self.name)
 
@@ -410,10 +406,6 @@ class Parallel(types.Emitting):
     share_scope: bool | TypingSequence[bool] = False
     # An optional name for the layer.
     name: str | None = None
-
-    def __post_init__(self):
-      # Use hashable types for sequences.
-      object.__setattr__(self, 'layers', tuple(self.layers))
 
     def make(self) -> 'Parallel':
       return Parallel(self, name=self.name)
@@ -653,6 +645,7 @@ class ParallelChannels(WrapperMixin, types.SequenceLayer):
     name: str | None = None
 
     def __post_init__(self):
+      super().__post_init__()
       if self.num_groups <= 0:
         raise ValueError(
             f'Expected positive integer `num_groups`, got {self.num_groups=}.'
@@ -829,12 +822,6 @@ class Residual(SerialCombinatorMixin, types.Emitting):
     share_scope: bool | TypingSequence[bool] = False
     # An optional name for the layer.
     name: str | None = None
-
-    def __post_init__(self):
-      # Use hashable types for sequences.
-      object.__setattr__(self, 'layers', tuple(self.layers))
-      if self.shortcut_layers is not None:
-        object.__setattr__(self, 'shortcut_layers', tuple(self.shortcut_layers))
 
     def make(self) -> 'Residual':
       return Residual(self, name=self.name)
@@ -1187,9 +1174,7 @@ class HyperConnection(SerialCombinatorMixin, types.Emitting):
     name: str | None = None
 
     def __post_init__(self):
-      object.__setattr__(self, 'layers', tuple(self.layers))
-      if not isinstance(self.share_scope, bool):
-        object.__setattr__(self, 'share_scope', tuple(self.share_scope))
+      super().__post_init__()
       if self.num_streams < 1:
         raise ValueError(f'{self.num_streams=} must be >= 1.')
       if self.sinkhorn_iterations < 1:
@@ -1639,6 +1624,7 @@ class Repeat(types.Emitting):
     name: str | None = None
 
     def __post_init__(self):
+      super().__post_init__()
       if self.num_repeats <= 0:
         raise ValueError(f'Expected {self.num_repeats=} > 0.')
 
@@ -2584,6 +2570,7 @@ class Blockwise(WrapperMixin, types.SequenceLayer):
     name: str | None = None
 
     def __post_init__(self):
+      super().__post_init__()
       if self.block_size <= 0:
         raise ValueError(
             f'Expected positive `block_size`, got {self.block_size=}.'

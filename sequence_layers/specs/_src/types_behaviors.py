@@ -14,8 +14,11 @@
 # pylint: disable=abstract-method
 """Generic tests for Sequence types."""
 
+import ast
 import dataclasses
 import fractions
+import inspect
+import textwrap
 from typing import Any, NamedTuple, cast, override
 import unittest.mock
 
@@ -26,6 +29,42 @@ from sequence_layers.specs import test_utils as test_utils_spec
 from sequence_layers.specs._src import types as types_spec
 
 SequenceLayerTest = test_utils_spec.SequenceLayerTest
+
+
+def _calls_super_post_init_first(post_init_fn: Any) -> bool:
+  """Returns whether `post_init_fn` starts with `super().__post_init__()`.
+
+  A leading docstring is skipped. The check inspects the AST, so a call that
+  appears only in a comment does not count.
+
+  Args:
+    post_init_fn: The `__post_init__` function to inspect.
+  """
+  source = textwrap.dedent(inspect.getsource(post_init_fn))
+  tree = ast.parse(source)
+  if len(tree.body) != 1 or not isinstance(tree.body[0], ast.FunctionDef):
+    return False
+  body = tree.body[0].body
+  if (
+      body
+      and isinstance(body[0], ast.Expr)
+      and isinstance(body[0].value, ast.Constant)
+      and isinstance(body[0].value.value, str)
+  ):
+    body = body[1:]
+  if not body or not isinstance(body[0], ast.Expr):
+    return False
+  call = body[0].value
+  return (
+      isinstance(call, ast.Call)
+      and not call.args
+      and not call.keywords
+      and isinstance(call.func, ast.Attribute)
+      and call.func.attr == '__post_init__'
+      and isinstance(call.func.value, ast.Call)
+      and isinstance(call.func.value.func, ast.Name)
+      and call.func.value.func.id == 'super'
+  )
 
 
 class ModuleSpecTest(test_utils_spec.ModuleSpecTest):
@@ -698,6 +737,156 @@ class SequenceLayerConfigTest(SequenceLayerTest):
       new_config = config.copy(field_does_not_exist=1234)
       del new_config
 
+  def test_post_init_normalizes_list_fields(self) -> None:
+    @dataclasses.dataclass(frozen=True)
+    class Config(self.sl.SequenceLayerConfig):
+      """Mock config with sequence and mapping fields."""
+
+      items: Any
+      extra: Any = None
+
+      @override
+      def make(self) -> Any:
+        return 'dummy_layer'
+
+    config_from_list = Config([1, 2], extra={'k': [3, 4]})
+    self.assertEqual(config_from_list.items, (1, 2))
+    self.assertIsInstance(config_from_list.items, tuple)
+    self.assertEqual(config_from_list.extra, {'k': [3, 4]})
+
+    self.assertEqual(Config([1, 2]), Config((1, 2)))
+    self.assertEqual(hash(Config([1, 2])), hash(Config((1, 2))))
+
+    seen_values: list[Any] = []
+    # The spec `SequenceLayerConfig` declares no `__post_init__`, so Pyrefly
+    # rejects `super().__post_init__()` unless the base is typed `Any`.
+    base_config: Any = self.sl.SequenceLayerConfig
+
+    @dataclasses.dataclass(frozen=True)
+    class ValidatingConfig(base_config):
+      """Mock config whose __post_init__ calls super().__post_init__() first."""
+
+      items: Any
+
+      def __post_init__(self) -> None:
+        super().__post_init__()
+        seen_values.append(self.items)
+        if any(x <= 0 for x in self.items):
+          raise ValueError(f'Expected positive items, got {self.items!r}.')
+
+      def make(self) -> Any:
+        return 'dummy_layer'
+
+    validated = ValidatingConfig([3, 4])
+    self.assertEqual(validated.items, (3, 4))
+    self.assertIsInstance(validated.items, tuple)
+    self.assertEqual(seen_values, [(3, 4)])
+    self.assertIsInstance(seen_values[0], tuple)
+    self.assertEqual(hash(validated), hash(ValidatingConfig((3, 4))))
+    with self.assertRaises(ValueError):
+      ValidatingConfig([3, 0])
+
+    # Negative control: skipping super().__post_init__() keeps the list and
+    # leaves the config unhashable.
+    @dataclasses.dataclass(frozen=True)
+    class SkippingSuperConfig(self.sl.SequenceLayerConfig):
+      """Mock config that omits super().__post_init__()."""
+
+      items: Any
+
+      def __post_init__(self) -> None:
+        pass
+
+      @override
+      def make(self) -> Any:
+        return 'dummy_layer'
+
+    unnormalized = SkippingSuperConfig([1, 2])
+    self.assertIsInstance(unnormalized.items, list)
+    self.assertEqual(unnormalized.items, [1, 2])
+    with self.assertRaises(TypeError):
+      hash(unnormalized)
+
+  def test_calls_super_post_init_first(self) -> None:
+    @dataclasses.dataclass(frozen=True)
+    class MissingSuper(self.sl.SequenceLayerConfig):
+      items: Any
+
+      def __post_init__(self) -> None:
+        # super().__post_init__() in a comment is ignored by AST inspection.
+        if not self.items:
+          raise ValueError('items must be non-empty.')
+
+      @override
+      def make(self) -> Any:
+        return 'dummy_layer'
+
+    # The spec `SequenceLayerConfig` declares no `__post_init__`, so Pyrefly
+    # rejects `super().__post_init__()` unless the base is typed `Any`.
+    base_config: Any = self.sl.SequenceLayerConfig
+
+    @dataclasses.dataclass(frozen=True)
+    class SuperLast(base_config):
+      items: Any
+
+      def __post_init__(self) -> None:
+        if not self.items:
+          raise ValueError('items must be non-empty.')
+        super().__post_init__()
+
+      def make(self) -> Any:
+        return 'dummy_layer'
+
+    @dataclasses.dataclass(frozen=True)
+    class WithSuper(base_config):
+      items: Any
+
+      def __post_init__(self) -> None:
+        """Docstrings before the call are allowed."""
+        super().__post_init__()
+        if not self.items:
+          raise ValueError('items must be non-empty.')
+
+      def make(self) -> Any:
+        return 'dummy_layer'
+
+    self.assertFalse(
+        _calls_super_post_init_first(MissingSuper.__dict__['__post_init__'])
+    )
+    self.assertFalse(
+        _calls_super_post_init_first(SuperLast.__dict__['__post_init__'])
+    )
+    self.assertTrue(
+        _calls_super_post_init_first(WithSuper.__dict__['__post_init__'])
+    )
+
+  def test_public_configs_call_super_post_init(self) -> None:
+    # MLX has no ported layer configs yet, so this checks nothing there until
+    # layer modules land. On JAX, jax/_src/dataclass_repr_test.py checks that
+    # the same scan finds more than 100 configs.
+    configs = self._public_config_classes()
+    checked_classes: set[type[Any]] = set()
+    missing: list[str] = []
+    for config_cls in configs:
+      for base in config_cls.__mro__:
+        if (
+            not issubclass(base, self.sl.SequenceLayerConfig)
+            or base is self.sl.SequenceLayerConfig
+            or base in checked_classes
+            or '__post_init__' not in base.__dict__
+        ):
+          continue
+        checked_classes.add(base)
+        if not _calls_super_post_init_first(base.__dict__['__post_init__']):
+          missing.append(f'{base.__module__}.{base.__qualname__}')
+
+    self.assertEmpty(
+        missing,
+        'Config.__post_init__ overrides not starting with '
+        'super().__post_init__(): '
+        + ', '.join(missing),
+    )
+
   def test_copy_raises_on_mutable_attribute(self) -> None:
     @dataclasses.dataclass(slots=True)
     class ConfigWithSequence(self.sl.SequenceLayerConfig):
@@ -709,7 +898,7 @@ class SequenceLayerConfigTest(SequenceLayerTest):
       def make(self) -> Any:
         return 'dummy_layer'
 
-    config = ConfigWithSequence(seq=[1, 2, 3])
+    config = ConfigWithSequence(seq={1, 2, 3})
     with self.assertRaises(TypeError):
       new_config = config.copy()
       del new_config

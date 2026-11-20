@@ -900,6 +900,7 @@ class Conv1D(BaseConv):
     name: str | None = None
 
     def __post_init__(self):
+      super().__post_init__()
       object.__setattr__(self, 'padding', types.validate_padding(self.padding))
       _validate_conv_groups(self.filters, self.groups)
       _validate_positive_tuple((self.kernel_size,), 'kernel_size')
@@ -1085,6 +1086,7 @@ class DepthwiseConv1D(BaseConv):
     array_factory: ConvArrayConstraintFactory = ConvArrayConstraintFactory()
 
     def __post_init__(self):
+      super().__post_init__()
       object.__setattr__(self, 'padding', types.validate_padding(self.padding))
       _validate_positive_tuple((self.kernel_size,), 'kernel_size')
       _validate_positive_tuple((self.strides,), 'strides')
@@ -1281,6 +1283,7 @@ class SeparableConv1D(BaseConv):
     array_factory: ConvArrayConstraintFactory = ConvArrayConstraintFactory()
 
     def __post_init__(self):
+      super().__post_init__()
       object.__setattr__(self, 'padding', types.validate_padding(self.padding))
       _validate_positive_tuple((self.filters,), 'filters')
       _validate_positive_tuple((self.kernel_size,), 'kernel_size')
@@ -1557,6 +1560,7 @@ class Conv2D(BaseConv):
     array_factory: ConvArrayConstraintFactory = ConvArrayConstraintFactory()
 
     def __post_init__(self):
+      super().__post_init__()
       object.__setattr__(
           self, 'time_padding', types.validate_padding(self.time_padding)
       )
@@ -1835,6 +1839,7 @@ class Conv3D(BaseConv):
     name: str | None = None
 
     def __post_init__(self):
+      super().__post_init__()
       object.__setattr__(
           self, 'time_padding', types.validate_padding(self.time_padding)
       )
@@ -2096,6 +2101,7 @@ class Conv1DTranspose(types.SequenceLayer):
     name: str | None = None
 
     def __post_init__(self):
+      super().__post_init__()
       object.__setattr__(self, 'padding', types.validate_padding(self.padding))
 
       if self.padding in (
@@ -2419,6 +2425,7 @@ class Conv2DTranspose(types.SequenceLayer):
     name: str | None = None
 
     def __post_init__(self):
+      super().__post_init__()
       object.__setattr__(
           self, 'time_padding', types.validate_padding(self.time_padding)
       )
@@ -2849,6 +2856,7 @@ class SincFilter1D(BaseConv):
     name: str | None = None
 
     def __post_init__(self):
+      super().__post_init__()
       if self.kernel_size <= 0:
         raise ValueError(f'{self.kernel_size=} must be positive.')
       if self.strides <= 0:
@@ -2980,6 +2988,7 @@ class SincFilter1DTranspose(types.SequenceLayer):
     name: str | None = None
 
     def __post_init__(self):
+      super().__post_init__()
       if self.kernel_size <= 0:
         raise ValueError(f'{self.kernel_size=} must be positive.')
       if self.strides <= 0:

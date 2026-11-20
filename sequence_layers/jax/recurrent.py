@@ -110,6 +110,7 @@ class LSTM(types.SequenceLayer):
     name: str | None = None
 
     def __post_init__(self):
+      super().__post_init__()
       if self.units <= 0:
         raise ValueError(
             f'Expected positive integer `units`, got {self.units=}.'
@@ -329,6 +330,7 @@ class GRU(types.SequenceLayer):
     name: str | None = None
 
     def __post_init__(self):
+      super().__post_init__()
       if self.units <= 0:
         raise ValueError(
             f'Expected positive integer `units`, got {self.units=}.'
@@ -656,6 +658,7 @@ class RGLRU(types.SequenceLayer):
     name: str | None = None
 
     def __post_init__(self):
+      super().__post_init__()
       if self.units <= 0:
         raise ValueError(
             f'Expected positive integer `units`, got {self.units=}.'

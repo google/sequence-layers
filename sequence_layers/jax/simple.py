@@ -178,6 +178,7 @@ class Scale(StatelessPointwiseBroadcasting):
     name: str | None = None
 
     def __post_init__(self):
+      super().__post_init__()
       object.__setattr__(self, 'scale', _to_hashable_array(self.scale))
 
     def make(self) -> 'Scale':
@@ -227,9 +228,9 @@ class Affine(types.PreservesType, types.Stateless):
     name: str | None = None
 
     def __post_init__(self):
-      object.__setattr__(
-          self, 'shape', () if self.shape is None else tuple(self.shape)
-      )
+      super().__post_init__()
+      if self.shape is None:
+        object.__setattr__(self, 'shape', ())
 
     def make(self) -> 'Affine':
       return Affine(self, name=self.name)
@@ -306,6 +307,7 @@ class Add(StatelessPointwiseBroadcasting):
     name: str | None = None
 
     def __post_init__(self):
+      super().__post_init__()
       object.__setattr__(self, 'shift', _to_hashable_array(self.shift))
 
     def make(self) -> 'Add':
@@ -348,6 +350,7 @@ class Maximum(StatelessPointwiseBroadcasting):
     name: str | None = None
 
     def __post_init__(self):
+      super().__post_init__()
       object.__setattr__(self, 'maximum', _to_hashable_array(self.maximum))
 
     def make(self) -> 'Maximum':
@@ -390,6 +393,7 @@ class Mod(StatelessPointwiseBroadcasting):
     name: str | None = None
 
     def __post_init__(self):
+      super().__post_init__()
       object.__setattr__(self, 'divisor', _to_hashable_array(self.divisor))
 
     def make(self) -> 'Mod':
@@ -449,6 +453,7 @@ class Minimum(StatelessPointwiseBroadcasting):
     name: str | None = None
 
     def __post_init__(self):
+      super().__post_init__()
       object.__setattr__(self, 'minimum', _to_hashable_array(self.minimum))
 
     def make(self) -> 'Minimum':
@@ -513,13 +518,9 @@ class _ReduceChannels(
     name: str | None = None
 
     def __post_init__(self):
-      # Use hashable types for sequences.
-      if self.axis is None:
-        pass
-      elif isinstance(self.axis, int):
+      super().__post_init__()
+      if isinstance(self.axis, int):
         object.__setattr__(self, 'axis', (self.axis,))
-      else:
-        object.__setattr__(self, 'axis', tuple(self.axis))
 
     def make(self) -> '_ReduceChannels':
       raise NotImplementedError()
@@ -944,6 +945,7 @@ class GradientClipping(types.PreservesType, types.StatelessPointwise):
     name: str | None = None
 
     def __post_init__(self):
+      super().__post_init__()
       if self.clip_value <= 0:
         raise ValueError(
             f'Expected positive `clip_value`, got {self.clip_value=}.'
@@ -1932,10 +1934,6 @@ class Slice(types.PreservesType, types.Stateless):
     # An optional name for the layer.
     name: str | None = None
 
-    def __post_init__(self):
-      # Use hashable types for sequences.
-      object.__setattr__(self, 'slices', tuple(self.slices))
-
     def as_slices(self) -> tuple[slice | int | None, ...]:
       return tuple(
           slice(*s) if isinstance(s, tuple) else s for s in self.slices
@@ -2083,6 +2081,7 @@ class OneHot(types.Stateless):
     name: str | None = None
 
     def __post_init__(self):
+      super().__post_init__()
       if self.depth <= 0:
         raise ValueError(f'Expected positive `depth`, got {self.depth=}.')
 
@@ -2162,6 +2161,7 @@ class Embedding(types.Stateless):
     projectable: bool = True
 
     def __post_init__(self):
+      super().__post_init__()
       if self.dimension <= 0:
         raise ValueError(
             f'Expected positive `dimension`, got {self.dimension=}.'
@@ -2395,11 +2395,6 @@ class ExpandDims(types.PreservesType, types.Stateless):
     # An optional name for the layer.
     name: str | None = None
 
-    def __post_init__(self):
-      # Use hashable types for sequences.
-      if not isinstance(self.axis, int):
-        object.__setattr__(self, 'axis', tuple(self.axis))
-
     def make(self) -> 'ExpandDims':
       return ExpandDims(self, name=self.name)
 
@@ -2470,8 +2465,7 @@ class Reshape(types.PreservesType, types.Stateless):
     name: str | None = None
 
     def __post_init__(self):
-      # Use hashable types for sequences.
-      object.__setattr__(self, 'output_shape', tuple(self.output_shape))
+      super().__post_init__()
       if any(d <= 0 for d in self.output_shape):
         raise ValueError(
             'Expected positive `output_shape` dimensions, got'
@@ -2547,8 +2541,7 @@ class GlobalReshape(types.PreservesType, types.Stateless):
     name: str | None = None
 
     def __post_init__(self):
-      # Use hashable types for sequences.
-      object.__setattr__(self, 'output_shape', tuple(self.output_shape))
+      super().__post_init__()
       if not self.output_shape or any(d < 0 for d in self.output_shape):
         raise ValueError(
             'GlobalReshape requires non-empty non-negative `output_shape`, got'
@@ -2672,11 +2665,6 @@ class Transpose(_BaseTranspose):
     # An optional name for the layer.
     name: str | None = None
 
-    def __post_init__(self):
-      # Use hashable types for sequences.
-      if self.axes is not None:
-        object.__setattr__(self, 'axes', tuple(self.axes))
-
     def make(self) -> 'Transpose':
 
       if self.axes is not None and (0 in self.axes or 1 in self.axes):
@@ -2755,9 +2743,11 @@ class MoveAxis(_BaseTranspose):
     name: str | None = None
 
     def __post_init__(self):
-      to_tuple = lambda x: (x,) if isinstance(x, int) else tuple(x)
-      object.__setattr__(self, 'source', to_tuple(self.source))
-      object.__setattr__(self, 'destination', to_tuple(self.destination))
+      super().__post_init__()
+      if isinstance(self.source, int):
+        object.__setattr__(self, 'source', (self.source,))
+      if isinstance(self.destination, int):
+        object.__setattr__(self, 'destination', (self.destination,))
 
     def make(self) -> 'MoveAxis':
       source = (self.source,) if isinstance(self.source, int) else self.source
@@ -2877,7 +2867,7 @@ class Dropout(types.PreservesType, types.StatelessPointwise):
     name: str | None = None
 
     def __post_init__(self):
-      object.__setattr__(self, 'broadcast_dims', tuple(self.broadcast_dims))
+      super().__post_init__()
       if not 0.0 <= self.rate <= 1.0:
         raise ValueError(f'Dropout rate must be in [0, 1], got {self.rate=}.')
 
@@ -3160,6 +3150,7 @@ class Downsample1D(types.PreservesType, types.PreservesShape, types.Stateless):
     name: str | None = None
 
     def __post_init__(self):
+      super().__post_init__()
       if self.rate <= 0:
         raise ValueError(f'Expected positive `rate`, got {self.rate=}.')
 
@@ -3203,6 +3194,7 @@ class Upsample1D(types.PreservesType, types.PreservesShape, types.Stateless):
     name: str | None = None
 
     def __post_init__(self):
+      super().__post_init__()
       if self.rate <= 0:
         raise ValueError(f'Expected positive `rate`, got {self.rate=}.')
 
@@ -3247,6 +3239,7 @@ class Upsample2D(types.PreservesType, types.Stateless):
     name: str | None = None
 
     def __post_init__(self):
+      super().__post_init__()
       rate = utils.normalize_2tuple(self.rate)
       object.__setattr__(self, 'rate', rate)
       if any(r <= 0 for r in rate):
@@ -3515,6 +3508,7 @@ class EinopsRearrange(types.PreservesType, types.Stateless):
     name: str | None = None
 
     def __post_init__(self):
+      super().__post_init__()
       if '->' not in self.pattern:
         raise ValueError(
             f'The input pattern is not valid (got {self.pattern}).'
@@ -3588,6 +3582,7 @@ class GlobalEinopsRearrange(types.PreservesType, types.Stateless):
     name: str | None = None
 
     def __post_init__(self):
+      super().__post_init__()
       if '->' not in self.pattern:
         raise ValueError(
             f'The input pattern is not valid (got {self.pattern}).'
@@ -3683,10 +3678,6 @@ class Squeeze(types.PreservesType, types.Stateless):
 
     # An optional name for the layer.
     name: str | None = None
-
-    def __post_init__(self):
-      if self.axis is not None and not isinstance(self.axis, int):
-        object.__setattr__(self, 'axis', tuple(self.axis))
 
     def make(self) -> 'Squeeze':
 

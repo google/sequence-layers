@@ -1204,6 +1204,7 @@ class MixtureOfExperts(_MoEBase):
     name: str | None = None
 
     def __post_init__(self):
+      super().__post_init__()
       _validate_moe_config_common(
           num_experts=self.num_experts,
           top_k=self.top_k,
@@ -2488,6 +2489,7 @@ class MixtureOfExpertsMLP(_MoEBase):
     name: str | None = None
 
     def __post_init__(self):
+      super().__post_init__()
       _validate_moe_config_common(
           num_experts=self.num_experts,
           top_k=self.top_k,
@@ -2884,10 +2886,7 @@ class DenseMixtureOfExperts(_MoEBase):
     name: str | None = None
 
     def __post_init__(self):
-      # Use hashable types for sequences.
-      object.__setattr__(self, 'layers', tuple(self.layers))
-      if not isinstance(self.share_scope, bool):
-        object.__setattr__(self, 'share_scope', tuple(self.share_scope))
+      super().__post_init__()
       _validate_moe_config_common(
           num_experts=len(self.layers),
           top_k=len(self.layers),

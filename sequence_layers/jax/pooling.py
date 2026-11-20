@@ -564,6 +564,7 @@ class MinPooling1D(Pooling1DMixin, BaseMinPooling):
     name: str | None = None
 
     def __post_init__(self):
+      super().__post_init__()
       object.__setattr__(self, 'padding', types.validate_padding(self.padding))
       _validate_positive_tuple((self.pool_size,), 'pool_size')
       _validate_positive_tuple((self.strides,), 'strides')
@@ -590,6 +591,7 @@ class MaxPooling1D(Pooling1DMixin, BaseMaxPooling):
     name: str | None = None
 
     def __post_init__(self):
+      super().__post_init__()
       object.__setattr__(self, 'padding', types.validate_padding(self.padding))
       _validate_positive_tuple((self.pool_size,), 'pool_size')
       _validate_positive_tuple((self.strides,), 'strides')
@@ -619,6 +621,7 @@ class AveragePooling1D(Pooling1DMixin, BaseAveragePooling):
     name: str | None = None
 
     def __post_init__(self):
+      super().__post_init__()
       object.__setattr__(self, 'padding', types.validate_padding(self.padding))
       _validate_positive_tuple((self.pool_size,), 'pool_size')
       _validate_positive_tuple((self.strides,), 'strides')
@@ -653,6 +656,7 @@ class MinPooling2D(Pooling2DMixin, BaseMinPooling):
     name: str | None = None
 
     def __post_init__(self):
+      super().__post_init__()
       object.__setattr__(
           self, 'time_padding', types.validate_padding(self.time_padding)
       )
@@ -710,6 +714,7 @@ class MaxPooling2D(Pooling2DMixin, BaseMaxPooling):
     name: str | None = None
 
     def __post_init__(self):
+      super().__post_init__()
       object.__setattr__(
           self, 'time_padding', types.validate_padding(self.time_padding)
       )
@@ -771,6 +776,7 @@ class AveragePooling2D(Pooling2DMixin, BaseAveragePooling):
     name: str | None = None
 
     def __post_init__(self):
+      super().__post_init__()
       object.__setattr__(
           self, 'time_padding', types.validate_padding(self.time_padding)
       )
@@ -829,6 +835,7 @@ class MinPooling3D(Pooling3DMixin, BaseMinPooling):
     name: str | None = None
 
     def __post_init__(self):
+      super().__post_init__()
       object.__setattr__(
           self, 'time_padding', types.validate_padding(self.time_padding)
       )
@@ -890,6 +897,7 @@ class MaxPooling3D(Pooling3DMixin, BaseMaxPooling):
     name: str | None = None
 
     def __post_init__(self):
+      super().__post_init__()
       object.__setattr__(
           self, 'time_padding', types.validate_padding(self.time_padding)
       )
@@ -955,6 +963,7 @@ class AveragePooling3D(Pooling3DMixin, BaseAveragePooling):
     name: str | None = None
 
     def __post_init__(self):
+      super().__post_init__()
       object.__setattr__(
           self, 'time_padding', types.validate_padding(self.time_padding)
       )

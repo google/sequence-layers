@@ -658,18 +658,11 @@ class NoiseConditioning(BaseConditioning):
     name: str | None = None
 
     def __post_init__(self):
-      noise_channel_shape = tuple(self.noise_channel_shape)
-      if any(d <= 0 for d in noise_channel_shape):
+      super().__post_init__()
+      if any(d <= 0 for d in self.noise_channel_shape):
         raise ValueError(
             'All dimensions in noise_channel_shape must be positive, got:'
-            f' {noise_channel_shape}'
-        )
-      object.__setattr__(self, 'noise_channel_shape', noise_channel_shape)
-      if self.projection_channel_shape is not None:
-        object.__setattr__(
-            self,
-            'projection_channel_shape',
-            tuple(self.projection_channel_shape),
+            f' {self.noise_channel_shape}'
         )
 
     def make(self) -> 'NoiseConditioning':

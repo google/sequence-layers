@@ -171,11 +171,9 @@ class L2Normalize(types.PreservesType, types.StatelessPointwise):
     name: str | None = None
 
     def __post_init__(self):
+      super().__post_init__()
       if self.epsilon < 0:
         raise ValueError(f'{self.epsilon=} must be non-negative.')
-      # Use hashable types for sequences.
-      if not isinstance(self.axis, int):
-        object.__setattr__(self, 'axis', tuple(self.axis))
 
     def make(self) -> 'L2Normalize':
       return L2Normalize(self, name=self.name)
@@ -262,11 +260,9 @@ class LayerNormalization(types.PreservesType, types.StatelessPointwise):
     name: str | None = None
 
     def __post_init__(self):
+      super().__post_init__()
       if self.epsilon < 0:
         raise ValueError(f'{self.epsilon=} must be non-negative.')
-      # Use hashable types for sequences.
-      if not isinstance(self.axis, int):
-        object.__setattr__(self, 'axis', tuple(self.axis))
 
     def make(self) -> 'LayerNormalization':
       return LayerNormalization(self, name=self.name)
@@ -448,11 +444,9 @@ class RMSNormalization(types.PreservesType, types.StatelessPointwise):
     name: str | None = None
 
     def __post_init__(self):
+      super().__post_init__()
       if self.epsilon < 0:
         raise ValueError(f'{self.epsilon=} must be non-negative.')
-      # Use hashable types for sequences.
-      if not isinstance(self.axis, int):
-        object.__setattr__(self, 'axis', tuple(self.axis))
 
     def make(self) -> 'RMSNormalization':
       return RMSNormalization(self, name=self.name)
@@ -569,6 +563,7 @@ class BatchNormalization(types.PreservesType, types.StatelessPointwise):
     name: str | None = None
 
     def __post_init__(self):
+      super().__post_init__()
       if self.epsilon < 0:
         raise ValueError(f'{self.epsilon=} must be non-negative.')
 
@@ -862,6 +857,7 @@ class GroupNormalization(types.PreservesType, types.StatelessPointwise):
     name: str | None = None
 
     def __post_init__(self):
+      super().__post_init__()
       if self.num_groups <= 0:
         raise ValueError(f'{self.num_groups=} must be positive.')
       if self.epsilon < 0:
@@ -1223,11 +1219,9 @@ class InstanceNormalization(types.PreservesType, types.StatelessPointwise):
     name: str | None = None
 
     def __post_init__(self):
+      super().__post_init__()
       if self.epsilon < 0:
         raise ValueError(f'{self.epsilon=} must be non-negative.')
-      # Use hashable types for sequences.
-      if not isinstance(self.axis, int):
-        object.__setattr__(self, 'axis', tuple(self.axis))
 
     def make(self) -> 'InstanceNormalization':
       return InstanceNormalization(self, name=self.name)

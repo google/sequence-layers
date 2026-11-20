@@ -89,6 +89,7 @@ class Dense(types.Stateless, utils.EinsumCommon):
     quantization_provider: types.QuantizationProviderT | None = None
 
     def __post_init__(self):
+      super().__post_init__()
       if self.features <= 0:
         raise ValueError(
             f'Expected positive integer `features`, got {self.features=}.'
@@ -212,8 +213,7 @@ class DenseShaped(types.Stateless, utils.EinsumCommon):
     quantization_provider: types.QuantizationProviderT | None = None
 
     def __post_init__(self):
-      # Use hashable types for sequences.
-      object.__setattr__(self, 'output_shape', tuple(self.output_shape))
+      super().__post_init__()
       if any(d <= 0 for d in self.output_shape):
         raise ValueError(
             'Expected positive output_shape dimensions, got'
@@ -378,8 +378,7 @@ class EinsumDense(types.Stateless, utils.EinsumCommon):
     quantization_provider: types.QuantizationProviderT | None = None
 
     def __post_init__(self):
-      # Use hashable types for sequences.
-      object.__setattr__(self, 'output_shape', tuple(self.output_shape))
+      super().__post_init__()
       if any(d is not None and d <= 0 for d in self.output_shape):
         raise ValueError(
             'Expected positive output_shape dimensions, got'

@@ -361,23 +361,14 @@ class SequenceLayerConfigReprTest(test_utils.SequenceLayerTest):
 
   def test_all_builtin_configs_have_sl_prefix(self):
     """Every public built-in config renders as `sl.<qualname>`."""
-    modules = [
-        module
-        for name, module in list(sys.modules.items())
-        if name.startswith('sequence_layers.jax.')
-        and not name.endswith('_test')
-        and name != 'sequence_layers.jax.test_utils'
-    ]
-    num_configs = 0
-    for module in modules:
-      for config_cls in _public_config_classes(module):
-        num_configs += 1
-        with self.subTest(config_cls.__qualname__):
-          # pylint: disable=protected-access
-          repr_name = dataclass_repr._config_repr_name(config_cls)
-          # pylint: enable=protected-access
-          self.assertEqual(repr_name, f'sl.{config_cls.__qualname__}')
-    self.assertGreater(num_configs, 100)
+    configs = self._public_config_classes()
+    for config_cls in configs:
+      with self.subTest(config_cls.__qualname__):
+        # pylint: disable=protected-access
+        repr_name = dataclass_repr._config_repr_name(config_cls)
+        # pylint: enable=protected-access
+        self.assertEqual(repr_name, f'sl.{config_cls.__qualname__}')
+    self.assertGreater(len(configs), 100)
 
 
 class DataclassReprMixinTest(test_utils.SequenceLayerTest):
@@ -625,34 +616,6 @@ class DataclassReprMixinTest(test_utils.SequenceLayerTest):
           and nested.__qualname__ == f'{cls.__qualname__}.{name}'
       )
     self.assertGreaterEqual(num_non_layer_dataclasses, 15)
-
-
-def _public_config_classes(
-    module: pytypes.ModuleType,
-) -> list[type[types.SequenceLayerConfig]]:
-  """Returns public (possibly nested) configs defined in `module`."""
-  configs = []
-  pending = [
-      cls
-      for name, cls in vars(module).items()
-      if inspect.isclass(cls)
-      and cls.__module__ == module.__name__
-      and not name.startswith('_')
-  ]
-  while pending:
-    cls = pending.pop()
-    if issubclass(cls, types.SequenceLayerConfig) and not inspect.isabstract(
-        cls
-    ):
-      configs.append(cls)
-    pending.extend(
-        nested
-        for name, nested in vars(cls).items()
-        if inspect.isclass(nested)
-        and not name.startswith('_')
-        and nested.__qualname__ == f'{cls.__qualname__}.{name}'
-    )
-  return configs
 
 
 if __name__ == '__main__':

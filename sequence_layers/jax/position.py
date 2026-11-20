@@ -237,6 +237,7 @@ class ConcatTimingSignal(types.PreservesType, types.SequenceLayer):
     name: str | None = None
 
     def __post_init__(self) -> None:
+      super().__post_init__()
       if self.channels <= 0:
         raise ValueError(f'Expected {self.channels=} > 0.')
 
@@ -418,6 +419,7 @@ class ApplyRotaryPositionalEncoding(
     name: str | None = None
 
     def __post_init__(self):
+      super().__post_init__()
       if self.only_advance_position_for_valid_timesteps and self.positions_name:
         raise ValueError(
             'only_advance_position_for_valid_timesteps is incompatible with'
@@ -812,6 +814,7 @@ class AddPositionEmbedding(
     name: str | None = None
 
     def __post_init__(self):
+      super().__post_init__()
       if self.max_positions <= 0:
         raise ValueError(f'{self.max_positions=} must be positive.')
 
@@ -1014,6 +1017,7 @@ class ConcatPositionEmbedding(types.PreservesType, types.SequenceLayer):
     name: str | None = None
 
     def __post_init__(self) -> None:
+      super().__post_init__()
       if self.max_positions <= 0:
         raise ValueError(f'Expected {self.max_positions=} > 0.')
       if self.channels <= 0:

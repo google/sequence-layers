@@ -101,11 +101,11 @@ class SequenceEmbedding(types.SequenceLayer):
     projectable: bool = True
 
     def __post_init__(self):
+      super().__post_init__()
       if self.dimension <= 0:
         raise ValueError(f'{self.dimension=} must be positive.')
       if self.num_steps <= 0:
         raise ValueError(f'{self.num_steps=} must be positive.')
-      # Ensure hashable sequence type.
       if isinstance(self.num_embeddings_per_step, int):
         if self.num_embeddings_per_step <= 0:
           raise ValueError(f'{self.num_embeddings_per_step=} must be positive.')
@@ -120,11 +120,6 @@ class SequenceEmbedding(types.SequenceLayer):
               f'All entries in {self.num_embeddings_per_step=} must be'
               ' positive.'
           )
-        object.__setattr__(
-            self,
-            'num_embeddings_per_step',
-            tuple(self.num_embeddings_per_step),
-        )
 
     def make(self) -> 'SequenceEmbedding':
       return SequenceEmbedding(self, name=self.name)
@@ -331,6 +326,7 @@ class SequenceDense(types.SequenceLayer):
     name: str | None = None
 
     def __post_init__(self):
+      super().__post_init__()
       if self.features <= 0:
         raise ValueError(f'{self.features=} must be positive.')
       if self.num_steps <= 0:
@@ -549,6 +545,7 @@ class MaskedDense(types.SequenceLayer):
     name: str | None = None
 
     def __post_init__(self):
+      super().__post_init__()
       if self.features <= 0:
         raise ValueError(f'{self.features=} must be positive.')
       if self.num_steps <= 0:
@@ -798,6 +795,7 @@ class MaskedDenseV2(types.SequenceLayer):
     name: str | None = None
 
     def __post_init__(self):
+      super().__post_init__()
       if self.features <= 0:
         raise ValueError(f'{self.features=} must be positive.')
       if self.num_steps <= 0:
@@ -1087,6 +1085,7 @@ class SequenceAffine(
     name: str | None = None
 
     def __post_init__(self):
+      super().__post_init__()
       if self.num_steps <= 0:
         raise ValueError(f'{self.num_steps=} must be positive.')
 

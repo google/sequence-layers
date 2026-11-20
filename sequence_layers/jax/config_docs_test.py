@@ -16,10 +16,9 @@
 import ast
 import inspect
 import sys
-import types as pytypes
 
-import sequence_layers.jax as sl
 from sequence_layers.jax import test_utils
+
 
 _EXPECTED_COMMENT_PREFIXES: dict[str, str] = {
     'name': '# An optional name for the layer.',
@@ -46,51 +45,6 @@ _EXPECTED_COMMENT_PREFIXES: dict[str, str] = {
 }
 
 
-def _public_config_classes() -> list[type[object]]:
-  """Returns all public Config dataclasses in sequence_layers.jax."""
-  configs: set[type[object]] = set()
-  modules = [
-      module
-      for name, module in list(sys.modules.items())
-      if name.startswith('sequence_layers.jax.')
-      and not name.endswith('_test')
-      and not name.startswith('sequence_layers.jax.examples')
-      and name not in (
-          'sequence_layers.jax.test_utils',
-          'sequence_layers.jax.attention.test_utils',
-      )
-      and isinstance(module, pytypes.ModuleType)
-  ]
-  for module in modules:
-    pending = [
-        cls
-        for name, cls in vars(module).items()
-        if inspect.isclass(cls)
-        and cls.__module__ == module.__name__
-        and not name.startswith('_')
-    ]
-    while pending:
-      cls = pending.pop()
-      if issubclass(cls, sl.SequenceLayerConfig) and not inspect.isabstract(
-          cls
-      ):
-        configs.add(cls)
-      elif (
-          cls.__name__ == 'Config'
-          and hasattr(cls, '__dataclass_fields__')
-          and not inspect.isabstract(cls)
-      ):
-        configs.add(cls)
-      pending.extend(
-          nested
-          for name, nested in vars(cls).items()
-          if inspect.isclass(nested)
-          and not name.startswith('_')
-          and nested.__qualname__ == f'{cls.__qualname__}.{name}'
-      )
-  return sorted(configs, key=lambda c: f'{c.__module__}.{c.__qualname__}')
-
-
 def _find_class_node(tree: ast.AST, qualname: str) -> ast.ClassDef | None:
   parts = qualname.split('.')
   current: ast.AST = tree
@@ -110,7 +64,7 @@ class ConfigDocsTest(test_utils.SequenceLayerTest):
   """Verifies common Config fields carry uniform inline documentation."""
 
   def test_common_fields_uniformly_documented(self):
-    configs = _public_config_classes()
+    configs = self._public_config_classes(include_non_layer_configs=True)
     self.assertNotEmpty(configs)
 
     module_cache: dict[str, tuple[list[str], ast.Module]] = {}

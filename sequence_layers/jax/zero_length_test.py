@@ -14,9 +14,6 @@
 """Zero-length sequence unit tests across all JAX SequenceLayers."""
 
 import dataclasses
-import inspect
-import sys
-import types as pytypes
 from typing import Any
 
 from absl.testing import parameterized
@@ -777,45 +774,6 @@ def _make_all_layer_cases() -> tuple[_ZeroLengthCase, ...]:
 _ALL_LAYER_CASES = _make_all_layer_cases()
 
 
-def _public_sequence_layer_configs() -> set[type[sl.SequenceLayerConfig]]:
-  """Returns all public concrete SequenceLayerConfig classes in `sl`."""
-  configs: set[type[sl.SequenceLayerConfig]] = set()
-  modules = [
-      module
-      for name, module in list(sys.modules.items())
-      if name.startswith('sequence_layers.jax.')
-      and not name.endswith('_test')
-      and not name.startswith('sequence_layers.jax.examples')
-      and name not in (
-          'sequence_layers.jax.test_utils',
-          'sequence_layers.jax.attention.test_utils',
-      )
-      and isinstance(module, pytypes.ModuleType)
-  ]
-  for module in modules:
-    pending = [
-        cls
-        for name, cls in vars(module).items()
-        if inspect.isclass(cls)
-        and cls.__module__ == module.__name__
-        and not name.startswith('_')
-    ]
-    while pending:
-      cls = pending.pop()
-      if issubclass(cls, sl.SequenceLayerConfig) and not inspect.isabstract(
-          cls
-      ):
-        configs.add(cls)
-      pending.extend(
-          nested
-          for name, nested in vars(cls).items()
-          if inspect.isclass(nested)
-          and not name.startswith('_')
-          and nested.__qualname__ == f'{cls.__qualname__}.{name}'
-      )
-  return configs
-
-
 def _assert_tree_all_finite(testcase: test_utils.SequenceLayerTest, tree: Any):
   for leaf in jax.tree.leaves(tree):
     if isinstance(leaf, (jax.Array, np.ndarray)) and jnp.issubdtype(
@@ -843,7 +801,7 @@ class ZeroLengthSequenceTest(test_utils.SequenceLayerTest):
 
   def test_all_layers_covered(self):
     covered = {type(case.config) for case in _ALL_LAYER_CASES}
-    all_configs = _public_sequence_layer_configs()
+    all_configs = set(self._public_config_classes())
     missing = all_configs - covered
     self.assertEmpty(
         missing,

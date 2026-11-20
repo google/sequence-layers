@@ -78,6 +78,7 @@ class Frame(types.PreservesType, types.SequenceLayer):
     name: str | None = None
 
     def __post_init__(self):
+      super().__post_init__()
       if self.frame_length <= 0:
         raise ValueError(
             'frame_length must be positive, got: %d' % self.frame_length
@@ -383,6 +384,7 @@ class OverlapAdd(types.PreservesType, types.SequenceLayer):
     name: str | None = None
 
     def __post_init__(self):
+      super().__post_init__()
       if self.frame_length <= 0:
         raise ValueError(
             'frame_length must be positive, got: %d' % self.frame_length
@@ -730,6 +732,8 @@ class FFT(types.PreservesType, FFTBase):
 
   @dataclasses.dataclass(frozen=True)
   class Config(types.SequenceLayerConfig):
+    """Config for FFT."""
+
     fft_length: int | None = None
     axis: int = -1
     padding: FFTPaddingString = _DEFAULT_FFT_PADDING
@@ -737,6 +741,7 @@ class FFT(types.PreservesType, FFTBase):
     name: str | None = None
 
     def __post_init__(self):
+      super().__post_init__()
       _validate(self.fft_length, self.padding)
 
     def make(self) -> 'FFT':
@@ -802,6 +807,7 @@ class IFFT(types.PreservesType, FFTBase):
     name: str | None = None
 
     def __post_init__(self):
+      super().__post_init__()
       _validate(self.fft_length, self.padding)
       if self.frame_length is not None and self.frame_length <= 0:
         raise ValueError(
@@ -865,6 +871,8 @@ class RFFT(FFTBase):
 
   @dataclasses.dataclass(frozen=True)
   class Config(types.SequenceLayerConfig):
+    """Config for RFFT."""
+
     fft_length: int | None = None
     axis: int = -1
     padding: FFTPaddingString = _DEFAULT_FFT_PADDING
@@ -872,6 +880,7 @@ class RFFT(FFTBase):
     name: str | None = None
 
     def __post_init__(self):
+      super().__post_init__()
       _validate(self.fft_length, self.padding)
 
     def make(self) -> 'RFFT':
@@ -1001,6 +1010,7 @@ class DFT(FFTBase):
     name: str | None = None
 
     def __post_init__(self):
+      super().__post_init__()
       _validate(self.dft_length, self.padding)
 
     def make(self) -> 'DFT':
@@ -1111,6 +1121,7 @@ class RDFT(FFTBase):
     name: str | None = None
 
     def __post_init__(self):
+      super().__post_init__()
       _validate(self.dft_length, self.padding)
 
     def make(self) -> 'RDFT':
@@ -1193,6 +1204,7 @@ class IRFFT(FFTBase):
     name: str | None = None
 
     def __post_init__(self):
+      super().__post_init__()
       _validate(self.fft_length, self.padding)
       if self.frame_length is not None and self.frame_length <= 0:
         raise ValueError(
@@ -1310,6 +1322,7 @@ class STFT(types.SequenceLayer):
     name: str | None = None
 
     def __post_init__(self):
+      super().__post_init__()
       if self.frame_length <= 0:
         raise ValueError(
             f'frame_length must be positive, got: {self.frame_length}'
@@ -1531,6 +1544,7 @@ class InverseSTFT(types.SequenceLayer):
     name: str | None = None
 
     def __post_init__(self):
+      super().__post_init__()
       if self.frame_length <= 0:
         raise ValueError(
             f'frame_length must be positive, got: {self.frame_length}'
@@ -1784,6 +1798,7 @@ class LinearToMelSpectrogram(types.PreservesType, types.Stateless):
     name: str | None = None
 
     def __post_init__(self):
+      super().__post_init__()
       if self.num_mel_bins <= 0:
         raise ValueError(
             f'num_mel_bins must be positive. Got: {self.num_mel_bins}'
@@ -1898,6 +1913,7 @@ class Delay(types.PreservesShape, types.PreservesType, types.SequenceLayer):
     name: str | None = None
 
     def __post_init__(self):
+      super().__post_init__()
       if self.length < 0:
         raise ValueError(f'Expected nonnegative delay length. Got: {self}')
 
@@ -2008,6 +2024,7 @@ class Lookahead(types.PreservesShape, types.PreservesType, types.SequenceLayer):
     name: str | None = None
 
     def __post_init__(self):
+      super().__post_init__()
       if self.length < 0:
         raise ValueError(f'Expected nonnegative lookahead length. Got: {self}')
 
