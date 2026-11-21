@@ -14,10 +14,10 @@
 """Common attention logic."""
 
 import abc
-from collections.abc import Sequence as TypingSequence
+from collections.abc import Callable, Mapping, Sequence as TypingSequence
 import dataclasses
 import functools
-from typing import Any, Callable, Literal, Mapping, Protocol, cast, overload
+from typing import Any, Literal, Protocol, cast, overload
 
 from flax import linen as nn
 from flax import struct
@@ -27,7 +27,6 @@ import jax.numpy as jnp
 import jaxtyping
 import numpy as np
 from sequence_layers.jax import meta
-from sequence_layers.jax import simple
 from sequence_layers.jax import typing as jt
 from sequence_layers.jax import utils
 from sequence_layers.jax._src import dataclass_repr
@@ -922,9 +921,8 @@ def dot_product_attention(
     values: jt.Float[jt.ArrayT, 'b k nk h'],
     logit_visibility_mask: jt.Bool[jt.ArrayT, 'b #nq #q k'],
     logit_bias: jt.Float[jt.ArrayT, '#b #nq #q #k'] | None,
-    training: bool,
     attention_logits_soft_cap: float | None,
-    attention_probabilities_dropout: simple.Dropout | None,
+    attention_probabilities_dropout: Callable[[jax.Array], jax.Array] | None,
     per_dim_scale: jt.Float[jt.ArrayT, 'h'] | None,
     per_dim_key_scale: jt.Float[jt.ArrayT, 'h'] | None,
     query_scale: float | jt.ScalarFloat | None,
@@ -957,13 +955,12 @@ def dot_product_attention(
       should be attended to).
     logit_bias: A tensor broadcastable to [batch, num_heads, query_time,
       key_time] of attention logit biases to apply after computing the logits.
-    training: Whether we are in training mode.
     attention_logits_soft_cap: If non-zero, a soft cap applied to attention
       logits to prevent outliers from dominating the softmax. Empirically, 50.0
       works well across a variety of tasks. Implemented as tanh(logits / cap) *
       cap.
-    attention_probabilities_dropout: A dropout layer to apply to the attention
-      probabilities.
+    attention_probabilities_dropout: If provided, a function that applies
+      dropout to the attention probabilities; if None, dropout is skipped.
     per_dim_scale: A [units_per_head] query scale factor for all query heads.
       Assuming per_dim_scale is zeros at initialization (or if not specified),
       the scaling applied to each head is query_scale.
@@ -1009,7 +1006,6 @@ def dot_product_attention(
         values,
         logit_visibility_mask,
         logit_bias,
-        training,
         attention_logits_soft_cap,
         attention_probabilities_dropout,
         per_dim_scale,
@@ -1094,10 +1090,8 @@ def dot_product_attention(
       mask_and_softmax, restore_dtypes=False
   )(logits, sink_key_logits)
 
-  if attention_probabilities_dropout:
-    probabilities = attention_probabilities_dropout.apply_dropout(
-        probabilities, training=training
-    )
+  if attention_probabilities_dropout is not None:
+    probabilities = attention_probabilities_dropout(probabilities)
 
   if zero_fully_masked:
     probabilities = _zero_fully_masked_attention_probabilities(
@@ -1127,9 +1121,8 @@ def multi_key_value_dot_product_attention(
     queries: jt.Float[jt.ArrayT, 'b q nq h'],
     kv_buffers: TypingSequence[tuple[jax.Array, jax.Array, jax.Array]],
     logit_bias: jt.Float[jt.ArrayT, '#b #nq #q #k'] | None,
-    training: bool,
     attention_logits_soft_cap: float | None,
-    attention_probabilities_dropout: simple.Dropout | None,
+    attention_probabilities_dropout: Callable[[jax.Array], jax.Array] | None,
     per_dim_scale: jt.Float[jt.ArrayT, 'h'] | None,
     per_dim_key_scale: jt.Float[jt.ArrayT, 'h'] | None,
     query_scale: float | jt.ScalarFloat | None,
@@ -1162,13 +1155,12 @@ def multi_key_value_dot_product_attention(
       for positions that are valid (i.e. should be attended to).
     logit_bias: A tensor broadcastable to [batch, num_heads, query_time,
       key_time] of attention logit biases to apply after computing the logits.
-    training: Whether we are in training mode.
     attention_logits_soft_cap: If non-zero, a soft cap applied to attention
       logits to prevent outliers from dominating the softmax. Empirically, 50.0
       works well across a variety of tasks. Implemented as tanh(logits / cap) *
       cap.
-    attention_probabilities_dropout: A dropout layer to apply to the attention
-      probabilities.
+    attention_probabilities_dropout: If provided, a function that applies
+      dropout to the attention probabilities; if None, dropout is skipped.
     per_dim_scale: A [units_per_head] query scale factor for all query heads.
       Assuming per_dim_scale is zeros at initialization (or if not specified),
       the scaling applied to each head is query_scale.
@@ -1298,11 +1290,8 @@ def multi_key_value_dot_product_attention(
       mask_and_softmax, restore_dtypes=False
   )(*logit_buffers)
 
-  if attention_probabilities_dropout:
-    probabilities = [
-        attention_probabilities_dropout.apply_dropout(p, training=training)
-        for p in probabilities
-    ]
+  if attention_probabilities_dropout is not None:
+    probabilities = [attention_probabilities_dropout(p) for p in probabilities]
 
   if zero_fully_masked:
     probabilities = [
@@ -1364,9 +1353,8 @@ def _dot_product_attention_gqa(
     values: jt.Float[jt.ArrayT, 'b k nk h'],
     logit_visibility_mask: jt.Bool[jt.ArrayT, 'b #nq #q k'],
     logit_bias: jt.Float[jt.ArrayT, '#b #nq #q #k'] | None,
-    training: bool,
     attention_logits_soft_cap: float | None,
-    attention_probabilities_dropout: simple.Dropout | None,
+    attention_probabilities_dropout: Callable[[jax.Array], jax.Array] | None,
     per_dim_scale: jt.Float[jt.ArrayT, 'h'] | None,
     per_dim_key_scale: jt.Float[jt.ArrayT, 'h'] | None,
     query_scale: float | jt.ScalarFloat | None,
@@ -1395,13 +1383,12 @@ def _dot_product_attention_gqa(
       should be attended to).
     logit_bias: A tensor broadcastable to [batch, num_heads, query_time,
       key_time] of attention logit biases to apply after computing the logits.
-    training: Whether we are in training mode.
     attention_logits_soft_cap: If non-zero, a soft cap applied to attention
       logits to prevent outliers from dominating the softmax. Empirically, 50.0
       works well across a variety of tasks. Implemented as tanh(logits / cap) *
       cap.
-    attention_probabilities_dropout: A dropout layer to apply to the attention
-      probabilities.
+    attention_probabilities_dropout: If provided, a function that applies
+      dropout to the attention probabilities; if None, dropout is skipped.
     per_dim_scale: A [units_per_head] query scale factor for all query heads.
       Assuming per_dim_scale is zeros at initialization (or if not specified),
       the scaling applied to each head is query_scale.
@@ -1523,10 +1510,8 @@ def _dot_product_attention_gqa(
       mask_and_softmax, restore_dtypes=False
   )(logits, sink_key_logits)
 
-  if attention_probabilities_dropout:
-    probabilities = attention_probabilities_dropout.apply_dropout(
-        probabilities, training=training
-    )
+  if attention_probabilities_dropout is not None:
+    probabilities = attention_probabilities_dropout(probabilities)
 
   if zero_fully_masked:
     probabilities = _zero_fully_masked_attention_probabilities(
@@ -3531,9 +3516,8 @@ def local_dot_product_attention(
     block_size: int,
     max_past_horizon: int,
     max_future_horizon: int,
-    training: bool,
     attention_logits_soft_cap: float | None,
-    attention_probabilities_dropout: simple.Dropout | None,
+    attention_probabilities_dropout: Callable[[jax.Array], jax.Array] | None,
     per_dim_scale: jt.Float[jt.ArrayT, 'h'] | None,
     per_dim_key_scale: jt.Float[jt.ArrayT, 'h'] | None,
     query_scale: float | jt.ScalarFloat | None,
@@ -3592,13 +3576,12 @@ def local_dot_product_attention(
     max_past_horizon: The amount of past context that each query can attend to.
     max_future_horizon: The amount of future context that each query can attend
       to.
-    training: Whether we are in training mode.
     attention_logits_soft_cap: If non-zero, a soft cap applied to attention
       logits to prevent outliers from dominating the softmax. Empirically, 50.0
       works well across a variety of tasks. Implemented as tanh(logits / cap) *
       cap.
-    attention_probabilities_dropout: A dropout layer to apply to the attention
-      probabilities.
+    attention_probabilities_dropout: If provided, a function that applies
+      dropout to the attention probabilities; if None, dropout is skipped.
     per_dim_scale: A [units_per_head] query scale factor for all query heads.
       Assuming per_dim_scale is zeros at initialization (or if not specified),
       the scaling applied to each head is query_scale.
@@ -3790,10 +3773,8 @@ def local_dot_product_attention(
       mask_and_softmax, restore_dtypes=False
   )(logits, sink_key_logits)
 
-  if attention_probabilities_dropout:
-    probabilities = attention_probabilities_dropout.apply_dropout(
-        probabilities, training=training
-    )
+  if attention_probabilities_dropout is not None:
+    probabilities = attention_probabilities_dropout(probabilities)
 
   if zero_fully_masked:
     probabilities = _zero_fully_masked_attention_probabilities(

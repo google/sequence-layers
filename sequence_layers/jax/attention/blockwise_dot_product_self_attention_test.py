@@ -622,7 +622,6 @@ class BlockwiseDotProductSelfAttentionTest(test_utils.SequenceLayerTest):
           queries=q,
           kv_buffers=((expand_kv(k_self), expand_kv(v_self), self_mask),),
           logit_bias=None,
-          training=False,
           attention_logits_soft_cap=30.0,
           attention_probabilities_dropout=None,
           per_dim_scale=params['per_dim_scale'],

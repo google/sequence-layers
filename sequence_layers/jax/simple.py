@@ -2891,8 +2891,23 @@ class Dropout(types.PreservesType, types.StatelessPointwise):
       raise ValueError('Step-wise training is not supported for Dropout yet.')
     return self.layer(x, training=training, constants=constants), state
 
-  def apply_dropout(self, x: jax.Array, training: bool) -> jax.Array:
-    """Applies dropout to array x."""
+  def apply_dropout(
+      self,
+      x: jax.Array,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> jax.Array:
+    """Applies dropout to array x.
+
+    Args:
+      x: The array to apply dropout to.
+      training: Whether we are in training mode.
+      constants: Optional layer constants.
+
+    Returns:
+      The array with dropout applied.
+    """
+    del constants
     if (self.config.rate == 0.0) or not training:
       return x
 

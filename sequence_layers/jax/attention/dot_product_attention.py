@@ -14,6 +14,8 @@
 """Dot product attention."""
 
 import dataclasses
+import functools
+
 from flax import linen as nn
 import jax.numpy as jnp
 import jaxtyping
@@ -585,15 +587,21 @@ class DotProductAttention(types.Emitting):
       sink_key_logits = None
       sink_value_embeddings = None
 
+    attention_probabilities_dropout = None
+    if self._attention_probabilities_dropout is not None:
+      attention_probabilities_dropout = functools.partial(
+          self._attention_probabilities_dropout.apply_dropout,
+          training=training,
+          constants=constants,
+      )
     context_vectors, probabilities = common.dot_product_attention(
         queries=query.values,
         keys=keys.values,
         values=values.values,
         logit_visibility_mask=valid_mask,
         logit_bias=logit_bias,
-        training=training,
         attention_logits_soft_cap=self.config.attention_logits_soft_cap,
-        attention_probabilities_dropout=self._attention_probabilities_dropout,
+        attention_probabilities_dropout=attention_probabilities_dropout,
         precision=self.config.precision,
         per_dim_scale=self._per_dim_scale,
         per_dim_key_scale=self._per_dim_key_scale,

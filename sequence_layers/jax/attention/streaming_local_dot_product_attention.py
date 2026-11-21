@@ -14,6 +14,8 @@
 """Streaming local dot-product attention layer."""
 
 import dataclasses
+import functools
+
 from flax import linen as nn
 import jax.numpy as jnp
 from sequence_layers.jax import simple
@@ -666,6 +668,14 @@ class StreamingLocalDotProductAttention(types.Emitting):
     ):
       get_logits_fn = self.relative_position_embedding.get_logits_streaming
 
+    attention_probabilities_dropout = None
+    if self._step_attention_probabilities_dropout is not None:
+      attention_probabilities_dropout = functools.partial(
+          self._step_attention_probabilities_dropout.apply_dropout,
+          training=training,
+          constants=constants,
+      )
+
     # Compute context vectors:
     if kv_cache.use_ringbuffer:
       assert not self.relative_position_embedding
@@ -685,9 +695,8 @@ class StreamingLocalDotProductAttention(types.Emitting):
                   ),
               ),
               logit_bias=None,
-              training=training,
               attention_logits_soft_cap=self.config.attention_logits_soft_cap,
-              attention_probabilities_dropout=self._step_attention_probabilities_dropout,
+              attention_probabilities_dropout=attention_probabilities_dropout,
               per_dim_scale=self._per_dim_scale,
               per_dim_key_scale=self._per_dim_key_scale,
               query_scale=self.config.query_scale,
@@ -706,9 +715,8 @@ class StreamingLocalDotProductAttention(types.Emitting):
           values=attn_kv.values,
           logit_visibility_mask=valid_mask,
           logit_bias=None,
-          training=training,
           attention_logits_soft_cap=self.config.attention_logits_soft_cap,
-          attention_probabilities_dropout=self._step_attention_probabilities_dropout,
+          attention_probabilities_dropout=attention_probabilities_dropout,
           per_dim_scale=self._per_dim_scale,
           per_dim_key_scale=self._per_dim_key_scale,
           query_scale=self.config.query_scale,
@@ -810,6 +818,13 @@ class StreamingLocalDotProductAttention(types.Emitting):
     ):
       get_logits_fn = self.relative_position_embedding.get_logits
 
+    attention_probabilities_dropout = None
+    if self._attention_probabilities_dropout is not None:
+      attention_probabilities_dropout = functools.partial(
+          self._attention_probabilities_dropout.apply_dropout,
+          training=training,
+          constants=constants,
+      )
     context_vectors, probabilities = common.local_dot_product_attention(
         queries=queries.values,
         keys=keys.values,
@@ -819,9 +834,8 @@ class StreamingLocalDotProductAttention(types.Emitting):
         block_size=self.config.block_size,
         max_past_horizon=self.config.max_past_horizon,
         max_future_horizon=self.config.max_future_horizon,
-        training=training,
         attention_logits_soft_cap=self.config.attention_logits_soft_cap,
-        attention_probabilities_dropout=self._attention_probabilities_dropout,
+        attention_probabilities_dropout=attention_probabilities_dropout,
         precision=self.config.precision,
         per_dim_scale=self._per_dim_scale,
         per_dim_key_scale=self._per_dim_key_scale,

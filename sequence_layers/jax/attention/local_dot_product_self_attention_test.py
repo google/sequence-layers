@@ -11,12 +11,16 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-from typing import Any, Literal
+import dataclasses
+from typing import Any, Literal, override
+
 from absl.testing import parameterized
 import jax
 import jax.numpy as jnp
 from sequence_layers.jax import position
+from sequence_layers.jax import simple
 from sequence_layers.jax import test_utils
+from sequence_layers.jax._src import types
 from sequence_layers.jax.attention import common
 from sequence_layers.jax.attention import local_dot_product_self_attention
 from sequence_layers.jax.attention import test_utils as attention_test_utils
@@ -1109,6 +1113,85 @@ class LocalDotProductSelfAttentionTest(test_utils.SequenceLayerTest):
         training=False,
         **test_utils.get_grad_tols(l, x, jnp.float32, jnp.float32),
     )
+
+  @parameterized.parameters(False, True)
+  def test_constants(self, use_kv_cache_ringbuffer: bool):
+    class AssertConstantsDropout(simple.Dropout):
+
+      @dataclasses.dataclass(frozen=True)
+      class Config(simple.Dropout.Config):
+
+        @override
+        def make(self) -> 'AssertConstantsDropout':
+          return AssertConstantsDropout(self, name=self.name)
+
+      @override
+      def apply_dropout(
+          self,
+          x: jax.Array,
+          training: bool,
+          constants: types.Constants | None = None,
+      ) -> jax.Array:
+        del training
+        if constants is None or 'test' not in constants:
+          raise ValueError("'test' not present in constants")
+        if not isinstance(constants.get('unused_scalar'), float):
+          raise ValueError("'unused_scalar' float not preserved in constants")
+        return x * jnp.asarray(constants['test'], dtype=x.dtype)
+
+    key = jax.random.PRNGKey(1234)
+    x = test_utils.random_sequence(2, 4, 4)
+    kwargs = dict(
+        num_heads=2,
+        units_per_head=4,
+        block_size=2,
+        max_past_horizon=3,
+        max_future_horizon=0,
+        use_kv_cache_ringbuffer=use_kv_cache_ringbuffer,
+        precision=jax.lax.Precision.HIGHEST,
+    )
+    ref = self.init_and_bind_layer(
+        key,
+        local_dot_product_self_attention.LocalDotProductSelfAttention.Config(
+            **kwargs
+        ).make(),
+        x,
+    )
+    dropout_config = AssertConstantsDropout.Config()
+    l = (
+        local_dot_product_self_attention.LocalDotProductSelfAttention.Config(
+            **kwargs,
+            experimental_attention_probabilities_dropout_config=dropout_config,
+        )
+        .make()
+        .bind(ref.variables)
+    )
+    state = l.get_initial_state(2, x.channel_spec, training=False)
+    with self.assertRaises(ValueError):
+      l.layer(x, training=False)
+    with self.assertRaises(ValueError):
+      l.step(x[:, :1], state, training=False)
+    # Include a non-array Python scalar alongside array constants so
+    # @jt.typed runtime checking is verified to accept arbitrary constants.
+    constants: dict[str, Any] = {
+        'unused_scalar': 0.25,
+        'test': jnp.asarray(0.5, dtype=jnp.float32),
+    }
+    self.assertSequencesClose(
+        l.layer(x, training=False, constants=constants),
+        ref.layer(x, training=False).apply_values(lambda v: 0.5 * v),
+        atol=1e-5,
+        rtol=1e-5,
+    )
+    ref_state = ref.get_initial_state(2, x.channel_spec, training=False)
+    for t in range(2):
+      y_step, state = l.step(
+          x[:, t : t + 1], state, training=False, constants=constants
+      )
+      ref_step, ref_state = ref.step(x[:, t : t + 1], ref_state, training=False)
+      self.assertSequencesClose(
+          y_step, ref_step.apply_values(lambda v: 0.5 * v), atol=1e-5, rtol=1e-5
+      )
 
 
 if __name__ == '__main__':

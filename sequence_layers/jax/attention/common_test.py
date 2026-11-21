@@ -11,6 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import functools
+
 from absl.testing import parameterized
 import chex
 import jax
@@ -148,7 +150,6 @@ class DotProductAttentionHelperTest(test_utils.SequenceLayerTest):
         values,
         valid_mask,
         logit_bias=None,
-        training=False,
         attention_logits_soft_cap=None,
         attention_probabilities_dropout=None,
         per_dim_scale=per_dim_scale,
@@ -247,7 +248,6 @@ class DotProductAttentionHelperTest(test_utils.SequenceLayerTest):
         values,
         valid_mask,
         logit_bias=None,
-        training=False,
         attention_logits_soft_cap=None,
         attention_probabilities_dropout=None,
         per_dim_scale=None,
@@ -291,9 +291,10 @@ class DotProductAttentionHelperTest(test_utils.SequenceLayerTest):
         values,
         valid_mask,
         logit_bias=None,
-        training=True,
         attention_logits_soft_cap=None,
-        attention_probabilities_dropout=bound_dropout,
+        attention_probabilities_dropout=functools.partial(
+            bound_dropout.apply_dropout, training=True
+        ),
         per_dim_scale=None,
         per_dim_key_scale=None,
         query_scale=None,
@@ -317,9 +318,10 @@ class DotProductAttentionHelperTest(test_utils.SequenceLayerTest):
                 (keys[:, 8:], values[:, 8:], valid_mask[..., 8:]),
             ),
             logit_bias=None,
-            training=True,
             attention_logits_soft_cap=None,
-            attention_probabilities_dropout=bound_dropout,
+            attention_probabilities_dropout=functools.partial(
+                bound_dropout.apply_dropout, training=True
+            ),
             per_dim_scale=None,
             per_dim_key_scale=None,
             query_scale=None,
@@ -360,7 +362,6 @@ class DotProductAttentionHelperTest(test_utils.SequenceLayerTest):
         values,
         valid_mask,
         logit_bias=None,
-        training=False,
         attention_logits_soft_cap=None,
         attention_probabilities_dropout=None,
         per_dim_scale=None,
@@ -422,7 +423,6 @@ class DotProductAttentionHelperTest(test_utils.SequenceLayerTest):
           v,
           valid_mask,
           logit_bias=None,
-          training=False,
           attention_logits_soft_cap=None,
           attention_probabilities_dropout=None,
           per_dim_scale=q_scale_vec,
@@ -450,7 +450,6 @@ class DotProductAttentionHelperTest(test_utils.SequenceLayerTest):
               (k2_buf, v2_buf, valid_mask2),
           ),
           logit_bias=None,
-          training=False,
           attention_logits_soft_cap=None,
           attention_probabilities_dropout=None,
           per_dim_scale=q_scale_vec,
@@ -526,7 +525,6 @@ class DotProductAttentionHelperTest(test_utils.SequenceLayerTest):
         queries,
         kv_buffers=((k1, v1, m1), (k2, v2, m2)),
         logit_bias=None,
-        training=False,
         attention_logits_soft_cap=attention_logits_soft_cap,
         attention_probabilities_dropout=None,
         per_dim_scale=None,
@@ -547,7 +545,6 @@ class DotProductAttentionHelperTest(test_utils.SequenceLayerTest):
         values,
         mask,
         logit_bias=None,
-        training=False,
         attention_logits_soft_cap=attention_logits_soft_cap,
         attention_probabilities_dropout=None,
         per_dim_scale=None,
@@ -581,7 +578,6 @@ class DotProductAttentionHelperTest(test_utils.SequenceLayerTest):
             ),
         ),
         logit_bias=None,
-        training=False,
         attention_logits_soft_cap=attention_logits_soft_cap,
         attention_probabilities_dropout=None,
         per_dim_scale=None,
@@ -597,6 +593,98 @@ class DotProductAttentionHelperTest(test_utils.SequenceLayerTest):
         jnp.concatenate(probs_a, axis=-1),
         jnp.concatenate(probs_mha, axis=-1),
         atol=1e-5,
+    )
+
+  @parameterized.named_parameters(('mha', 4), ('gqa', 2))
+  def test_attention_probabilities_dropout_callable(self, num_kv_heads: int):
+    queries = jnp.zeros((1, 2, 4, 2), dtype=jnp.float32)
+    keys = jnp.ones((1, 3, num_kv_heads, 2), dtype=jnp.float32)
+    base_values = jnp.array(
+        [[1.0, 0.0], [0.0, 3.0], [6.0, 0.0]], dtype=jnp.float32
+    )
+    values = jnp.broadcast_to(
+        base_values[jnp.newaxis, :, jnp.newaxis, :],
+        (1, 3, num_kv_heads, 2),
+    )
+    valid_mask = jnp.ones((1, 1, 2, 3), dtype=jnp.bool_)
+    keep_scale = jnp.array([0.0, 1.5, 1.5], dtype=jnp.float32)
+    seen_shapes: list[tuple[int, ...]] = []
+
+    def apply_dropout(probs: jax.Array) -> jax.Array:
+      seen_shapes.append(probs.shape)
+      return probs * keep_scale
+
+    ctx, probs = common.dot_product_attention(
+        queries,
+        keys,
+        values,
+        valid_mask,
+        logit_bias=None,
+        attention_logits_soft_cap=None,
+        attention_probabilities_dropout=apply_dropout,
+        per_dim_scale=None,
+        per_dim_key_scale=None,
+        query_scale=None,
+        precision=None,
+        get_logits_fn=None,
+        zero_fully_masked=True,
+        compute_dtype=None,
+        num_sink_positions=0,
+        sink_key_logits=None,
+        sink_value_embeddings=None,
+    )
+    expected_shape = (1, 4, 2, 3) if num_kv_heads == 4 else (1, 2, 2, 2, 3)
+    self.assertEqual(seen_shapes, [expected_shape])
+    self.assertAllClose(
+        probs,
+        jnp.broadcast_to(
+            jnp.array([0.0, 0.5, 0.5], dtype=jnp.float32), (1, 2, 4, 3)
+        ),
+    )
+    self.assertAllClose(
+        ctx,
+        jnp.broadcast_to(
+            jnp.array([3.0, 1.5], dtype=jnp.float32), (1, 2, 4, 2)
+        ),
+    )
+
+    mkv_shapes: list[tuple[int, ...]] = []
+
+    def apply_mkv_dropout(probs: jax.Array) -> jax.Array:
+      mkv_shapes.append(probs.shape)
+      return jnp.zeros_like(probs) if probs.shape[-1] == 1 else 1.5 * probs
+
+    mkv_ctx, mkv_probs = common.multi_key_value_dot_product_attention(
+        queries,
+        kv_buffers=(
+            (keys[:, :1], values[:, :1], valid_mask[..., :1]),
+            (keys[:, 1:], values[:, 1:], valid_mask[..., 1:]),
+        ),
+        logit_bias=None,
+        attention_logits_soft_cap=None,
+        attention_probabilities_dropout=apply_mkv_dropout,
+        per_dim_scale=None,
+        per_dim_key_scale=None,
+        query_scale=None,
+        precision=None,
+        get_logits_fn=None,
+        zero_fully_masked=True,
+        compute_dtype=None,
+    )
+    self.assertEqual(
+        mkv_shapes, [expected_shape[:-1] + (1,), expected_shape[:-1] + (2,)]
+    )
+    self.assertAllClose(
+        mkv_probs[0], jnp.zeros((1, 2, 4, 1), dtype=jnp.float32)
+    )
+    self.assertAllClose(
+        mkv_probs[1], jnp.full((1, 2, 4, 2), 0.5, dtype=jnp.float32)
+    )
+    self.assertAllClose(
+        mkv_ctx,
+        jnp.broadcast_to(
+            jnp.array([3.0, 1.5], dtype=jnp.float32), (1, 2, 4, 2)
+        ),
     )
 
 
@@ -1313,7 +1401,6 @@ class OnlineMultiKeyValueDotProductTest(test_utils.SequenceLayerTest):
               (tile_kv(k2_arr), tile_kv(v2_arr), valid_mask2),
           ),
           logit_bias=None,
-          training=False,
           attention_logits_soft_cap=10.0,
           attention_probabilities_dropout=None,
           per_dim_scale=None,
@@ -2336,7 +2423,6 @@ class OnlineMultiKeyValueDotProductTest(test_utils.SequenceLayerTest):
               (tile_kv(k2_a), tile_kv(v2_clean), valid2),
           ),
           logit_bias=None,
-          training=False,
           attention_logits_soft_cap=attention_logits_soft_cap,
           attention_probabilities_dropout=None,
           per_dim_scale=scale_a,
@@ -2518,7 +2604,6 @@ class OnlineMultiKeyValueDotProductTest(test_utils.SequenceLayerTest):
           queries=q,
           kv_buffers=((tile_kv(k), tile_kv(v), mask),),
           logit_bias=None,
-          training=False,
           attention_logits_soft_cap=12.0,
           attention_probabilities_dropout=None,
           per_dim_scale=None,
@@ -2741,7 +2826,6 @@ class LocalDotProductAttentionHelperTest(test_utils.SequenceLayerTest):
         block_size=block_size,
         max_past_horizon=max_past_horizon,
         max_future_horizon=max_future_horizon,
-        training=False,
         attention_logits_soft_cap=None,
         attention_probabilities_dropout=None,
         per_dim_scale=per_dim_scale,
@@ -2829,9 +2913,10 @@ class LocalDotProductAttentionHelperTest(test_utils.SequenceLayerTest):
         block_size=block_size,
         max_past_horizon=max_past_horizon,
         max_future_horizon=max_future_horizon,
-        training=True,
         attention_logits_soft_cap=None,
-        attention_probabilities_dropout=bound_dropout,
+        attention_probabilities_dropout=functools.partial(
+            bound_dropout.apply_dropout, training=True
+        ),
         per_dim_scale=None,
         per_dim_key_scale=None,
         query_scale=None,
@@ -2872,7 +2957,6 @@ class LocalDotProductAttentionHelperTest(test_utils.SequenceLayerTest):
         block_size=2,
         max_past_horizon=2,
         max_future_horizon=0,
-        training=False,
         attention_logits_soft_cap=None,
         attention_probabilities_dropout=None,
         per_dim_scale=None,
@@ -2958,7 +3042,6 @@ class LocalDotProductAttentionHelperTest(test_utils.SequenceLayerTest):
           block_size=block_size,
           max_past_horizon=max_past_horizon,
           max_future_horizon=max_future_horizon,
-          training=False,
           attention_logits_soft_cap=attention_logits_soft_cap,
           attention_probabilities_dropout=None,
           per_dim_scale=per_dim_scale,
@@ -3010,7 +3093,6 @@ class LocalDotProductAttentionHelperTest(test_utils.SequenceLayerTest):
         values,
         full_valid_mask,
         logit_bias=None,
-        training=False,
         attention_logits_soft_cap=attention_logits_soft_cap,
         attention_probabilities_dropout=None,
         per_dim_scale=per_dim_scale,
@@ -3040,7 +3122,6 @@ class LocalDotProductAttentionHelperTest(test_utils.SequenceLayerTest):
           block_size=2,
           max_past_horizon=2,
           max_future_horizon=0,
-          training=False,
           attention_logits_soft_cap=None,
           attention_probabilities_dropout=None,
           per_dim_scale=None,
@@ -3065,7 +3146,6 @@ class LocalDotProductAttentionHelperTest(test_utils.SequenceLayerTest):
           block_size=2,
           max_past_horizon=2,
           max_future_horizon=0,
-          training=False,
           attention_logits_soft_cap=None,
           attention_probabilities_dropout=None,
           per_dim_scale=None,
@@ -3097,7 +3177,6 @@ class LocalDotProductAttentionHelperTest(test_utils.SequenceLayerTest):
           block_size=2,
           max_past_horizon=2,
           max_future_horizon=0,
-          training=False,
           attention_logits_soft_cap=None,
           attention_probabilities_dropout=None,
           per_dim_scale=None,
@@ -3162,7 +3241,6 @@ class LocalDotProductAttentionHelperTest(test_utils.SequenceLayerTest):
           values=v,
           logit_visibility_mask=valid_mask,
           logit_bias=None,
-          training=False,
           attention_logits_soft_cap=30.0,
           attention_probabilities_dropout=None,
           per_dim_scale=q_scale,
@@ -3187,7 +3265,6 @@ class LocalDotProductAttentionHelperTest(test_utils.SequenceLayerTest):
           block_size=block_size,
           max_past_horizon=max_past_horizon,
           max_future_horizon=max_future_horizon,
-          training=False,
           attention_logits_soft_cap=30.0,
           attention_probabilities_dropout=None,
           per_dim_scale=q_scale,
@@ -3232,6 +3309,73 @@ class LocalDotProductAttentionHelperTest(test_utils.SequenceLayerTest):
         actual_grads, expected_grads, strict=True
     ):
       self.assertAllClose(actual_grad, expected_grad, atol=1e-5, rtol=1e-5)
+
+  @parameterized.named_parameters(('mha', 4), ('gqa', 2))
+  def test_local_attention_probabilities_dropout_callable(
+      self, num_kv_heads: int
+  ):
+    queries = jnp.zeros((1, 4, 4, 2), dtype=jnp.float32)
+    keys = jnp.ones((1, 4, num_kv_heads, 2), dtype=jnp.float32)
+    keys_mask = jnp.ones((1, 4), dtype=jnp.bool_)
+    base_values = jnp.array(
+        [[1.0, 0.0], [2.0, 0.0], [0.0, 4.0], [8.0, 0.0]], dtype=jnp.float32
+    )
+    values = jnp.broadcast_to(
+        base_values[jnp.newaxis, :, jnp.newaxis, :],
+        (1, 4, num_kv_heads, 2),
+    )
+    keep_scale = jnp.array([2.0, 0.0, 2.0], dtype=jnp.float32)
+    seen_shapes: list[tuple[int, ...]] = []
+
+    def apply_dropout(probs: jax.Array) -> jax.Array:
+      seen_shapes.append(probs.shape)
+      return probs * keep_scale
+
+    ctx, probs = common.local_dot_product_attention(
+        queries,
+        keys,
+        keys_mask,
+        values,
+        block_size=2,
+        max_past_horizon=1,
+        max_future_horizon=0,
+        attention_logits_soft_cap=None,
+        attention_probabilities_dropout=apply_dropout,
+        per_dim_scale=None,
+        per_dim_key_scale=None,
+        query_scale=None,
+        precision=None,
+        get_logits_fn=None,
+        zero_fully_masked=True,
+        compute_dtype=None,
+        num_sink_positions=0,
+        sink_key_logits=None,
+        sink_value_embeddings=None,
+    )
+    self.assertEqual(seen_shapes, [(1, 4, 2, 2, 3)])
+    # In query block 1 (queries t=2, 3), extracted context is [t=1, 2, 3]:
+    # t=2 attends to [t=1, t=2] -> [0.5, 0.5, 0.0] * [2, 0, 2] = [1, 0, 0];
+    # t=3 attends to [t=2, t=3] -> [0.0, 0.5, 0.5] * [2, 0, 2] = [0, 0, 1].
+    self.assertAllClose(
+        probs[:, 2],
+        jnp.broadcast_to(
+            jnp.array([1.0, 0.0, 0.0], dtype=jnp.float32), (1, 4, 3)
+        ),
+    )
+    self.assertAllClose(
+        probs[:, 3],
+        jnp.broadcast_to(
+            jnp.array([0.0, 0.0, 1.0], dtype=jnp.float32), (1, 4, 3)
+        ),
+    )
+    self.assertAllClose(
+        ctx[:, 2],
+        jnp.broadcast_to(jnp.array([2.0, 0.0], dtype=jnp.float32), (1, 4, 2)),
+    )
+    self.assertAllClose(
+        ctx[:, 3],
+        jnp.broadcast_to(jnp.array([8.0, 0.0], dtype=jnp.float32), (1, 4, 2)),
+    )
 
   def test_mask_dataclass_reprs(self):
     self.assertEqual(repr(common.SegmentMask()), 'SegmentMask()')

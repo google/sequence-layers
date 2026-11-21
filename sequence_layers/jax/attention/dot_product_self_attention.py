@@ -14,6 +14,8 @@
 """Dot product self attention layer."""
 
 import dataclasses
+import functools
+
 from flax import linen as nn
 import jax.numpy as jnp
 import numpy as np
@@ -634,6 +636,14 @@ class DotProductSelfAttention(types.Emitting):
         [batch_size, 1, x_values_time, kv_buffer_time],
     )
 
+    attention_probabilities_dropout = None
+    if self._attention_probabilities_dropout is not None:
+      attention_probabilities_dropout = functools.partial(
+          self._attention_probabilities_dropout.apply_dropout,
+          training=training,
+          constants=constants,
+      )
+
     # Compute context vectors:
     if kv_cache.use_ringbuffer:
       assert not self.relative_position_embedding
@@ -652,9 +662,8 @@ class DotProductSelfAttention(types.Emitting):
                   ),
               ),
               logit_bias=None,
-              training=training,
               attention_logits_soft_cap=self.config.attention_logits_soft_cap,
-              attention_probabilities_dropout=self._attention_probabilities_dropout,
+              attention_probabilities_dropout=attention_probabilities_dropout,
               per_dim_scale=self._per_dim_scale,
               per_dim_key_scale=self._per_dim_key_scale,
               query_scale=self.config.query_scale,
@@ -673,9 +682,8 @@ class DotProductSelfAttention(types.Emitting):
           values=attn_kv.values,
           logit_visibility_mask=valid_mask,
           logit_bias=logit_position_bias,
-          training=training,
           attention_logits_soft_cap=self.config.attention_logits_soft_cap,
-          attention_probabilities_dropout=self._attention_probabilities_dropout,
+          attention_probabilities_dropout=attention_probabilities_dropout,
           per_dim_scale=self._per_dim_scale,
           per_dim_key_scale=self._per_dim_key_scale,
           query_scale=self.config.query_scale,
@@ -800,15 +808,21 @@ class DotProductSelfAttention(types.Emitting):
         [batch_size, 1, 1, values_time],
     )
 
+    attention_probabilities_dropout = None
+    if self._attention_probabilities_dropout is not None:
+      attention_probabilities_dropout = functools.partial(
+          self._attention_probabilities_dropout.apply_dropout,
+          training=training,
+          constants=constants,
+      )
     context_vectors, probabilities = common.dot_product_attention(
         queries=queries.values,
         keys=keys.values,
         values=values.values,
         logit_visibility_mask=valid_mask,
         logit_bias=logit_position_bias,
-        training=training,
         attention_logits_soft_cap=self.config.attention_logits_soft_cap,
-        attention_probabilities_dropout=self._attention_probabilities_dropout,
+        attention_probabilities_dropout=attention_probabilities_dropout,
         per_dim_scale=self._per_dim_scale,
         per_dim_key_scale=self._per_dim_key_scale,
         query_scale=self.config.query_scale,
