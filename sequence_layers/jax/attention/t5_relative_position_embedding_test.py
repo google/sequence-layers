@@ -120,7 +120,7 @@ class T5RelativePositionEmbeddingTest(test_utils.SequenceLayerTest):
     biases = biases[0, 0, 0, :]
 
     # Check that all positions get a unique bias.
-    self.assertLen(set((int(b) for b in biases)), key_positions.shape[-1])
+    self.assertLen(set(int(b) for b in biases), key_positions.shape[-1])
 
   def test_bucket_retrieval_unidirectional(self):
     """Test biases returned by exact buckets, undirectional."""
@@ -180,6 +180,143 @@ class T5RelativePositionEmbeddingTest(test_utils.SequenceLayerTest):
         query_positions[:, -2:], key_positions[:, :3], queries[:, -2:, ...]
     )
     self.assertAllClose(pos_bias_full[:, :, -2:, :3], pos_bias_part1)
+
+  def test_config_validation(self):
+    for bad_heads in (0, -1):
+      with self.assertRaisesRegex(ValueError, 'num_heads must be > 0'):
+        t5_relative_position_embedding.T5RelativePositionEmbedding.Config(
+            num_heads=bad_heads,
+            num_buckets=8,
+            bidirectional=False,
+        )
+
+    for bad_buckets in (0, 1):
+      with self.assertRaisesRegex(ValueError, 'num_buckets must be >= 2'):
+        t5_relative_position_embedding.T5RelativePositionEmbedding.Config(
+            num_heads=1,
+            num_buckets=bad_buckets,
+            bidirectional=False,
+        )
+
+    for bad_buckets in (0, 1, 2, 3):
+      with self.assertRaisesRegex(ValueError, 'num_buckets must be >= 4'):
+        t5_relative_position_embedding.T5RelativePositionEmbedding.Config(
+            num_heads=1,
+            num_buckets=bad_buckets,
+            bidirectional=True,
+        )
+
+    for num_buckets, bidirectional, bad_max_distance in (
+        (2, False, 1),
+        (8, False, 4),
+        (8, False, 3),
+        (4, True, 1),
+        (8, True, 2),
+        (8, True, 1),
+        (256, False, 128),
+    ):
+      with self.assertRaisesRegex(ValueError, 'max_distance .* must be >'):
+        t5_relative_position_embedding.T5RelativePositionEmbedding.Config(
+            num_heads=1,
+            num_buckets=num_buckets,
+            bidirectional=bidirectional,
+            max_distance=bad_max_distance,
+        )
+
+    # Exact minimum valid boundaries succeed and bucket cleanly.
+    init_plus_one = lambda k, shape, dtype: (
+        self._fake_initializer(k, shape, dtype) + 1
+    )
+    for num_buckets, bidirectional, min_max_distance in (
+        (2, False, 2),
+        (4, True, 2),
+        (8, False, 5),
+        (8, True, 3),
+    ):
+      l = t5_relative_position_embedding.T5RelativePositionEmbedding.Config(
+          num_heads=1,
+          num_buckets=num_buckets,
+          bidirectional=bidirectional,
+          max_distance=min_max_distance,
+          bias_matrix_init=init_plus_one,
+      ).make()
+      pos = jnp.array([[0, 200]], dtype=jnp.int32)
+      queries = jnp.ones((1, 2, 1, 2), dtype=jnp.float32)
+      biases, _ = l.init_with_output(
+          self.prng_key,
+          method=l.get_position_bias,
+          query_positions=pos,
+          key_positions=pos,
+          queries=queries,
+      )
+      expected_past_bucket = (
+          (num_buckets // 2) - 1 if bidirectional else num_buckets - 1
+      )
+      self.assertEqual(
+          float(biases[0, 0, 1, 0]), float(expected_past_bucket + 1)
+      )
+      if bidirectional:
+        self.assertEqual(float(biases[0, 0, 0, 1]), float(num_buckets))
+
+  def test_float_positions_and_bf16_dtype(self):
+    init_plus_one = lambda k, shape, dtype: (
+        self._fake_initializer(k, shape, dtype) + 1
+    )
+    query_positions = jnp.array([[1.25]], dtype=jnp.float32)
+    key_positions = jnp.array(
+        [[-49.25, -9.25, -1.25, 0.75, 1.25, 1.75, 3.75, 11.75, 51.75]],
+        dtype=jnp.float32,
+    )
+    queries = jnp.ones((1, 1, 1, 2), dtype=jnp.bfloat16)
+
+    l_bi = t5_relative_position_embedding.T5RelativePositionEmbedding.Config(
+        num_heads=1,
+        num_buckets=16,
+        bidirectional=True,
+        max_distance=32,
+        param_dtype=jnp.bfloat16,
+        compute_dtype=None,
+        bias_matrix_init=init_plus_one,
+    ).make()
+    biases_bi, _ = l_bi.init_with_output(
+        self.prng_key,
+        method=l_bi.get_position_bias,
+        query_positions=query_positions,
+        key_positions=key_positions,
+        queries=queries,
+    )
+    self.assertEqual(biases_bi.dtype, jnp.bfloat16)
+    # Relative offsets from q=1.25:
+    # [-50.5, -10.5, -2.5, -0.5, 0.0, +0.5, +2.5, +10.5, +50.5]
+    # Buckets: [7, 5, 2, 0, 0, 8, 10, 13, 15] -> +1 from init_plus_one.
+    self.assertAllEqual(
+        biases_bi[0, 0, 0, :].astype(jnp.float32),
+        jnp.array([8.0, 6.0, 3.0, 1.0, 1.0, 9.0, 11.0, 14.0, 16.0]),
+    )
+
+    l_uni = t5_relative_position_embedding.T5RelativePositionEmbedding.Config(
+        num_heads=1,
+        num_buckets=16,
+        bidirectional=False,
+        max_distance=32,
+        param_dtype=jnp.bfloat16,
+        compute_dtype=None,
+        bias_matrix_init=init_plus_one,
+    ).make()
+    biases_uni, _ = l_uni.init_with_output(
+        self.prng_key,
+        method=l_uni.get_position_bias,
+        query_positions=query_positions,
+        key_positions=key_positions,
+        queries=queries,
+    )
+    self.assertEqual(biases_uni.dtype, jnp.bfloat16)
+    # Unidirectional clamps positive relative offsets to bucket 0 (-> 1.0):
+    # Buckets: [15, 9, 2, 0, 0, 0, 0, 0, 0] -> +1 from init_plus_one.
+    self.assertAllEqual(
+        biases_uni[0, 0, 0, :].astype(jnp.float32),
+        jnp.array([16.0, 10.0, 3.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]),
+    )
 
 
 if __name__ == '__main__':

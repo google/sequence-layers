@@ -29,6 +29,8 @@ from sequence_layers.jax.attention import common
 class T5RelativePositionEmbedding(common.RelativePositionEmbedding):
   """Relative position embeddings in the T5 style.
 
+  Supports both integer and floating-point query/key positions.
+
   Exploring the Limits of Transfer Learning with a Unified Text-to-Text
   Transformer
   https://arxiv.org/abs/1910.10683
@@ -48,6 +50,26 @@ class T5RelativePositionEmbedding(common.RelativePositionEmbedding):
     param_dtype: types.DType = jnp.float32
     # The dtype of the layer's computations.
     compute_dtype: types.DType | None = None
+
+    def __post_init__(self) -> None:
+      if self.num_heads <= 0:
+        raise ValueError(f'num_heads must be > 0, got {self.num_heads}.')
+      directional_buckets = (
+          self.num_buckets // 2 if self.bidirectional else self.num_buckets
+      )
+      if directional_buckets <= 1:
+        min_buckets = 4 if self.bidirectional else 2
+        raise ValueError(
+            f'num_buckets must be >= {min_buckets} when'
+            f' bidirectional={self.bidirectional}, got {self.num_buckets}.'
+        )
+      max_exact = directional_buckets // 2
+      if self.max_distance <= max_exact:
+        raise ValueError(
+            f'max_distance ({self.max_distance}) must be > max_exact'
+            f' ({max_exact}) for num_buckets={self.num_buckets},'
+            f' bidirectional={self.bidirectional}.'
+        )
 
     def make(self) -> 'T5RelativePositionEmbedding':
       return T5RelativePositionEmbedding(self)
@@ -80,18 +102,18 @@ class T5RelativePositionEmbedding(common.RelativePositionEmbedding):
       queries: jt.Float[jt.ArrayT, 'b q nq d'],
       keys: jt.Float[jt.ArrayT, 'b k nk d'] | None = None,
   ) -> jt.Float[jt.ArrayT, '#b h q k']:
-    """Computes the relative attention logit biases from position indices.
+    """Computes the relative attention logit biases from query/key positions.
 
     Args:
-      query_positions: [batch, query_length] int/float Tensor containing query
-        position indices.
-      key_positions: [batch, key_length] int/float Tensor containing position
-        indices.
+      query_positions: [batch, query_length] integer or floating-point array
+        containing query positions.
+      key_positions: [batch, key_length] integer or floating-point array
+        containing key positions.
       queries: Is only used to determine the input dtype.
       keys: Has no effect on the output.
 
     Returns:
-      position_biases: [batch, num_heads, query_length, key_length] Tensor
+      position_biases: [batch, num_heads, query_length, key_length] array
         containing head-wise biases for each query-key pair.
     """
     relative_position = (
@@ -101,7 +123,7 @@ class T5RelativePositionEmbedding(common.RelativePositionEmbedding):
     rp_bucket_ids = self._relative_position_bucket(relative_position)
 
     compute_dtype = utils.get_promoted_dtype(
-        queries.dtype, relative_position.dtype, dtype=self.config.compute_dtype
+        queries.dtype, self.bias_matrix.dtype, dtype=self.config.compute_dtype
     )
     # [num_head, num_buckets].
     (rp_bucket_vals,) = nn.dtypes.promote_dtype(
@@ -149,13 +171,15 @@ class T5RelativePositionEmbedding(common.RelativePositionEmbedding):
     than the model has been trained on.
 
     Args:
-      relative_position: A [query_time, keys_time] int32 Tensor of relative
-        positions. r = relative_position[q, k] indicates key timestep k is r
-        timesteps ahead (positive) or behind (negative) of query timestep q.
+      relative_position: An integer or floating-point array of relative
+        positions (for example, [batch, query_length, key_length]). r =
+        relative_position[..., q, k] indicates key timestep k is r timesteps
+        ahead (positive) or behind (negative) query timestep q. Fractional
+        distances within the exact bucket range are truncated toward zero.
 
     Returns:
-      a Tensor with the same shape as relative_position, containing int32
-      values in the range [0, num_buckets)
+      An int32 array with the same shape as relative_position, containing
+      bucket indices in the range [0, num_buckets).
     """
     ret = 0
     n = -relative_position
@@ -182,5 +206,5 @@ class T5RelativePositionEmbedding(common.RelativePositionEmbedding):
         * (num_buckets - 1 - max_exact)
     ).astype(jnp.int32)
     val_if_large = jnp.minimum(val_if_large, num_buckets - 1)
-    ret += jnp.where(is_small, n, val_if_large)
+    ret += jnp.where(is_small, n.astype(jnp.int32), val_if_large)
     return ret
