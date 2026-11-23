@@ -11,12 +11,16 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import dataclasses
+from typing import Any
+
 from absl.testing import parameterized
 import chex
 import jax
 import jax.numpy as jnp
 from sequence_layers.jax import position
 from sequence_layers.jax import test_utils
+from sequence_layers.jax import utils
 from sequence_layers.jax._src import types
 from sequence_layers.jax.attention import blockwise_dot_product_self_attention
 from sequence_layers.jax.attention import common
@@ -718,6 +722,217 @@ class BlockwiseDotProductSelfAttentionTest(test_utils.SequenceLayerTest):
             grad_atol=1e-5,
             grad_rtol=1e-5,
         )
+
+  @parameterized.product(
+      use_kv_cache_ringbuffer=(False, True),
+      max_future_horizon_blocks=(0, 1),
+  )
+  def test_state_classes_and_float_block_ids_match_defaults(
+      self, use_kv_cache_ringbuffer: bool, max_future_horizon_blocks: int
+  ):
+    config = blockwise_dot_product_self_attention.BlockwiseDotProductSelfAttention.Config(
+        block_size=4,
+        num_heads=3,
+        units_per_head=5,
+        max_past_horizon_blocks=2,
+        max_future_horizon_blocks=max_future_horizon_blocks,
+        precision=jax.lax.Precision.HIGHEST,
+        use_kv_cache_ringbuffer=use_kv_cache_ringbuffer,
+    )
+    self.assertIs(config.kv_cache_state_cls, common.KVCacheState)
+    self.assertIs(config.position_counter_cls, utils.PositionCounterState)
+    self.assertFalse(config.causal_mask_float_block_ids)
+    x = test_utils.random_sequence(2, 32, 1, random_mask=True)
+    l = self.init_and_bind_layer(jax.random.PRNGKey(1234), config.make(), x)
+    custom = (
+        dataclasses.replace(
+            config,
+            kv_cache_state_cls=common.ScatterFreeKVCacheState,
+            position_counter_cls=utils.Float32PositionCounterState,
+            causal_mask_float_block_ids=True,
+        )
+        .make()
+        .bind(l.variables)
+    )
+
+    chex.assert_trees_all_equal(
+        custom.layer(x, training=False), l.layer(x, training=False)
+    )
+
+    state = l.get_initial_state(2, x.channel_spec, training=False)
+    custom_state = custom.get_initial_state(2, x.channel_spec, training=False)
+    self.assertIs(type(state[0]), common.KVCacheState)
+    self.assertIs(type(state[1]), utils.PositionCounterState)
+    # Steps of one block, two blocks, and more timesteps than the KV cache
+    # holds.
+    for start, end in ((0, 4), (4, 12), (12, 16), (16, 32)):
+      y, state, _ = l.step_with_emits(x[:, start:end], state, training=False)
+      custom_y, custom_state, _ = custom.step_with_emits(
+          x[:, start:end], custom_state, training=False
+      )
+      self.assertIsInstance(custom_state[0], common.ScatterFreeKVCacheState)
+      self.assertIsInstance(custom_state[1], utils.Float32PositionCounterState)
+      chex.assert_trees_all_equal(custom_y, y)
+      chex.assert_trees_all_equal(
+          jax.tree.leaves(custom_state), jax.tree.leaves(state)
+      )
+
+    self.verify_contract(
+        custom, x, training=False, grad_atol=1e-5, grad_rtol=1e-5
+    )
+
+  @parameterized.named_parameters(
+      (
+          'kv_cache_state_cls',
+          dict(kv_cache_state_cls=common.ScatterFreeKVCacheState),
+          'scatter',
+      ),
+      (
+          'causal_mask_float_block_ids',
+          dict(causal_mask_float_block_ids=True),
+          'floor_divide',
+      ),
+  )
+  def test_ringbuffer_step_without_op(self, overrides: dict[str, Any], op: str):
+    config = blockwise_dot_product_self_attention.BlockwiseDotProductSelfAttention.Config(
+        block_size=4,
+        num_heads=3,
+        units_per_head=5,
+        max_past_horizon_blocks=2,
+        use_kv_cache_ringbuffer=True,
+    )
+    x = test_utils.random_sequence(2, 4, 1)
+
+    def step_jaxpr(
+        config: blockwise_dot_product_self_attention.BlockwiseDotProductSelfAttention.Config,
+    ) -> str:
+      l = self.init_and_bind_layer(jax.random.PRNGKey(1234), config.make(), x)
+      state = l.get_initial_state(2, x.channel_spec, training=False)
+      return str(
+          jax.make_jaxpr(
+              lambda x, state: l.step_with_emits(x, state, training=False)
+          )(x, state)
+      )
+
+    self.assertIn(op, step_jaxpr(config))
+    self.assertNotIn(op, step_jaxpr(dataclasses.replace(config, **overrides)))
+
+  def test_layer_with_float_block_ids_has_no_integer_division(self):
+    config = blockwise_dot_product_self_attention.BlockwiseDotProductSelfAttention.Config(
+        block_size=4,
+        num_heads=3,
+        units_per_head=5,
+        max_past_horizon_blocks=2,
+    )
+    x = test_utils.random_sequence(2, 8, 1)
+
+    def layer_jaxpr(
+        config: blockwise_dot_product_self_attention.BlockwiseDotProductSelfAttention.Config,
+    ) -> str:
+      l = self.init_and_bind_layer(jax.random.PRNGKey(1234), config.make(), x)
+      return str(jax.make_jaxpr(lambda x: l.layer(x, training=False))(x))
+
+    self.assertIn('floor_divide', layer_jaxpr(config))
+    self.assertNotIn(
+        'floor_divide',
+        layer_jaxpr(
+            dataclasses.replace(config, causal_mask_float_block_ids=True)
+        ),
+    )
+
+  @parameterized.named_parameters(
+      dict(testcase_name='one_block', step_time=4, expect_mask=False),
+      dict(testcase_name='two_blocks', step_time=8, expect_mask=True),
+      dict(
+          testcase_name='ringbuffer',
+          step_time=4,
+          expect_mask=True,
+          use_kv_cache_ringbuffer=True,
+      ),
+      dict(
+          testcase_name='future_horizon',
+          step_time=4,
+          expect_mask=True,
+          max_future_horizon_blocks=1,
+      ),
+      dict(
+          testcase_name='position_name',
+          step_time=4,
+          expect_mask=True,
+          position_name='pos',
+      ),
+  )
+  def test_step_skips_redundant_blockwise_mask(
+      self,
+      step_time: int,
+      expect_mask: bool,
+      use_kv_cache_ringbuffer: bool = False,
+      max_future_horizon_blocks: int = 0,
+      position_name: str | None = None,
+  ):
+    l = blockwise_dot_product_self_attention.BlockwiseDotProductSelfAttention.Config(
+        block_size=4,
+        num_heads=3,
+        units_per_head=5,
+        max_past_horizon_blocks=2,
+        max_future_horizon_blocks=max_future_horizon_blocks,
+        use_kv_cache_ringbuffer=use_kv_cache_ringbuffer,
+        position_name=position_name,
+    ).make()
+    x = test_utils.random_sequence(2, step_time, 1)
+    constants = {'pos': jnp.arange(step_time)[jnp.newaxis, :]}
+    l = self.init_and_bind_layer(
+        jax.random.PRNGKey(1234), l, x, constants=constants
+    )
+    state = l.get_initial_state(
+        2, x.channel_spec, training=False, constants=constants
+    )
+
+    step_jaxpr = str(
+        jax.make_jaxpr(
+            lambda x, state: l.step_with_emits(
+                x, state, training=False, constants=constants
+            )
+        )(x, state)
+    )
+
+    # The blockwise mask is the only integer division of a step.
+    self.assertEqual('floor_divide' in step_jaxpr, expect_mask)
+
+  def test_step_masks_external_positions_outside_horizon(self):
+    l = blockwise_dot_product_self_attention.BlockwiseDotProductSelfAttention.Config(
+        block_size=4,
+        num_heads=3,
+        units_per_head=5,
+        max_past_horizon_blocks=1,
+        position_name='pos',
+        precision=jax.lax.Precision.HIGHEST,
+    ).make()
+    x = test_utils.random_sequence(2, 8, 1)
+    # The second block is 25 blocks after the first one, so the keys of the
+    # first block that are cached for the second step are outside its horizon.
+    pos = jnp.concatenate([jnp.arange(4), 100 + jnp.arange(4)])[jnp.newaxis, :]
+    l = self.init_and_bind_layer(
+        jax.random.PRNGKey(1234), l, x, constants={'pos': pos}
+    )
+
+    state = l.get_initial_state(
+        2, x.channel_spec, training=False, constants={'pos': pos}
+    )
+    y_steps = []
+    for start in (0, 4):
+      y_step, state, _ = l.step_with_emits(
+          x[:, start : start + 4],
+          state,
+          training=False,
+          constants={'pos': pos[:, start : start + 4]},
+      )
+      y_steps.append(y_step)
+
+    self.assertSequencesClose(
+        types.Sequence.concatenate_sequences(y_steps),
+        l.layer(x, training=False, constants={'pos': pos}),
+    )
 
 
 if __name__ == '__main__':

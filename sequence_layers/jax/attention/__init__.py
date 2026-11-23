@@ -46,6 +46,7 @@ __all__ = (
     'QueryAndSharedKeyValueProjection',
     'QueryKeyValueProjectionConfig',
     'RelativePositionEmbedding',
+    'ScatterFreeKVCacheState',
     'SelfAttentionEmits',
     'SeparateQueryKeyValueProjection',
     'ShawRelativePositionEmbedding',

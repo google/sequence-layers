@@ -14,6 +14,7 @@
 """Utilities test."""
 
 import fractions
+import re
 import typing
 from typing import Any
 
@@ -2051,6 +2052,95 @@ class PositionCounterStateTest(test_utils.SequenceLayerTest):
       for start, end in ((0, 0), (0, 2), (2, 4)):
         pos, state = state.advance(mask[:, start:end])
         self.assertEqual(pos.dtype, jnp.int32)
+        self.assertEqual(state.position.dtype, jnp.int32)
+
+
+class Float32PositionCounterStateTest(test_utils.SequenceLayerTest):
+
+  def test_advance_steps_matches_position_counter_state(self):
+    # The second batch element ends at 2**24 - 1, the largest exact position.
+    start = jnp.array([0, 2**24 - 7], dtype=jnp.int32)
+    expected_state = utils.PositionCounterState.initial(batch_size=2).replace(
+        position=start
+    )
+    state = utils.Float32PositionCounterState.initial(batch_size=2).replace(
+        position=start
+    )
+    self.assertIsInstance(state, utils.Float32PositionCounterState)
+    self.assertEqual(state.position.dtype, jnp.int32)
+    # Include zero-length steps and multi-step chunks.
+    for num_steps in (0, 1, 3, 0, 2):
+      expected_positions, expected_state = expected_state.advance_steps(
+          num_steps
+      )
+      positions, state = state.advance_steps(num_steps)
+      self.assertIsInstance(state, utils.Float32PositionCounterState)
+      chex.assert_trees_all_equal(positions, expected_positions)
+      chex.assert_trees_all_equal(state.position, expected_state.position)
+    self.assertAllEqual(state.position, jnp.array([6, 2**24 - 1]))
+
+  @parameterized.parameters(False, True)
+  def test_advance_matches_position_counter_state(
+      self, only_advance_for_valid: bool
+  ):
+    mask = jnp.array(
+        [
+            [False, False, True, False, True, True, False],
+            [True, False, False, True, False, False, True],
+        ],
+        dtype=jnp.bool_,
+    )
+    expected_state = utils.PositionCounterState.initial(
+        batch_size=2, only_advance_for_valid=only_advance_for_valid
+    )
+    state = utils.Float32PositionCounterState.initial(
+        batch_size=2, only_advance_for_valid=only_advance_for_valid
+    )
+    self.assertEqual(state.only_advance_for_valid, only_advance_for_valid)
+    for start, end in ((0, 0), (0, 1), (1, 4), (4, 7)):
+      expected_positions, expected_state = expected_state.advance(
+          mask[:, start:end]
+      )
+      positions, state = state.advance(mask[:, start:end])
+      self.assertIsInstance(state, utils.Float32PositionCounterState)
+      self.assertEqual(state.only_advance_for_valid, only_advance_for_valid)
+      chex.assert_trees_all_equal(positions, expected_positions)
+      chex.assert_trees_all_equal(state.position, expected_state.position)
+
+  def test_advance_steps_adds_in_float32(self):
+    def add_dtypes(state: utils.PositionCounterState) -> set[str]:
+      jaxpr = str(jax.make_jaxpr(lambda s: s.advance_steps(3))(state))
+      return set(re.findall(r':(\w+)\[[\d,]*\] = add ', jaxpr))
+
+    self.assertEqual(
+        add_dtypes(utils.PositionCounterState.initial(batch_size=2)), {'i32'}
+    )
+    self.assertEqual(
+        add_dtypes(utils.Float32PositionCounterState.initial(batch_size=2)),
+        {'f32'},
+    )
+
+  def test_validation(self):
+    state = utils.Float32PositionCounterState.initial(batch_size=2)
+    with self.assertRaisesRegex(ValueError, 'num_steps must be >= 0'):
+      state.advance_steps(-1)
+    with self.assertRaisesRegex(ValueError, 'only_advance_for_valid=True'):
+      utils.Float32PositionCounterState.initial(
+          batch_size=2, only_advance_for_valid=True
+      ).advance_steps(1)
+    with self.assertRaisesRegex(ValueError, 'stacked states'):
+      utils.Float32PositionCounterState(
+          position=jnp.zeros((2, 2), dtype=jnp.int32)
+      ).advance_steps(1)
+
+  def test_preserves_int32_dtype_under_x64(self):
+    with jax.enable_x64(True):
+      state = utils.Float32PositionCounterState.initial(
+          batch_size=2, dtype=jnp.int32
+      )
+      for num_steps in (0, 2):
+        positions, state = state.advance_steps(num_steps)
+        self.assertEqual(positions.dtype, jnp.int32)
         self.assertEqual(state.position.dtype, jnp.int32)
 
 

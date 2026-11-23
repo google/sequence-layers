@@ -1065,6 +1065,75 @@ class BlockwiseLocalCausalMaskTest(test_utils.SequenceLayerTest):
 
     self.assertAllEqual(mask, expected)
 
+  @parameterized.product(
+      block_size=(1, 3, 4, 4095),
+      horizons=((1, 0), (3, 1), (0, 2), (None, 1), (2, None), (None, None)),
+  )
+  def test_float_block_ids_match_integer_block_ids(
+      self, block_size: int, horizons: tuple[int | None, int | None]
+  ):
+    max_past_horizon_blocks, max_future_horizon_blocks = horizons
+    # Positions around zero, around the last block boundary below 2**22, and
+    # 2**22 - 1, the largest position for which float block IDs are exact.
+    last_block_start = (2**22 - 1) // block_size * block_size
+    position = jnp.concatenate([
+        jnp.arange(-20, 30),
+        jnp.arange(last_block_start - 3, min(last_block_start + 3, 2**22)),
+        jnp.array([2**22 - 1]),
+    ])[jnp.newaxis, :]
+    query = common.QBundle(
+        queries=None, segment_ids=None, position=position[:, ::3], mask=None
+    )
+    key = common.KVBundle(
+        keys=None, values=None, segment_ids=None, position=position, mask=None
+    )
+
+    expected = common.BlockwiseLocalCausalMask(
+        block_size, max_past_horizon_blocks, max_future_horizon_blocks
+    )(query, key)
+    actual = common.BlockwiseLocalCausalMask(
+        block_size,
+        max_past_horizon_blocks,
+        max_future_horizon_blocks,
+        float_block_ids=True,
+    )(query, key)
+
+    if horizons == (None, None):
+      self.assertIsNone(actual)
+    else:
+      self.assertIsNotNone(expected)
+      chex.assert_trees_all_equal(actual, expected)
+
+  def test_float_block_ids_avoid_integer_division(self):
+    position = jnp.arange(10)[jnp.newaxis, :]
+
+    def mask_jaxpr(float_block_ids: bool) -> str:
+      mask_fn = common.BlockwiseLocalCausalMask(
+          block_size=2,
+          max_past_horizon_blocks=1,
+          max_future_horizon_blocks=0,
+          float_block_ids=float_block_ids,
+      )
+      return str(
+          jax.make_jaxpr(
+              lambda p: mask_fn(
+                  common.QBundle(
+                      queries=None, segment_ids=None, position=p, mask=None
+                  ),
+                  common.KVBundle(
+                      keys=None,
+                      values=None,
+                      segment_ids=None,
+                      position=p,
+                      mask=None,
+                  ),
+              )
+          )(position)
+      )
+
+    self.assertIn('floor_divide', mask_jaxpr(False))
+    self.assertNotIn('floor_divide', mask_jaxpr(True))
+
 
 class OnlineMultiKeyValueDotProductTest(test_utils.SequenceLayerTest):
 
@@ -4237,6 +4306,294 @@ class InputProjectionTest(test_utils.SequenceLayerTest):
       )
     else:
       self.assertAllEqual(keys.values, values.values)
+
+
+class ScatterFreeKVCacheStateTest(test_utils.SequenceLayerTest):
+
+  def test_publicly_exported(self):
+    self.assertIs(sl.ScatterFreeKVCacheState, common.ScatterFreeKVCacheState)
+    self.assertIn('ScatterFreeKVCacheState', attention.__all__)
+
+  @parameterized.parameters(
+      (0, jnp.float32, True, True),
+      (1, jnp.float32, False, True),
+      (1, jnp.float32, True, True),
+      (3, jnp.float32, False, False),
+      (3, jnp.bfloat16, True, True),
+      (4, jnp.float32, False, True),
+      (4, jnp.bfloat16, True, False),
+  )
+  def test_ringbuffer_updates_match_kv_cache_state(
+      self,
+      capacity: int,
+      dtype: types.DType,
+      allow_multi_step_ringbuffer: bool,
+      track_metadata: bool,
+  ):
+    batch_size, num_kv_heads, units_per_head = 2, 2, 3
+    expected, actual = (
+        cls.zeros(
+            batch_size,
+            capacity,
+            num_kv_heads,
+            units_per_head,
+            dtype,
+            use_ringbuffer=True,
+            allow_multi_step_ringbuffer=allow_multi_step_ringbuffer,
+            track_position=track_metadata,
+            track_segment_ids=track_metadata,
+        )
+        for cls in (common.KVCacheState, common.ScatterFreeKVCacheState)
+    )
+    if capacity > 0:
+      # Start batch elements at distinct ringbuffer cursors.
+      cache_index = jnp.arange(batch_size, dtype=jnp.int32) % capacity
+      expected = expected.replace(cache_index=cache_index)
+      actual = actual.replace(cache_index=cache_index)
+    self.assertIsInstance(actual, common.ScatterFreeKVCacheState)
+
+    if allow_multi_step_ringbuffer:
+      # Single-step, zero-length, multi-step <= capacity, and multi-step >
+      # capacity ringbuffer updates.
+      step_times = (1, 1, 0, 2, 5, 1)
+    else:
+      # Repeated single-step updates past capacity wrap-around.
+      step_times = (1, 1, 1, 1, 1, 1)
+
+    cursor = 10
+    for step_idx, step_time in enumerate(step_times):
+      keys_key, values_key, mask_key = jax.random.split(
+          jax.random.PRNGKey(step_idx), 3
+      )
+      step_shape = (batch_size, step_time, num_kv_heads, units_per_head)
+      step_keys = jax.random.normal(keys_key, step_shape).astype(dtype)
+      step_values = jax.random.normal(values_key, step_shape).astype(dtype)
+      step_mask = jax.random.bernoulli(mask_key, 0.7, (batch_size, step_time))
+      if track_metadata:
+        step_position = jnp.arange(batch_size, dtype=jnp.int32)[
+            :, jnp.newaxis
+        ] * 100 + jnp.arange(cursor, cursor + step_time, dtype=jnp.int32)
+        step_segment_ids = jnp.full(
+            (batch_size, step_time), step_idx + 1, dtype=jnp.int32
+        )
+      else:
+        step_position = None
+        step_segment_ids = None
+      cursor += step_time
+
+      expected = expected.update(
+          step_keys,
+          step_values,
+          step_mask,
+          position=step_position,
+          segment_ids=step_segment_ids,
+      )
+      actual = actual.update(
+          step_keys,
+          step_values,
+          step_mask,
+          position=step_position,
+          segment_ids=step_segment_ids,
+      )
+
+      self.assertIsInstance(actual, common.ScatterFreeKVCacheState)
+      self.assertEqual(
+          actual.allow_multi_step_ringbuffer, allow_multi_step_ringbuffer
+      )
+      chex.assert_trees_all_equal(
+          jax.tree.leaves(actual), jax.tree.leaves(expected)
+      )
+
+  @parameterized.parameters(0, 3)
+  def test_concat_and_slice_updates_match_kv_cache_state(self, capacity: int):
+    batch_size, num_kv_heads, units_per_head = 2, 2, 3
+    expected, actual = (
+        cls.zeros(
+            batch_size,
+            capacity,
+            num_kv_heads,
+            units_per_head,
+            jnp.float32,
+            track_position=True,
+        )
+        for cls in (common.KVCacheState, common.ScatterFreeKVCacheState)
+    )
+    cursor = 0
+    for step_idx, step_time in enumerate((1, 0, 2, 4)):
+      step_keys = jax.random.normal(
+          jax.random.PRNGKey(step_idx),
+          (batch_size, step_time, num_kv_heads, units_per_head),
+      )
+      step_mask = jnp.ones((batch_size, step_time), dtype=jnp.bool_)
+      step_position = jnp.broadcast_to(
+          jnp.arange(cursor, cursor + step_time, dtype=jnp.int32),
+          (batch_size, step_time),
+      )
+      cursor += step_time
+
+      expected = expected.update(
+          step_keys, -step_keys, step_mask, position=step_position
+      )
+      actual = actual.update(
+          step_keys, -step_keys, step_mask, position=step_position
+      )
+
+      self.assertIsInstance(actual, common.ScatterFreeKVCacheState)
+      self.assertIsNone(actual.cache_index)
+      chex.assert_trees_all_equal(
+          jax.tree.leaves(actual), jax.tree.leaves(expected)
+      )
+
+  def test_bundle_step_matches_kv_cache_state(self):
+    batch_size, capacity, num_kv_heads, units_per_head = 2, 3, 2, 4
+    expected, actual = (
+        cls.zeros(
+            batch_size,
+            capacity,
+            num_kv_heads,
+            units_per_head,
+            jnp.float32,
+            use_ringbuffer=True,
+            allow_multi_step_ringbuffer=True,
+            track_position=True,
+            track_segment_ids=True,
+        )
+        for cls in (common.KVCacheState, common.ScatterFreeKVCacheState)
+    )
+    for step_idx, step_time in enumerate((2, 2, 5)):
+      step_keys = jax.random.normal(
+          jax.random.PRNGKey(step_idx),
+          (batch_size, step_time, num_kv_heads, units_per_head),
+      )
+      step_bundle = common.KVBundle(
+          keys=step_keys,
+          values=2 * step_keys,
+          segment_ids=jnp.full((batch_size, step_time), step_idx, jnp.int32),
+          position=jnp.broadcast_to(
+              jnp.arange(step_time, dtype=jnp.int32), (batch_size, step_time)
+          ),
+          mask=jnp.ones((batch_size, step_time), dtype=jnp.bool_),
+      )
+
+      expected_bundles, expected_prepared = expected.prepare_bundle_step(
+          step_bundle
+      )
+      actual_bundles, actual_prepared = actual.prepare_bundle_step(step_bundle)
+      expected = expected.finalize_bundle_step(expected_prepared, step_bundle)
+      actual = actual.finalize_bundle_step(actual_prepared, step_bundle)
+
+      self.assertIsInstance(actual, common.ScatterFreeKVCacheState)
+      chex.assert_trees_all_equal(actual_bundles, expected_bundles)
+      chex.assert_trees_all_equal(
+          jax.tree.leaves(actual), jax.tree.leaves(expected)
+      )
+
+  def test_ringbuffer_update_has_no_scatter_or_integer_modulo(self):
+    step_keys = jnp.ones((2, 2, 2, 4), dtype=jnp.float32)
+    step_mask = jnp.ones((2, 2), dtype=jnp.bool_)
+
+    def update_jaxpr(cls: type[common.KVCacheState]) -> str:
+      cache = cls.zeros(
+          2,
+          3,
+          2,
+          4,
+          jnp.float32,
+          use_ringbuffer=True,
+          allow_multi_step_ringbuffer=True,
+      )
+      return str(
+          jax.make_jaxpr(lambda c: c.update(step_keys, step_keys, step_mask))(
+              cache
+          )
+      )
+
+    default_jaxpr = update_jaxpr(common.KVCacheState)
+    self.assertIn('scatter', default_jaxpr)
+    self.assertIn('remainder', default_jaxpr)
+    scatter_free_jaxpr = update_jaxpr(common.ScatterFreeKVCacheState)
+    self.assertNotIn('scatter', scatter_free_jaxpr)
+    self.assertNotIn('remainder', scatter_free_jaxpr)
+
+  def test_cursor_wraps_exactly_at_largest_supported_capacity(self):
+    # The largest ringbuffer update allowed: capacity + step_time == 2**22.
+    capacity = 2**22 - 1
+    expected, actual = (
+        cls.zeros(1, capacity, 1, 1, jnp.float32, use_ringbuffer=True).replace(
+            cache_index=jnp.array([capacity - 1], dtype=jnp.int32)
+        )
+        for cls in (common.KVCacheState, common.ScatterFreeKVCacheState)
+    )
+    step_keys = jnp.ones((1, 1, 1, 1), dtype=jnp.float32)
+    step_mask = jnp.ones((1, 1), dtype=jnp.bool_)
+
+    expected = expected.update(step_keys, step_keys, step_mask)
+    actual = actual.update(step_keys, step_keys, step_mask)
+
+    self.assertAllEqual(actual.cache_index, jnp.array([0], dtype=jnp.int32))
+    self.assertAllEqual(actual.mask[0, -2:], jnp.array([False, True]))
+    chex.assert_trees_all_equal(
+        jax.tree.leaves(actual), jax.tree.leaves(expected)
+    )
+
+  def test_validation_errors(self):
+    cache = common.ScatterFreeKVCacheState.zeros(
+        2, 3, 2, 4, jnp.float32, use_ringbuffer=True
+    )
+    step_keys = jnp.zeros((2, 1, 2, 4), dtype=jnp.float32)
+    step_mask = jnp.ones((2, 1), dtype=jnp.bool_)
+    with self.assertRaisesRegex(
+        ValueError, 'use_kv_cache_ringbuffer requires a step size of 1'
+    ):
+      cache.finalize_step(
+          cache,
+          jnp.zeros((2, 2, 2, 4), dtype=jnp.float32),
+          jnp.zeros((2, 2, 2, 4), dtype=jnp.float32),
+          jnp.ones((2, 2), dtype=jnp.bool_),
+      )
+    with self.assertRaisesRegex(ValueError, 'prepared_cache keys shape'):
+      cache.finalize_step(
+          common.ScatterFreeKVCacheState.zeros(
+              2, 4, 2, 4, jnp.float32, use_ringbuffer=True
+          ),
+          step_keys,
+          step_keys,
+          step_mask,
+      )
+    with self.assertRaisesRegex(ValueError, 'prepared_cache configuration'):
+      cache.finalize_step(
+          cache.replace(allow_multi_step_ringbuffer=True),
+          step_keys,
+          step_keys,
+          step_mask,
+      )
+    with self.assertRaisesRegex(ValueError, 'stacked caches'):
+      jax.tree.map(lambda leaf: jnp.stack([leaf, leaf]), cache).finalize_step(
+          cache, step_keys, step_keys, step_mask
+      )
+    too_large_cache = common.ScatterFreeKVCacheState.zeros(
+        1, 2**22, 1, 1, jnp.float32, use_ringbuffer=True
+    )
+    with self.assertRaisesRegex(
+        ValueError, r'capacity \+ step_time <= 2\*\*22'
+    ):
+      too_large_cache.update(
+          jnp.zeros((1, 1, 1, 1), dtype=jnp.float32),
+          jnp.zeros((1, 1, 1, 1), dtype=jnp.float32),
+          jnp.ones((1, 1), dtype=jnp.bool_),
+      )
+    # The same capacity is fine for concat-and-slice updates, which have no
+    # cursor.
+    self.assertEqual(
+        common.ScatterFreeKVCacheState.zeros(1, 2**22, 1, 1, jnp.float32)
+        .update(
+            jnp.zeros((1, 1, 1, 1), dtype=jnp.float32),
+            jnp.zeros((1, 1, 1, 1), dtype=jnp.float32),
+            jnp.ones((1, 1), dtype=jnp.bool_),
+        )
+        .capacity,
+        2**22,
+    )
 
 
 if __name__ == '__main__':

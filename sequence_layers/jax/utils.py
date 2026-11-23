@@ -2484,3 +2484,47 @@ class PositionCounterState(struct.PyTreeNode):
     return positions, self.replace(
         position=self.position + jnp.asarray(num_steps, dtype=dtype)
     )
+
+
+class Float32PositionCounterState(PositionCounterState):
+  """A `PositionCounterState` that advances physical timesteps in float32.
+
+  `advance_steps` returns the same positions and next state as
+  `PositionCounterState`, but computes them with float32 adds and casts the
+  results back to the dtype of `position`. This is for backends that handle
+  integer adds poorly (for example on-device accelerators). The adds are exact
+  while positions stay below 2**24.
+  """
+
+  def advance_steps(
+      self, num_steps: int
+  ) -> tuple[jax.Array, 'Float32PositionCounterState']:
+    """Advances a physical-timestep counter unconditionally by `num_steps`.
+
+    Args:
+      num_steps: Non-negative number of physical timesteps in the current step.
+
+    Returns:
+      A `(positions, next_state)` tuple where `positions` has shape
+      `[batch_size, num_steps]`.
+
+    Raises:
+      ValueError: If `self` is stacked, `self.only_advance_for_valid` is `True`,
+        or `num_steps` is negative.
+    """
+    _validate_position_counter_state(self)
+    if self.only_advance_for_valid:
+      raise ValueError(
+          'advance_steps cannot be called when only_advance_for_valid=True;'
+          ' call advance(mask) instead.'
+      )
+    if num_steps < 0:
+      raise ValueError(f'num_steps must be >= 0, got {num_steps}.')
+    dtype = self.position.dtype
+    positions = jnp.arange(num_steps, dtype=jnp.float32)[
+        jnp.newaxis, :
+    ] + self.position[:, jnp.newaxis].astype(jnp.float32)
+    next_position = self.position.astype(jnp.float32) + float(num_steps)
+    return positions.astype(dtype), self.replace(
+        position=next_position.astype(dtype)
+    )

@@ -41,6 +41,7 @@ __all__ = (
     'QueryAndSharedKeyValueProjection',
     'QueryKeyValueProjectionConfig',
     'RelativePositionEmbedding',
+    'ScatterFreeKVCacheState',
     'SelfAttentionEmits',
     'SeparateQueryKeyValueProjection',
     'get_attention_output_dtype',
@@ -1708,6 +1709,41 @@ def _validate_kv_cache_step_inputs(
   return step_time, mask, position, segment_ids
 
 
+def _validate_prepared_kv_cache(
+    cache: 'KVCacheState', prepared_cache: 'KVCacheState', step_time: int
+) -> None:
+  """Validates the `prepare_step` result passed back to `finalize_step`."""
+  batch_size, capacity, num_kv_heads, units_per_head = _validate_kv_cache_state(
+      cache
+  )
+  _validate_kv_cache_state(prepared_cache)
+  expected_prepared_capacity = (
+      capacity if cache.use_ringbuffer else capacity + step_time
+  )
+  expected_prepared_shape = (
+      batch_size,
+      expected_prepared_capacity,
+      num_kv_heads,
+      units_per_head,
+  )
+  if prepared_cache.keys.shape != expected_prepared_shape:
+    raise ValueError(
+        f'Expected prepared_cache keys shape {expected_prepared_shape}, got'
+        f' {prepared_cache.keys.shape=}.'
+    )
+  if (
+      prepared_cache.use_ringbuffer != cache.use_ringbuffer
+      or prepared_cache.allow_multi_step_ringbuffer
+      != cache.allow_multi_step_ringbuffer
+      or (prepared_cache.position is None) != (cache.position is None)
+      or (prepared_cache.segment_ids is None) != (cache.segment_ids is None)
+  ):
+    raise ValueError(
+        'Expected prepared_cache configuration and metadata presence to match'
+        ' KVCacheState.'
+    )
+
+
 class KVCacheState(struct.PyTreeNode):
   """State for a key-value cache in attention layers.
 
@@ -1968,38 +2004,11 @@ class KVCacheState(struct.PyTreeNode):
         shapes or metadata are invalid, or `step_time != 1` when multi-step
         ringbuffer updates are disallowed.
     """
-    batch_size, capacity, num_kv_heads, units_per_head = (
-        _validate_kv_cache_state(self)
-    )
+    _, capacity, _, _ = _validate_kv_cache_state(self)
     step_time, mask, position, segment_ids = _validate_kv_cache_step_inputs(
         self, keys, values, mask, position, segment_ids
     )
-    _validate_kv_cache_state(prepared_cache)
-    expected_prepared_capacity = (
-        capacity if self.use_ringbuffer else capacity + step_time
-    )
-    expected_prepared_shape = (
-        batch_size,
-        expected_prepared_capacity,
-        num_kv_heads,
-        units_per_head,
-    )
-    if prepared_cache.keys.shape != expected_prepared_shape:
-      raise ValueError(
-          f'Expected prepared_cache keys shape {expected_prepared_shape}, got'
-          f' {prepared_cache.keys.shape=}.'
-      )
-    if (
-        prepared_cache.use_ringbuffer != self.use_ringbuffer
-        or prepared_cache.allow_multi_step_ringbuffer
-        != self.allow_multi_step_ringbuffer
-        or (prepared_cache.position is None) != (self.position is None)
-        or (prepared_cache.segment_ids is None) != (self.segment_ids is None)
-    ):
-      raise ValueError(
-          'Expected prepared_cache configuration and metadata presence to match'
-          ' KVCacheState.'
-      )
+    _validate_prepared_kv_cache(self, prepared_cache, step_time)
 
     if not self.use_ringbuffer:
       start = prepared_cache.keys.shape[1] - capacity
@@ -2170,6 +2179,111 @@ class KVCacheState(struct.PyTreeNode):
         mask,
         position=position,
         segment_ids=segment_ids,
+    )
+
+
+class ScatterFreeKVCacheState(KVCacheState):
+  """A `KVCacheState` whose ringbuffer updates use no scatter or integer modulo.
+
+  Ringbuffer updates produce the same state as `KVCacheState`, but write each
+  timestep with a select over the buffer slots instead of a scatter, and wrap
+  the write cursor with a float32 floor instead of an integer modulo. This is
+  for backends that handle scatters and integer modulo poorly (for example
+  on-device accelerators), and costs one select over the whole buffer per
+  written timestep. The float32 cursor arithmetic is only exact for `capacity +
+  step_time <= 2**22`, so ringbuffer updates beyond that raise a `ValueError`.
+  Concat-and-slice updates are unchanged.
+  """
+
+  def finalize_step(
+      self,
+      prepared_cache: KVCacheState,
+      keys: jax.Array,
+      values: jax.Array,
+      mask: jax.Array,
+      *,
+      position: jax.Array | None = None,
+      segment_ids: jax.Array | None = None,
+  ) -> KVCacheState:
+    """Computes the next step's KVCacheState after attention has executed.
+
+    Args:
+      prepared_cache: The `KVCacheState` returned by `prepare_step` for the
+        current step.
+      keys: Step keys of shape `[batch_size, step_time, num_kv_heads, units]`.
+      values: Step values of shape `[batch_size, step_time, num_kv_heads,
+        units]`.
+      mask: Step validity mask of shape `[#batch_size, step_time]`.
+      position: Optional step positions broadcastable to `[batch_size,
+        step_time]`.
+      segment_ids: Optional step segment IDs broadcastable to `[batch_size,
+        step_time]`.
+
+    Returns:
+      The updated `KVCacheState` of capacity `self.capacity` for the next step.
+
+    Raises:
+      ValueError: If `self` or `prepared_cache` is stacked or incompatible, step
+        shapes or metadata are invalid, `step_time != 1` when multi-step
+        ringbuffer updates are disallowed, or `capacity + step_time > 2**22` in
+        a ringbuffer update.
+    """
+    capacity = self.capacity
+    if not self.use_ringbuffer or capacity == 0:
+      return super().finalize_step(
+          prepared_cache,
+          keys,
+          values,
+          mask,
+          position=position,
+          segment_ids=segment_ids,
+      )
+    step_time, mask, position, segment_ids = _validate_kv_cache_step_inputs(
+        self, keys, values, mask, position, segment_ids
+    )
+    _validate_prepared_kv_cache(self, prepared_cache, step_time)
+    if capacity + step_time > 2**22:
+      raise ValueError(
+          'ScatterFreeKVCacheState ringbuffer updates require capacity +'
+          f' step_time <= 2**22, got {capacity=} and {step_time=}.'
+      )
+    cache_index = self.cache_index
+    assert cache_index is not None
+
+    def _wrap(index: jax.Array, num_steps: int) -> jax.Array:
+      """Returns `(index + num_steps) % capacity`, computed in float32."""
+      total = index.astype(jnp.float32) + float(num_steps)
+      # The 0.5 offset keeps float rounding from moving a multiple of capacity
+      # below the floor boundary.
+      quotient = jnp.floor((total + 0.5) * (1.0 / float(capacity)))
+      return jnp.round(total - quotient * float(capacity)).astype(index.dtype)
+
+    def _write(buffer: jax.Array, step_array: jax.Array) -> jax.Array:
+      slots = jnp.arange(capacity, dtype=jnp.int32)[jnp.newaxis, :]
+      # Only the last `capacity` timesteps of the step stay in the buffer.
+      for t in range(max(0, step_time - capacity), step_time):
+        is_written = slots == _wrap(cache_index, t)[:, jnp.newaxis]
+        is_written = jnp.reshape(
+            is_written, is_written.shape + (1,) * (buffer.ndim - 2)
+        )
+        buffer = jnp.where(is_written, step_array[:, t : t + 1], buffer)
+      return buffer
+
+    return self.replace(
+        keys=_write(self.keys, keys),
+        values=_write(self.values, values),
+        mask=_write(self.mask, mask),
+        position=(
+            _write(self.position, position)
+            if self.position is not None and position is not None
+            else None
+        ),
+        segment_ids=(
+            _write(self.segment_ids, segment_ids)
+            if self.segment_ids is not None and segment_ids is not None
+            else None
+        ),
+        cache_index=_wrap(cache_index, step_time),
     )
 
 
@@ -2380,6 +2494,10 @@ class BlockwiseLocalCausalMask(dataclass_repr.DataclassReprMixin):
   # The number of future blocks the current block can attend to.
   # If None, all future blocks can be attended to.
   max_future_horizon_blocks: int | None
+  # Whether to compute block IDs with a float32 floor instead of an integer
+  # floor-divide, for backends that handle integer division poorly. The mask is
+  # the same for positions in (-2**22, 2**22).
+  float_block_ids: bool = False
 
   def __post_init__(self):
     if self.block_size <= 0:
@@ -2413,8 +2531,19 @@ class BlockwiseLocalCausalMask(dataclass_repr.DataclassReprMixin):
           f' {query.position=} {key.position=}'
       )
 
-    query_blocks_ids = query.position // self.block_size
-    key_blocks_ids = key.position // self.block_size
+    if self.float_block_ids:
+      # The 0.5 offset keeps float rounding from moving a block's first
+      # position below the floor boundary.
+      inverse_block_size = 1.0 / float(self.block_size)
+      query_blocks_ids = jnp.floor(
+          (jnp.asarray(query.position, jnp.float32) + 0.5) * inverse_block_size
+      )
+      key_blocks_ids = jnp.floor(
+          (jnp.asarray(key.position, jnp.float32) + 0.5) * inverse_block_size
+      )
+    else:
+      query_blocks_ids = query.position // self.block_size
+      key_blocks_ids = key.position // self.block_size
 
     distance = (
         query_blocks_ids[:, :, jnp.newaxis] - key_blocks_ids[:, jnp.newaxis, :]

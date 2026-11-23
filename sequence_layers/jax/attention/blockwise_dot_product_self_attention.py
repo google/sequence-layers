@@ -123,6 +123,21 @@ class BlockwiseDotProductSelfAttention(types.Emitting):
     # updates. This implementation is more compute and memory efficient than the
     # default implementation on TPU.
     use_kv_cache_ringbuffer: bool = False
+    # The KV cache state class used for stepping. Subclasses of KVCacheState
+    # produce the same states but compute the updates differently, e.g.
+    # ScatterFreeKVCacheState for backends that handle scatters poorly.
+    kv_cache_state_cls: type[common.KVCacheState] = common.KVCacheState
+    # The position counter class used for stepping when position_name is unset.
+    # Subclasses of PositionCounterState produce the same positions but compute
+    # them differently, e.g. Float32PositionCounterState for backends that
+    # handle integer adds poorly.
+    position_counter_cls: type[utils.PositionCounterState] = (
+        utils.PositionCounterState
+    )
+    # Whether the blockwise causal mask computes block IDs with a float32 floor
+    # instead of an integer floor-divide, for backends that handle integer
+    # division poorly. The mask is the same for positions in (-2**22, 2**22).
+    causal_mask_float_block_ids: bool = False
     # An optional name for the layer.
     name: str | None = None
 
@@ -294,7 +309,7 @@ class BlockwiseDotProductSelfAttention(types.Emitting):
     kv_buffer_size = max_past_horizon + max_future_horizon
 
     num_kv_heads = self.config.num_kv_heads or self.config.num_heads
-    kv_cache = common.KVCacheState.zeros(
+    kv_cache = self.config.kv_cache_state_cls.zeros(
         batch_size,
         kv_buffer_size,
         num_kv_heads,
@@ -335,7 +350,7 @@ class BlockwiseDotProductSelfAttention(types.Emitting):
       query_delay_buffer = ()
 
     if not self.config.position_name:
-      time_step = utils.PositionCounterState.initial(batch_size)
+      time_step = self.config.position_counter_cls.initial(batch_size)
     else:
       time_step = None
 
@@ -548,8 +563,19 @@ class BlockwiseDotProductSelfAttention(types.Emitting):
     # Compute context vectors:
     key_block_sizes = self.config.flash_attention_key_block_size
 
+    # With internally tracked positions, a concat-and-slice KV cache and no
+    # future horizon, a single-block step attends to exactly the current block
+    # and the max_past_horizon_blocks blocks in the cache, so the blockwise
+    # mask is all True and is skipped. This also holds for ringbuffer caches
+    # and with a future horizon, where the mask is kept for now.
+    blockwise_mask_is_redundant = (
+        not self.config.position_name
+        and not self.config.use_kv_cache_ringbuffer
+        and self.config.max_future_horizon_blocks == 0
+        and x_values_time == self.config.block_size
+    )
     attention_mask_fns = []
-    if (
+    if not blockwise_mask_is_redundant and (
         self.config.max_past_horizon_blocks != -1
         or self.config.max_future_horizon_blocks != -1
     ):
@@ -562,6 +588,7 @@ class BlockwiseDotProductSelfAttention(types.Emitting):
               max_future_horizon_blocks=None
               if self.config.max_future_horizon_blocks == -1
               else self.config.max_future_horizon_blocks,
+              float_block_ids=self.config.causal_mask_float_block_ids,
           )
       )
     if self.config.segment_ids_name:
@@ -674,6 +701,7 @@ class BlockwiseDotProductSelfAttention(types.Emitting):
               max_future_horizon_blocks=None
               if self.config.max_future_horizon_blocks == -1
               else self.config.max_future_horizon_blocks,
+              float_block_ids=self.config.causal_mask_float_block_ids,
           )
       )
     if self.config.segment_ids_name:
