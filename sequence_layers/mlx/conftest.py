@@ -39,7 +39,6 @@ _UNPORTED_TESTS: set[str] = {
     'normalization_test.py',
     'pooling_test.py',
     'position_test.py',
-    'simple_test.py',
     'weight_converter_test.py',
 }
 

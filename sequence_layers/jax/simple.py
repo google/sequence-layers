@@ -35,6 +35,7 @@ from sequence_layers.jax import sharding as sharding_lib
 from sequence_layers.jax import utils
 from sequence_layers.jax._src import dataclass_repr
 from sequence_layers.jax._src import types
+from sequence_layers.specs._src import simple as spec
 from typing_extensions import override
 
 try:
@@ -163,11 +164,13 @@ class StatelessPointwiseBroadcasting(
     return jnp.broadcast_shapes(input_shape, parameter.shape)
 
 
-class Scale(StatelessPointwiseBroadcasting):
+class Scale(
+    StatelessPointwiseBroadcasting, spec.Scale[types.Sequence, types.ShapeDType]
+):
   """Scales the input by a provided constant or array."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.Scale.Config):
     """Config for Scale."""
 
     # The value to scale the input by. May be a numpy array, but must be
@@ -292,11 +295,13 @@ class Affine(types.PreservesType, types.Stateless):
     return x
 
 
-class Add(StatelessPointwiseBroadcasting):
+class Add(
+    StatelessPointwiseBroadcasting, spec.Add[types.Sequence, types.ShapeDType]
+):
   """Adds the provided constant or array to the input."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.Add.Config):
     """Config for Add."""
 
     # The value to add to the input. May be a numpy array, but must be
@@ -672,11 +677,13 @@ class Sum(_ReduceChannels):
     return jnp.sum
 
 
-class Abs(types.StatelessPointwiseFunctor):
+class Abs(
+    types.StatelessPointwiseFunctor, spec.Abs[types.Sequence, types.ShapeDType]
+):
   """Absolute value layer."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.Abs.Config):
     # An optional name for the layer.
     name: str | None = None
 
@@ -714,11 +721,13 @@ class Abs(types.StatelessPointwiseFunctor):
         return input_dtype
 
 
-class Cast(types.StatelessPointwiseFunctor):
+class Cast(
+    types.StatelessPointwiseFunctor, spec.Cast[types.Sequence, types.ShapeDType]
+):
   """Cast input values to the specified type."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.Cast.Config):
     dtype: types.DType
     # An optional name for the layer.
     name: str | None = None
@@ -822,11 +831,13 @@ class _BaseGatedUnit(types.PreservesType, types.Stateless):
     return input_dtype
 
 
-class GatedUnit(_BaseGatedUnit):
+class GatedUnit(
+    _BaseGatedUnit, spec.GatedUnit[types.Sequence, types.ShapeDType]
+):
   """Computes a generalized Gated Unit, reducing the input channels by 2x."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.GatedUnit.Config):
     """Configuration for GatedUnit."""
 
     # Optional activation applied to the feature half of the split input.
@@ -896,11 +907,13 @@ def _gelu(
   )
 
 
-class GatedLinearUnit(_BaseGatedUnit):
+class GatedLinearUnit(
+    _BaseGatedUnit, spec.GatedLinearUnit[types.Sequence, types.ShapeDType]
+):
   """Computes a Gated Linear Unit, reducing the input channels by 2x."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.GatedLinearUnit.Config):
     # An optional name for the layer.
     name: str | None = None
     in_at_least_fp32: bool = False
@@ -914,11 +927,13 @@ class GatedLinearUnit(_BaseGatedUnit):
       )
 
 
-class GatedTanhUnit(_BaseGatedUnit):
+class GatedTanhUnit(
+    _BaseGatedUnit, spec.GatedTanhUnit[types.Sequence, types.ShapeDType]
+):
   """Computes a Gated Tanh Unit, reducing the input channels by 2x."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.GatedTanhUnit.Config):
     # An optional name for the layer.
     name: str | None = None
     in_at_least_fp32: bool = False
@@ -1021,11 +1036,15 @@ class StopGradient(types.PreservesType, types.StatelessPointwiseFunctor):
     return jax.lax.stop_gradient(values), mask
 
 
-class Identity(types.PreservesType, types.StatelessPointwise):
+class Identity(
+    types.PreservesType,
+    types.StatelessPointwise,
+    spec.Identity[types.Sequence, types.ShapeDType],
+):
   """Identity pass-through of the input."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.Identity.Config):
     # An optional name for the layer.
     name: str | None = None
 
@@ -1117,7 +1136,7 @@ class OptimizationBarrier(types.PreservesType, types.StatelessPointwise):
     return x.apply_masked(shard_values_mask)
 
 
-class Lambda(types.Stateless):
+class Lambda(types.Stateless, spec.Lambda[types.Sequence, types.ShapeDType]):
   """A SequenceLayer that wraps a Python lambda function.
 
   The wrapped lambda is assumed to be stateless. The receptive field of the
@@ -1126,7 +1145,7 @@ class Lambda(types.Stateless):
   """
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.Lambda.Config):
     """Configuration for a Lambda layer."""
 
     # If sequence_input is True, a callable that takes an sl.Sequence and
@@ -1145,7 +1164,7 @@ class Lambda(types.Stateless):
     # If get_output_shape or get_output_dtype are called, the input_spec to use
     # for type or shape information (respectively). Prefer to use
     # get_output_spec to avoid having to specify this.
-    expected_input_spec: types.ShapeDType | None = None
+    expected_input_spec: types.ChannelSpec | None = None
     # Whether to validate that inputs match expected_input_spec when provided.
     validate_input_spec: bool = True
     # An optional name for the layer.
@@ -1160,7 +1179,7 @@ class Lambda(types.Stateless):
   def supports_step(self) -> bool:
     return True
 
-  def _validate_input_spec(self, input_spec: types.ShapeDType) -> None:
+  def _validate_input_spec(self, input_spec: types.ChannelSpec) -> None:
     if (
         self.config.validate_input_spec
         and (expected_input_spec := self.config.expected_input_spec) is not None
@@ -1272,11 +1291,15 @@ class Lambda(types.Stateless):
     return y
 
 
-class CheckpointName(types.PreservesType, types.StatelessPointwiseFunctor):
+class CheckpointName(
+    types.PreservesType,
+    types.StatelessPointwiseFunctor,
+    spec.CheckpointName[types.Sequence, types.ShapeDType],
+):
   """Applies a checkpoint name to the sequence values."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.CheckpointName.Config):
     checkpoint_name: str
     # An optional name for the layer.
     name: str | None = None
@@ -1371,11 +1394,15 @@ class Snake(types.StatelessPointwiseFunctor):
     return values, mask
 
 
-class Tanh(types.PreservesType, types.StatelessPointwiseFunctor):
+class Tanh(
+    types.PreservesType,
+    types.StatelessPointwiseFunctor,
+    spec.Tanh[types.Sequence, types.ShapeDType],
+):
   """A tanh layer."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.Tanh.Config):
     # An optional name for the layer.
     name: str | None = None
     in_at_least_fp32: bool = False
@@ -1411,11 +1438,15 @@ class Tanh(types.PreservesType, types.StatelessPointwiseFunctor):
     return typing.cast(types.ValuesT, out), mask
 
 
-class Relu(types.PreservesType, types.StatelessPointwiseFunctor):
+class Relu(
+    types.PreservesType,
+    types.StatelessPointwiseFunctor,
+    spec.Relu[types.Sequence, types.ShapeDType],
+):
   """A Relu layer."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.Relu.Config):
     # An optional name for the layer.
     name: str | None = None
 
@@ -1450,11 +1481,15 @@ class Relu(types.PreservesType, types.StatelessPointwiseFunctor):
     return typing.cast(types.ValuesT, jax.nn.relu(values)), mask
 
 
-class LeakyRelu(types.PreservesType, types.StatelessPointwiseFunctor):
+class LeakyRelu(
+    types.PreservesType,
+    types.StatelessPointwiseFunctor,
+    spec.LeakyRelu[types.Sequence, types.ShapeDType],
+):
   """A Leaky Relu layer."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.LeakyRelu.Config):
     negative_slope: complex = 0.01
     # An optional name for the layer.
     name: str | None = None
@@ -1540,11 +1575,15 @@ class PRelu(types.PreservesType, types.StatelessPointwiseFunctor):
     return typing.cast(types.ValuesT, out), mask
 
 
-class Elu(types.PreservesType, types.StatelessPointwiseFunctor):
+class Elu(
+    types.PreservesType,
+    types.StatelessPointwiseFunctor,
+    spec.Elu[types.Sequence, types.ShapeDType],
+):
   """An elu activation layer."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.Elu.Config):
     alpha: complex = 1.0
     # An optional name for the layer.
     name: str | None = None
@@ -1574,11 +1613,15 @@ class Elu(types.PreservesType, types.StatelessPointwiseFunctor):
     return typing.cast(types.ValuesT, out), mask
 
 
-class Exp(types.PreservesType, types.StatelessPointwiseFunctor):
+class Exp(
+    types.PreservesType,
+    types.StatelessPointwiseFunctor,
+    spec.Exp[types.Sequence, types.ShapeDType],
+):
   """An exp layer."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.Exp.Config):
     # An optional name for the layer.
     name: str | None = None
 
@@ -1606,11 +1649,15 @@ class Exp(types.PreservesType, types.StatelessPointwiseFunctor):
     return typing.cast(types.ValuesT, jnp.exp(values)), mask
 
 
-class Log(types.PreservesType, types.StatelessPointwiseFunctor):
+class Log(
+    types.PreservesType,
+    types.StatelessPointwiseFunctor,
+    spec.Log[types.Sequence, types.ShapeDType],
+):
   """A log layer."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.Log.Config):
     # An optional name for the layer.
     name: str | None = None
 
@@ -1704,11 +1751,15 @@ class Power(types.StatelessPointwiseFunctor):
     return typing.cast(types.ValuesT, out), mask
 
 
-class Sigmoid(types.PreservesType, types.StatelessPointwiseFunctor):
+class Sigmoid(
+    types.PreservesType,
+    types.StatelessPointwiseFunctor,
+    spec.Sigmoid[types.Sequence, types.ShapeDType],
+):
   """A sigmoid layer."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.Sigmoid.Config):
     # An optional name for the layer.
     name: str | None = None
     in_at_least_fp32: bool = False
@@ -1738,11 +1789,15 @@ class Sigmoid(types.PreservesType, types.StatelessPointwiseFunctor):
     return typing.cast(types.ValuesT, out), mask
 
 
-class Softplus(types.PreservesType, types.StatelessPointwiseFunctor):
+class Softplus(
+    types.PreservesType,
+    types.StatelessPointwiseFunctor,
+    spec.Softplus[types.Sequence, types.ShapeDType],
+):
   """A softplus layer."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.Softplus.Config):
     # An optional name for the layer.
     name: str | None = None
     in_at_least_fp32: bool = False
@@ -1774,11 +1829,15 @@ class Softplus(types.PreservesType, types.StatelessPointwiseFunctor):
     return softplus_fn(values), mask
 
 
-class Softmax(types.PreservesType, types.StatelessPointwiseFunctor):
+class Softmax(
+    types.PreservesType,
+    types.StatelessPointwiseFunctor,
+    spec.Softmax[types.Sequence, types.ShapeDType],
+):
   """A softmax layer."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.Softmax.Config):
     axis: int = -1
     # An optional name for the layer.
     name: str | None = None
@@ -1837,11 +1896,15 @@ class Softmax(types.PreservesType, types.StatelessPointwiseFunctor):
     return softmax_fn(values), mask
 
 
-class Swish(types.PreservesType, types.StatelessPointwiseFunctor):
+class Swish(
+    types.PreservesType,
+    types.StatelessPointwiseFunctor,
+    spec.Swish[types.Sequence, types.ShapeDType],
+):
   """A Swish layer."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.Swish.Config):
     # An optional name for the layer.
     name: str | None = None
     in_at_least_fp32: bool = False
@@ -1875,11 +1938,15 @@ class Swish(types.PreservesType, types.StatelessPointwiseFunctor):
     return typing.cast(types.ValuesT, out), mask
 
 
-class Gelu(types.PreservesType, types.StatelessPointwiseFunctor):
+class Gelu(
+    types.PreservesType,
+    types.StatelessPointwiseFunctor,
+    spec.Gelu[types.Sequence, types.ShapeDType],
+):
   """A Gaussian Error Linear Unit (GELU) layer."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.Gelu.Config):
     approximate: bool = True
     # An optional name for the layer.
     name: str | None = None
@@ -2029,7 +2096,11 @@ class Slice(types.PreservesType, types.Stateless):
     return x.apply_values_masked(lambda v: v.__getitem__(full_slice))
 
 
-class Flatten(types.PreservesType, types.Stateless):
+class Flatten(
+    types.PreservesType,
+    types.Stateless,
+    spec.Flatten[types.Sequence, types.ShapeDType],
+):
   """Flattens the channel dimensions of the input sequence.
 
   An input sequence with shape [batch_size, time, ...] is reshaped to
@@ -2037,7 +2108,7 @@ class Flatten(types.PreservesType, types.Stateless):
   """
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.Flatten.Config):
     # An optional name for the layer.
     name: str | None = None
 
@@ -2068,11 +2139,11 @@ class Flatten(types.PreservesType, types.Stateless):
     return x.apply_values_masked(jnp.reshape, [batch_size, time, num_elements])
 
 
-class OneHot(types.Stateless):
+class OneHot(types.Stateless, spec.OneHot[types.Sequence, types.ShapeDType]):
   """Computes one-hot vector of the input."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.OneHot.Config):
     """Config for OneHot."""
 
     depth: int
@@ -2136,11 +2207,13 @@ class OneHot(types.Stateless):
     )
 
 
-class Embedding(types.Stateless):
+class Embedding(
+    types.Stateless, spec.Embedding[types.Sequence, types.ShapeDType]
+):
   """Computes embeddings of integer input codes."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.Embedding.Config):
     """Config for Embedding."""
 
     # Dimensionality of the embedded values.
@@ -2383,11 +2456,15 @@ class EmbeddingTranspose(types.Stateless):
     return ret
 
 
-class ExpandDims(types.PreservesType, types.Stateless):
+class ExpandDims(
+    types.PreservesType,
+    types.Stateless,
+    spec.ExpandDims[types.Sequence, types.ShapeDType],
+):
   """Applies jnp.expand_dims to the channels dimension of the input."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.ExpandDims.Config):
     """Configuration for ExpandDims."""
 
     # The axis or axes in the channel shape to expand dims on.
@@ -2452,11 +2529,15 @@ class ExpandDims(types.PreservesType, types.Stateless):
     return x.apply_values_masked(jnp.expand_dims, dims)
 
 
-class Reshape(types.PreservesType, types.Stateless):
+class Reshape(
+    types.PreservesType,
+    types.Stateless,
+    spec.Reshape[types.Sequence, types.ShapeDType],
+):
   """Reshapes the channels dimension of the input."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.Reshape.Config):
     """Configuration for Reshape."""
 
     # The new shape of the channels dimension. Can't contain -1, and must have
@@ -2641,11 +2722,13 @@ class _BaseTranspose(
     return x.apply_values_masked(lambda v: jnp.transpose(v, (0, 1) + axes))
 
 
-class Transpose(_BaseTranspose):
+class Transpose(
+    _BaseTranspose, spec.Transpose[types.Sequence, types.ShapeDType]
+):
   """Transposes (i.e., permutes) the channels dimension of the input."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.Transpose.Config):
     """Configuration for Transpose.
 
     The usage is the same as that of jax.numpy.transpose.
@@ -2666,11 +2749,12 @@ class Transpose(_BaseTranspose):
     # An optional name for the layer.
     name: str | None = None
 
-    def make(self) -> 'Transpose':
-
+    def __post_init__(self):
+      super().__post_init__()
       if self.axes is not None and (0 in self.axes or 1 in self.axes):
         raise ValueError("Can't transpose batch or time dimension.")
 
+    def make(self) -> 'Transpose':
       return Transpose(self, name=self.name)
 
   config: Config
@@ -2854,11 +2938,15 @@ class NamedEmit(
     return x, {self.config.emit_name: x}
 
 
-class Dropout(types.PreservesType, types.StatelessPointwise):
+class Dropout(
+    types.PreservesType,
+    types.StatelessPointwise,
+    spec.Dropout[types.Sequence, types.ShapeDType, jax.Array],
+):
   """Computes dropout using Flax RNGs."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.Dropout.Config):
     """Config for Dropout."""
 
     rate: float = 0.0
@@ -2967,14 +3055,16 @@ class Dropout(types.PreservesType, types.StatelessPointwise):
       constants: types.Constants | None = None,
   ) -> types.Sequence:
     # No mask status change since dropout only zeros values.
-    return x.apply_values_masked(self.apply_dropout, training=training)
+    return x.apply_values_masked(
+        self.apply_dropout, training=training, constants=constants
+    )
 
 
 class NoiseSampler(dataclass_repr.DataclassReprMixin, metaclass=abc.ABCMeta):
   """Interface for sampling noise from a distribution."""
 
   @abc.abstractmethod
-  def sample(self, spec: types.ShapeDType, rng: jax.Array) -> jax.Array:
+  def sample(self, spec: types.ShapeDType, rng: jax.Array) -> jax.Array:  # pylint: disable=redefined-outer-name
     pass
 
 
@@ -2985,7 +3075,7 @@ class UniformSampler(NoiseSampler):
   minval: float
   maxval: float
 
-  def sample(self, spec: types.ShapeDType, rng: jax.Array) -> jax.Array:
+  def sample(self, spec: types.ShapeDType, rng: jax.Array) -> jax.Array:  # pylint: disable=redefined-outer-name
     return jax.random.uniform(
         rng,
         spec.shape,
@@ -3002,7 +3092,7 @@ class NormalSampler(NoiseSampler):
   mean: float
   stddev: float
 
-  def sample(self, spec: types.ShapeDType, rng: jax.Array) -> jax.Array:
+  def sample(self, spec: types.ShapeDType, rng: jax.Array) -> jax.Array:  # pylint: disable=redefined-outer-name
     return jax.random.normal(
         rng,
         spec.shape,
@@ -3017,7 +3107,7 @@ class TruncatedNormalSampler(NoiseSampler):
   mean: float
   stddev: float
 
-  def sample(self, spec: types.ShapeDType, rng: jax.Array) -> jax.Array:
+  def sample(self, spec: types.ShapeDType, rng: jax.Array) -> jax.Array:  # pylint: disable=redefined-outer-name
     return jax.random.truncated_normal(
         rng,
         lower=-2.0,
@@ -3147,7 +3237,12 @@ class AddNoise(types.PreservesType, types.PreservesShape, types.SequenceLayer):
     return x.apply_values(lambda v: v + noise), state
 
 
-class Downsample1D(types.PreservesType, types.PreservesShape, types.Stateless):
+class Downsample1D(
+    types.PreservesType,
+    types.PreservesShape,
+    types.Stateless,
+    spec.Downsample1D[types.Sequence, types.ShapeDType],
+):
   """A 1D downsampling layer.
 
   Uses causal ``same``-like strided padding/decimation (``x[:, ::rate]``, output
@@ -3158,7 +3253,7 @@ class Downsample1D(types.PreservesType, types.PreservesShape, types.Stateless):
   """
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.Downsample1D.Config):
     """Configuration for Downsample1D."""
 
     rate: int
@@ -3198,11 +3293,16 @@ class Downsample1D(types.PreservesType, types.PreservesShape, types.Stateless):
     )
 
 
-class Upsample1D(types.PreservesType, types.PreservesShape, types.Stateless):
+class Upsample1D(
+    types.PreservesType,
+    types.PreservesShape,
+    types.Stateless,
+    spec.Upsample1D[types.Sequence, types.ShapeDType],
+):
   """A 1D upsampling layer."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.Upsample1D.Config):
     """Configuration for Upsample1D."""
 
     rate: int
@@ -3243,11 +3343,15 @@ class Upsample1D(types.PreservesType, types.PreservesShape, types.Stateless):
     )
 
 
-class Upsample2D(types.PreservesType, types.Stateless):
+class Upsample2D(
+    types.PreservesType,
+    types.Stateless,
+    spec.Upsample2D[types.Sequence, types.ShapeDType],
+):
   """A 2D upsampling layer."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.Upsample2D.Config):
     """Configuration for Upsample2D."""
 
     rate: int | TypingSequence[int]
@@ -3316,11 +3420,15 @@ class Upsample2D(types.PreservesType, types.Stateless):
     return type(x)(values, mask)
 
 
-class MaskInvalid(types.PreservesType, types.StatelessPointwise):
+class MaskInvalid(
+    types.PreservesType,
+    types.StatelessPointwise,
+    spec.MaskInvalid[types.Sequence, types.ShapeDType],
+):
   """Masks the input sequence."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.MaskInvalid.Config):
     # An optional name for the layer.
     name: str | None = None
 
@@ -3341,11 +3449,15 @@ class MaskInvalid(types.PreservesType, types.StatelessPointwise):
     return x.mask_invalid()
 
 
-class Logging(types.PreservesType, types.StatelessPointwise):
+class Logging(
+    types.PreservesType,
+    types.StatelessPointwise,
+    spec.Logging[types.Sequence, types.ShapeDType],
+):
   """Layer that logs input arguments to get_initial_state, step, and layer."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.Logging.Config):
     """Configuration for the Logging layer."""
 
     prefix: str = ''
@@ -3691,7 +3803,11 @@ class GlobalEinopsRearrange(types.PreservesType, types.Stateless):
     return tuple(output.shape[2:])
 
 
-class Squeeze(types.PreservesType, types.Stateless):
+class Squeeze(
+    types.PreservesType,
+    types.Stateless,
+    spec.Squeeze[types.Sequence, types.ShapeDType],
+):
   """This layer squeezes all the depth dimensions of the input.
 
   I.e. [batch_size, time, *depth_dims -> [batch_size, time] (where all the
@@ -3699,7 +3815,7 @@ class Squeeze(types.PreservesType, types.Stateless):
   """
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.Squeeze.Config):
     """Config of Squeeze."""
 
     axis: int | TypingSequence[int] | None = None
@@ -3707,15 +3823,14 @@ class Squeeze(types.PreservesType, types.Stateless):
     # An optional name for the layer.
     name: str | None = None
 
-    def make(self) -> 'Squeeze':
-
+    def __post_init__(self):
+      super().__post_init__()
       axis = self.axis
-      if isinstance(axis, int):
-        if axis in (0, 1):
-          raise ValueError('Batch and time (axis=0 or 1) cannot be squeezed.')
-      elif axis is not None and (0 in axis or 1 in axis):
+      axes = () if axis is None else (axis,) if isinstance(axis, int) else axis
+      if 0 in axes or 1 in axes:
         raise ValueError('Batch and time (axis=0 or 1) cannot be squeezed.')
 
+    def make(self) -> 'Squeeze':
       return Squeeze(self, name=self.name)
 
   config: Config

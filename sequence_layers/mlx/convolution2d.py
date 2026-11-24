@@ -1060,52 +1060,6 @@ class AveragePooling2D(types.SequenceLayer):
 
 
 # ---------------------------------------------------------------------------
-# Upsample2D
-# ---------------------------------------------------------------------------
-
-
-class Upsample2D(types.PreservesType, types.Stateless):
-  """2D upsampling layer using nearest-neighbor repetition."""
-
-  @dataclasses.dataclass(frozen=True)
-  class Config(_SequenceLayerConfig):
-    rate: tuple[int, int] = (1, 1)
-    name: str | None = None
-
-    def __post_init__(self):
-      object.__setattr__(self, 'rate', _normalize_2tuple(self.rate))
-
-    def make(self) -> 'Upsample2D':
-      return Upsample2D.from_config(self)
-
-  def __init__(self, *, rate):
-    super().__init__()
-    self._rate = _normalize_2tuple(rate)
-
-  @property
-  def output_ratio(self):
-    return fractions.Fraction(self._rate[0])
-
-  def get_output_shape(self, input_shape, *, constants=None):
-    if len(input_shape) != 2:
-      raise ValueError(
-          f'Upsample2D requires rank 4 input, got channel_shape={input_shape}'
-      )
-    return (input_shape[0] * self._rate[1], input_shape[1])
-
-  @types.check_layer
-  def layer(self, x, *, constants=None):
-    values = mx.repeat(x.values, self._rate[0], axis=1)
-    values = mx.repeat(values, self._rate[1], axis=2)
-    mask = mx.repeat(x.mask, self._rate[0], axis=1)
-    return type(x)(values, mask)
-
-  @classmethod
-  def from_config(cls, config):
-    return cls(rate=_normalize_2tuple(config.rate))
-
-
-# ---------------------------------------------------------------------------
 # ParallelChannels
 # ---------------------------------------------------------------------------
 
