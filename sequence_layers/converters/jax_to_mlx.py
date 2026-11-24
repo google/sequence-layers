@@ -19,7 +19,7 @@
 
 Each ported module registers its config converters (`register_config_converter`)
 and parameter loaders (`register_converter`) here. Covered modules:
-`convolution`, `simple`.
+`convolution`, `dense`, `simple`.
 
 Handles the structural differences between Linen (JAX/Flax) and MLX:
   - Flax `Partitioned` boxes -> unboxed NumPy arrays.
@@ -44,9 +44,11 @@ import mlx.core as mx
 import mlx.nn as mlx_nn
 import numpy as np
 from sequence_layers.jax import convolution as jax_convolution
+from sequence_layers.jax import dense as jax_dense
 from sequence_layers.jax import simple as jax_simple
 from sequence_layers.mlx import initializers as mlx_initializers
 from sequence_layers.mlx._src import convolution as mlx_convolution
+from sequence_layers.mlx._src import dense as mlx_dense
 from sequence_layers.mlx._src import simple as mlx_simple
 from sequence_layers.mlx._src import types as mlx_types
 from sequence_layers.mlx._src import utils as mlx_utils
@@ -509,8 +511,8 @@ def load_linen_params(
     linen_params: A Linen param dict from model.init(...)['params'].
     config: The JAX config of the Linen model, or the MLX config of `mlx_model`.
     input_spec: Optional ShapeDType for the input. Defaults to scalar int32 (for
-      token models). Standalone convolution models skip materialization, since
-      their loader assigns parameters directly.
+      token models). Standalone convolution and dense models skip
+      materialization, since their loaders assign parameters directly.
     batch_stats: Optional batch_stats dict from model.init(...)['batch_stats'].
     constants: Optional constants dict for layers that need a source sequence
       during materialization (e.g. cross-attention). Sequences and arrays are
@@ -523,9 +525,15 @@ def load_linen_params(
     if input_spec is None:
       if isinstance(
           mlx_model,
-          (mlx_convolution.BaseConv, mlx_convolution.BaseConvTranspose),
+          (
+              mlx_convolution.BaseConv,
+              mlx_convolution.BaseConvTranspose,
+              mlx_dense.Dense,
+              mlx_dense.EinsumDense,
+          ),
       ):
-        # `_load_conv` assigns `kernel` and `bias` directly.
+        # These loaders validate parameters against `config` and assign them
+        # directly.
         input_spec = None
       else:
         input_spec = mlx_types.ShapeDType((), mx.int32)
@@ -821,3 +829,195 @@ def _register_convolution() -> None:
 
 
 _register_convolution()
+# ---------------------------------------------------------------------------
+# dense
+# ---------------------------------------------------------------------------
+
+
+def _check_unsupported_dense_options(config: Any, layer_name: str) -> None:
+  """Raises if `config` sets a JAX option that the MLX dense layers lack."""
+  for option in (
+      'kernel_constraint',
+      'einsum_factory',
+      'quantization_provider',
+  ):
+    if getattr(config, option, None) is not None:
+      raise NotImplementedError(
+          f'Converting {layer_name} layers with a {option} is not supported.'
+      )
+
+
+def _load_dense(
+    mlx_layer: mlx_dense.Dense,
+    linen_params: Mapping[str, Any],
+    config: Any,
+    batch_stats: Any = None,
+) -> None:
+  """Loads Linen `Dense` kernel (transposed) and optional bias into MLX."""
+  del batch_stats
+  _check_unsupported_dense_options(config, 'Dense')
+  allowed_keys = {'kernel', 'bias'} if config.use_bias else {'kernel'}
+  unexpected_keys = set(linen_params) - allowed_keys
+  if unexpected_keys:
+    raise ValueError(
+        f'Unexpected Dense parameters {sorted(unexpected_keys)}; expected'
+        f' {sorted(allowed_keys)}.'
+    )
+  if 'kernel' not in linen_params:
+    raise ValueError(
+        f"Expected Dense parameter 'kernel', got {sorted(linen_params)}."
+    )
+  kernel = np.asarray(linen_params['kernel'])
+  if (
+      kernel.ndim != 2
+      or kernel.shape[1] != config.features
+      or kernel.shape[0] <= 0
+  ):
+    raise ValueError(
+        "Expected Dense parameter 'kernel' of shape"
+        f' (in_features, {config.features}), got {kernel.shape}.'
+    )
+  if mlx_layer.linear is None:
+    mlx_layer.linear = mlx_nn.Linear(
+        int(kernel.shape[0]), config.features, bias=config.use_bias
+    )
+  weight = mlx_layer.linear.weight
+  assert isinstance(weight, mx.array)
+  expected_in = int(weight.shape[1])
+  if int(kernel.shape[0]) != expected_in:
+    raise ValueError(
+        "Expected Dense parameter 'kernel' of shape"
+        f' ({expected_in}, {config.features}), got {kernel.shape}.'
+    )
+  mlx_layer.linear.weight = mx.array(np.ascontiguousarray(kernel.T))
+
+  if config.use_bias:
+    if 'bias' not in linen_params:
+      raise ValueError(
+          f"Expected Dense parameter 'bias', got {sorted(linen_params)}."
+      )
+    bias = np.asarray(linen_params['bias'])
+    if bias.shape != (config.features,):
+      raise ValueError(
+          f"Expected Dense parameter 'bias' of shape ({config.features},),"
+          f' got {bias.shape}.'
+      )
+    mlx_layer.linear.bias = mx.array(bias)
+
+
+def _load_einsum_dense(
+    mlx_layer: mlx_dense.EinsumDense,
+    linen_params: Mapping[str, Any],
+    config: Any,
+    batch_stats: Any = None,
+) -> None:
+  """Loads Linen `EinsumDense` kernel and optional bias into MLX."""
+  del batch_stats
+  _check_unsupported_dense_options(config, 'EinsumDense')
+  allowed_keys = {'kernel', 'bias'} if config.bias_axes else {'kernel'}
+  unexpected_keys = set(linen_params) - allowed_keys
+  if unexpected_keys:
+    raise ValueError(
+        f'Unexpected EinsumDense parameters {sorted(unexpected_keys)};'
+        f' expected {sorted(allowed_keys)}.'
+    )
+  if 'kernel' not in linen_params:
+    raise ValueError(
+        f"Expected EinsumDense parameter 'kernel', got {sorted(linen_params)}."
+    )
+  kernel = np.asarray(linen_params['kernel'])
+  _, kernel_spec, output_spec = mlx_utils.parse_einsum_equation(config.equation)
+  out_spec = output_spec[3:]
+  if (
+      kernel.ndim != len(kernel_spec)
+      or len(config.output_shape) != len(out_spec)
+      or any(d <= 0 for d in kernel.shape)
+  ):
+    raise ValueError(
+        f"Invalid EinsumDense parameter 'kernel' shape {kernel.shape} for"
+        f' equation {config.equation!r} and output_shape'
+        f' {config.output_shape!r}.'
+    )
+  known_dims: dict[str, int] = {
+      c: int(d)
+      for c, d in zip(out_spec, config.output_shape, strict=True)
+      if d is not None
+  }
+  for c, d in zip(kernel_spec, kernel.shape, strict=True):
+    dim = int(d)
+    if c in known_dims and known_dims[c] != dim:
+      raise ValueError(
+          f"EinsumDense parameter 'kernel' shape {kernel.shape} conflicts with"
+          f' equation {config.equation!r} and output_shape'
+          f' {config.output_shape!r} on axis {c!r}.'
+      )
+    known_dims[c] = dim
+  if (
+      mlx_layer.kernel is not None
+      and tuple(mlx_layer.kernel.shape) != kernel.shape
+  ):
+    raise ValueError(
+        "Expected EinsumDense parameter 'kernel' of shape"
+        f' {tuple(mlx_layer.kernel.shape)}, got {kernel.shape}.'
+    )
+  mlx_layer.kernel = mx.array(kernel)
+
+  if config.bias_axes:
+    if 'bias' not in linen_params:
+      raise ValueError(
+          f"Expected EinsumDense parameter 'bias', got {sorted(linen_params)}."
+      )
+    for c in config.bias_axes:
+      if c not in out_spec:
+        raise ValueError(
+            f"Bias dimension '{c}' was requested, but is not part of the"
+            f" output spec '{out_spec}'."
+        )
+    first_bias_loc = min(out_spec.find(c) for c in config.bias_axes)
+    bias_out_spec = out_spec[first_bias_loc:]
+    bias = np.asarray(linen_params['bias'])
+    if bias.ndim != len(bias_out_spec):
+      raise ValueError(
+          "Expected EinsumDense parameter 'bias' of rank"
+          f' {len(bias_out_spec)}, got {bias.shape}.'
+      )
+    for c, d in zip(bias_out_spec, bias.shape, strict=True):
+      dim = int(d)
+      if c not in config.bias_axes:
+        if dim != 1:
+          raise ValueError(
+              "Expected EinsumDense parameter 'bias' size 1 on non-bias axis"
+              f' {c!r}, got {bias.shape}.'
+          )
+      elif dim <= 0 or (c in known_dims and known_dims[c] != dim):
+        raise ValueError(
+            f"EinsumDense parameter 'bias' shape {bias.shape} conflicts with"
+            f' axis {c!r}.'
+        )
+    if mlx_layer.bias is not None and tuple(mlx_layer.bias.shape) != bias.shape:
+      raise ValueError(
+          "Expected EinsumDense parameter 'bias' of shape"
+          f' {tuple(mlx_layer.bias.shape)}, got {bias.shape}.'
+      )
+    mlx_layer.bias = mx.array(bias)
+  else:
+    mlx_layer.bias = None
+
+
+def _register_dense() -> None:
+  """Registers converters for `Dense` and `EinsumDense`."""
+  register_config_converter(
+      jax_dense.Dense.Config, _dataclass_converter(mlx_dense.Dense.Config)
+  )
+  register_converter(jax_dense.Dense.Config, _load_dense)
+  register_converter(mlx_dense.Dense.Config, _load_dense)
+
+  register_config_converter(
+      jax_dense.EinsumDense.Config,
+      _dataclass_converter(mlx_dense.EinsumDense.Config),
+  )
+  register_converter(jax_dense.EinsumDense.Config, _load_einsum_dense)
+  register_converter(mlx_dense.EinsumDense.Config, _load_einsum_dense)
+
+
+_register_dense()

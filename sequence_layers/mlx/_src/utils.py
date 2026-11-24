@@ -13,7 +13,7 @@
 # limitations under the License.
 """Internal utilities shared across MLX sequence layer modules."""
 
-from collections.abc import Sequence as TypingSequence
+from collections.abc import Callable, Sequence as TypingSequence
 from typing import cast
 
 import mlx.core as mx
@@ -113,3 +113,146 @@ def get_promoted_dtype(
   if inexact and not mx.issubdtype(dtype, mx.inexact):
     raise ValueError(f'Dtype must be inexact: {dtype}')
   return dtype
+
+
+def parse_einsum_equation(equation: str) -> tuple[str, str, str]:
+  """Parses and validates an `...X,Y->...Z` einsum equation."""
+  if '->' not in equation:
+    raise ValueError(f'equation is not valid for EinsumDense: {equation}')
+  parts = equation.split('->')
+  if len(parts) != 2 or ',' not in parts[0]:
+    raise ValueError(f'equation is not valid for EinsumDense: {equation}')
+  left, output_spec = parts
+  lhs_parts = left.split(',')
+  if len(lhs_parts) != 2:
+    raise ValueError(f'equation is not valid for EinsumDense: {equation}')
+  input_spec, kernel_spec = lhs_parts
+  if not input_spec.startswith('...') or not output_spec.startswith('...'):
+    raise ValueError('Equation must be of the form "...X,Y->...Z".')
+  if 3 + len(set(input_spec[3:])) != len(input_spec):
+    raise ValueError(
+        f'Equation {input_spec=} must not contain duplicate variables.'
+    )
+  if 3 + len(set(output_spec[3:])) != len(output_spec):
+    raise ValueError(
+        f'Equation {output_spec=} must not contain duplicate variables.'
+    )
+  return input_spec, kernel_spec, output_spec
+
+
+def get_einsum_output_shape(
+    equation: str,
+    channel_shape: types.ShapeLike,
+    output_shape_spec: TypingSequence[int | None],
+) -> types.Shape:
+  """Computes and validates output channel shape matching JAX `EinsumDense`."""
+  input_spec, _, output_spec = parse_einsum_equation(equation)
+  in_spec = input_spec[3:]
+  out_spec = output_spec[3:]
+
+  if len(in_spec) != len(channel_shape):
+    raise ValueError(
+        f'Equation {in_spec=} does not match {channel_shape=} rank.'
+    )
+
+  input_dims = {d: int(channel_shape[i]) for i, d in enumerate(in_spec)}
+  raw_output_shape = list(output_shape_spec)
+  if len(out_spec) != len(raw_output_shape):
+    raise ValueError(
+        f'Equation {out_spec=} does not match {raw_output_shape=}.'
+    )
+
+  resolved_output: list[int] = []
+  for i, d in enumerate(out_spec):
+    dim_val = raw_output_shape[i]
+    if dim_val is None:
+      if d not in input_dims:
+        raise ValueError(
+            f"Output dimension '{d}' is None in {raw_output_shape=} and not"
+            f" present in input spec '{in_spec}'."
+        )
+      resolved_output.append(input_dims[d])
+    else:
+      if d in input_dims and dim_val != input_dims[d]:
+        raise ValueError(
+            'Input shape and output shape inconsistent for dimension '
+            f'{d=}. {raw_output_shape=} {channel_shape=}'
+        )
+      resolved_output.append(int(dim_val))
+  return tuple(resolved_output)
+
+
+def analyze_einsum(
+    equation: str,
+    bias_axes: str,
+    channel_shape: types.ShapeLike,
+    output_shape_spec: TypingSequence[int | None],
+) -> tuple[types.Shape, types.Shape | None, types.Shape]:
+  """Returns `(kernel_shape, bias_shape, output_shape)` for `EinsumDense`."""
+  resolved_output = get_einsum_output_shape(
+      equation, channel_shape, output_shape_spec
+  )
+  input_spec, kernel_spec, output_spec = parse_einsum_equation(equation)
+  in_spec = input_spec[3:]
+  out_spec = output_spec[3:]
+  input_dims = {d: int(channel_shape[i]) for i, d in enumerate(in_spec)}
+
+  for d in out_spec:
+    if d not in in_spec and d not in kernel_spec:
+      raise ValueError(
+          f"Dimension '{d}' was specified in the output '{out_spec}' but has"
+          f" no corresponding dim in the input spec '{in_spec}' or weight"
+          f" spec '{kernel_spec}'."
+      )
+
+  output_dims = {d: resolved_output[i] for i, d in enumerate(out_spec)}
+
+  kernel_shape: list[int] = []
+  for d in kernel_spec:
+    if d in input_dims:
+      kernel_shape.append(input_dims[d])
+    elif d in output_dims:
+      kernel_shape.append(output_dims[d])
+    else:
+      raise ValueError(
+          f"Weight dimension '{d}' did not have a match in either the input"
+          f" spec '{in_spec}' or the output spec '{out_spec}'."
+      )
+
+  bias_shape: types.Shape | None
+  if bias_axes:
+    for c in bias_axes:
+      if c not in out_spec:
+        raise ValueError(
+            f"Bias dimension '{c}' was requested, but is not part of the"
+            f" output spec '{out_spec}'."
+        )
+    first_bias_loc = min(out_spec.find(c) for c in bias_axes)
+    bias_out_spec = out_spec[first_bias_loc:]
+    bias_shape = tuple(
+        output_dims[c] if c in bias_axes else 1 for c in bias_out_spec
+    )
+  else:
+    bias_shape = None
+
+  return tuple(kernel_shape), bias_shape, tuple(resolved_output)
+
+
+def einsum_project(
+    values: mx.array,
+    kernel: mx.array,
+    bias: mx.array | None,
+    *,
+    equation: str,
+    dtype: types.DType,
+    activation: Callable[[mx.array], mx.array] | None = None,
+) -> mx.array:
+  """Projects `values` via `mx.einsum` in `dtype`, plus bias or activation."""
+  y = mx.einsum(equation, values.astype(dtype), kernel.astype(dtype))
+  if bias is not None:
+    b = bias.astype(dtype)
+    mx.broadcast_shapes(y.shape, b.shape)
+    y = y + b.reshape((1,) * (y.ndim - b.ndim) + b.shape)
+  if activation is not None:
+    y = activation(y)
+  return y

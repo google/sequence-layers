@@ -28,7 +28,6 @@ def _load_config(mlx_module, linen_params, config, batch_stats=None):
   """Recursively load params guided by config type."""
   from sequence_layers.jax import combinators as jax_comb
   from sequence_layers.jax import conditioning as jax_cond
-  from sequence_layers.jax import dense as jax_dense
   from sequence_layers.jax import normalization as jax_norm
   from sequence_layers.jax.attention import (
       dot_product_attention as jax_cross_attn,
@@ -67,8 +66,6 @@ def _load_config(mlx_module, linen_params, config, batch_stats=None):
     _load_attention(mlx_module, linen_params, config)
   elif isinstance(config, jax_self_attn.DotProductSelfAttention.Config):
     _load_attention(mlx_module, linen_params, config)
-  elif isinstance(config, jax_dense.Dense.Config):
-    _load_dense(mlx_module, linen_params, config)
   elif isinstance(config, jax_norm.RMSNormalization.Config):
     _load_rms_norm(mlx_module, linen_params, config)
   elif isinstance(config, jax_norm.LayerNormalization.Config):
@@ -77,8 +74,6 @@ def _load_config(mlx_module, linen_params, config, batch_stats=None):
     _load_batch_norm(mlx_module, linen_params, config, batch_stats)
   elif isinstance(config, jax_norm.GroupNormalization.Config):
     _load_group_norm(mlx_module, linen_params, config)
-  elif isinstance(config, jax_dense.EinsumDense.Config):
-    _load_einsum_dense(mlx_module, linen_params, config)
   elif isinstance(config, jax_cond.Conditioning.Config):
     _load_conditioning(mlx_module, linen_params, config)
   # Stateless layers (Flatten, Identity, RoPE, pooling, etc.) have no params.
@@ -171,35 +166,6 @@ def _load_residual(mlx_residual, linen_params, config, batch_stats=None):
           sc_config,
           batch_stats=sc_bs,
       )
-
-
-def _load_dense(mlx_dense, linen_params, config):
-  """Load Dense: transpose kernel [in, out] → [out, in]."""
-  # Handle DenseDeferred wrapper.
-  inner = mlx_dense
-  if hasattr(inner, 'inner') and inner.inner is not None:
-    inner = inner.inner
-
-  kernel = linen_params.get('kernel')
-  if kernel is not None:
-    # Linen: [in, out], MLX nn.Linear: [out, in]
-    weight = mx.array(kernel.T)
-    inner._linear.weight = weight
-
-  bias = linen_params.get('bias')
-  if bias is not None:
-    inner._linear.bias = mx.array(bias)
-
-
-def _load_einsum_dense(mlx_einsum, linen_params, config):
-  """Load EinsumDense: kernel shape matches directly (einsum notation)."""
-  kernel = linen_params.get('kernel')
-  if kernel is not None:
-    mlx_einsum.kernel = mx.array(kernel)
-    mlx_einsum._initialized = True
-  bias = linen_params.get('bias')
-  if bias is not None:
-    mlx_einsum.bias = mx.array(bias)
 
 
 def _load_attention(mlx_attn, linen_params, config):

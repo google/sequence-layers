@@ -15,7 +15,7 @@
 
 import dataclasses
 import typing
-from typing import Callable
+from typing import Callable, override
 
 import flax.linen as nn
 import jax
@@ -24,6 +24,7 @@ from sequence_layers.jax import meta
 from sequence_layers.jax import normalization
 from sequence_layers.jax import utils
 from sequence_layers.jax._src import types
+from sequence_layers.specs._src import dense as spec
 
 __all__ = (
     # go/keep-sorted start
@@ -49,11 +50,15 @@ def _validate_and_promote_dense_dtype(
   return utils.get_promoted_dtype(input_dtype, param_dtype, dtype=compute_dtype)
 
 
-class Dense(types.Stateless, utils.EinsumCommon):
+class Dense(
+    types.Stateless,
+    utils.EinsumCommon,
+    spec.Dense[types.Sequence, types.ChannelSpec],
+):
   """A basic dense layer."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.Dense.Config):
     """Dense config."""
 
     # The number of output features for the dense layer.
@@ -95,6 +100,7 @@ class Dense(types.Stateless, utils.EinsumCommon):
             f'Expected positive integer `features`, got {self.features=}.'
         )
 
+    @override
     def make(self) -> 'Dense':
       return Dense(self, name=self.name)
 
@@ -104,6 +110,7 @@ class Dense(types.Stateless, utils.EinsumCommon):
     if self.config.kernel_constraint:
       self.kernel_constraint = self.config.kernel_constraint.make()
 
+  @override
   @nn.nowrap
   def get_output_dtype(
       self,
@@ -119,6 +126,7 @@ class Dense(types.Stateless, utils.EinsumCommon):
         self.config.compute_dtype,
     )
 
+  @override
   @nn.nowrap
   def get_output_shape(
       self,
@@ -133,6 +141,7 @@ class Dense(types.Stateless, utils.EinsumCommon):
       )
     return input_shape[:-1] + (self.config.features,)
 
+  @override
   @nn.compact
   @types.check_layer
   def layer(
@@ -330,7 +339,11 @@ class DenseShaped(types.Stateless, utils.EinsumCommon):
     )
 
 
-class EinsumDense(types.Stateless, utils.EinsumCommon):
+class EinsumDense(
+    types.Stateless,
+    utils.EinsumCommon,
+    spec.EinsumDense[types.Sequence, types.ChannelSpec],
+):
   """A dense layer that transforms the channel shape with an einsum equation.
 
   Equation input and output specs must have leading ellipses to broadcast over
@@ -352,7 +365,7 @@ class EinsumDense(types.Stateless, utils.EinsumCommon):
   """
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.EinsumDense.Config):
     """EinsumDense config."""
 
     # An equation describing the einsum to perform. This equation must be a
@@ -401,6 +414,7 @@ class EinsumDense(types.Stateless, utils.EinsumCommon):
             f' {self.output_shape}.'
         )
 
+    @override
     def make(self) -> 'EinsumDense':
       return EinsumDense(self, name=self.name)
 
@@ -462,6 +476,7 @@ class EinsumDense(types.Stateless, utils.EinsumCommon):
         )
     return typing.cast(types.Shape, tuple(output_shape))
 
+  @override
   @nn.nowrap
   def get_output_dtype(
       self,
@@ -477,6 +492,7 @@ class EinsumDense(types.Stateless, utils.EinsumCommon):
         self.config.compute_dtype,
     )
 
+  @override
   @nn.nowrap
   def get_output_shape(
       self,
@@ -486,6 +502,7 @@ class EinsumDense(types.Stateless, utils.EinsumCommon):
     del constants
     return self._get_and_validate_output_shape(input_shape)
 
+  @override
   @nn.compact
   @types.check_layer
   def layer(

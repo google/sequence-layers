@@ -245,22 +245,6 @@ class PoolingCrossBackendTest(parameterized.TestCase):
     _compare_stateless_float(self, config, input_shape)
 
 
-class DenseCrossBackendTest(parameterized.TestCase):
-  """Dense: JAX vs MLX."""
-
-  def test_dense_plain(self):
-    config = sl.Dense.Config(features=16)
-    _compare_parametric_float(self, config, (8,))
-
-  def test_dense_with_bias(self):
-    config = sl.Dense.Config(features=16, use_bias=True)
-    _compare_parametric_float(self, config, (8,))
-
-  def test_dense_with_activation(self):
-    config = sl.Dense.Config(features=16, activation=jax.nn.relu)
-    _compare_parametric_float(self, config, (8,))
-
-
 class NormalizationCrossBackendTest(parameterized.TestCase):
   """Normalization: JAX vs MLX."""
 
@@ -1407,14 +1391,6 @@ def _compare_parametric_float_masked(
       jax_mask,
       err_msg=f'{config.__class__.__qualname__}: masks differ',
   )
-
-
-class MaskedInputDenseTest(parameterized.TestCase):
-  """Cross-backend with partially-masked inputs: Dense."""
-
-  def test_dense_masked(self):
-    config = sl.Dense.Config(features=16)
-    _compare_parametric_float_masked(self, config, (8,))
 
 
 class MaskedInputNormTest(parameterized.TestCase):

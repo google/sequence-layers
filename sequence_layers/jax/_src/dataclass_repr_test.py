@@ -179,8 +179,8 @@ class SequenceLayerConfigReprTest(test_utils.SequenceLayerTest):
         repr(config),
         'sl.Dense.Config(features=8, activation=jax.nn.gelu,'
         " param_dtype=jnp.dtype('bfloat16'),"
-        ' precision=jax.lax.Precision.HIGHEST,'
-        ' kernel_init=sl.initializers.zeros)',
+        ' kernel_init=sl.initializers.zeros,'
+        ' precision=jax.lax.Precision.HIGHEST)',
     )
     ns = {'sl': sl, 'jax': jax, 'jnp': jnp, 'nn': nn, 'np': np}
     # pylint: disable=eval-used

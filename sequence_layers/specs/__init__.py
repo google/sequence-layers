@@ -22,6 +22,7 @@ from typing import Protocol, runtime_checkable
 from sequence_layers.specs import backend as backend_spec
 from sequence_layers.specs import initializers as initializers_spec
 from sequence_layers.specs._src import convolution as convolution_spec
+from sequence_layers.specs._src import dense as dense_spec
 from sequence_layers.specs._src import simple as simple_spec
 from sequence_layers.specs._src import types as types_spec
 
@@ -31,6 +32,7 @@ class ModuleSpec(
     types_spec.ModuleSpec,
     simple_spec.ModuleSpec,
     convolution_spec.ModuleSpec,
+    dense_spec.ModuleSpec,
     Protocol,
 ):
   """Protocol for a backend-specific SequenceLayers module (sequence_layers.<backend> as sl)."""

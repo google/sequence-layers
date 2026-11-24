@@ -32,7 +32,6 @@ _UNPORTED_TESTS: set[str] = {
     'conditioning_test.py',
     'cross_backend_test.py',
     'decoder_transformer_test.py',
-    'dense_test.py',
     'dsp_test.py',
     'export_test.py',
     'normalization_test.py',

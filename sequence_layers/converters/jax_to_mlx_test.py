@@ -32,12 +32,14 @@ import mlx.utils
 import numpy as np
 from sequence_layers.converters import jax_to_mlx
 from sequence_layers.jax import convolution as jax_convolution
+from sequence_layers.jax import dense as jax_dense
 from sequence_layers.jax import normalization as jax_normalization
 from sequence_layers.jax import simple as jax_simple
 from sequence_layers.jax._src import types as jax_types
 from sequence_layers.mlx import initializers as mlx_initializers
 from sequence_layers.mlx import test_utils as mlx_test_utils
 from sequence_layers.mlx._src import convolution as mlx_convolution
+from sequence_layers.mlx._src import dense as mlx_dense
 from sequence_layers.mlx._src import simple as mlx_simple
 from sequence_layers.mlx._src import types as mlx_types
 
@@ -439,7 +441,78 @@ _CONV_CONVERSION_CASES = {
     ),
 }
 
-_CONVERSION_CASES = _SIMPLE_CONVERSION_CASES | _CONV_CONVERSION_CASES
+
+class _FakeQuantizationProvider:
+  """Minimal JAX quantization provider, which the converter must reject."""
+
+  def create_weight_with_eqn(
+      self, module, name, eqn, init_fn, *init_args, **init_kwargs
+  ):
+    del module, name, eqn
+    return init_fn(*init_args, **init_kwargs)
+
+  def get_einsum(self, module):
+    del module
+    return jnp.einsum
+
+
+_DENSE_CONVERSION_CASES = {
+    'Dense': (
+        jax_dense.Dense.Config(
+            features=12,
+            use_bias=False,
+            activation=jax.nn.gelu,
+            compute_dtype=jnp.bfloat16,
+            param_dtype=jnp.float16,
+            kernel_init=nn.initializers.zeros_init(),
+            kernel_sharding=(None, 'model'),
+            bias_init=nn.initializers.ones_init(),
+            bias_sharding=('model',),
+            name='dense',
+            projectable=False,
+        ),
+        mlx_dense.Dense.Config(
+            features=12,
+            use_bias=False,
+            activation=mlx_nn.gelu_approx,
+            compute_dtype=mx.bfloat16,
+            param_dtype=mx.float16,
+            kernel_init=mlx_initializers.zeros,
+            bias_init=mlx_initializers.ones,
+            name='dense',
+        ),
+    ),
+    'EinsumDense': (
+        jax_dense.EinsumDense.Config(
+            equation='...nh,dnh->...d',
+            output_shape=[16],
+            bias_axes='d',
+            activation=jax.nn.swish,
+            compute_dtype=jnp.bfloat16,
+            param_dtype=jnp.float16,
+            kernel_init=nn.initializers.zeros_init(),
+            kernel_sharding=('model', None, None),
+            bias_init=nn.initializers.ones_init(),
+            bias_sharding=('model',),
+            name='einsum_dense',
+        ),
+        mlx_dense.EinsumDense.Config(
+            equation='...nh,dnh->...d',
+            output_shape=(16,),
+            bias_axes='d',
+            activation=mlx_nn.silu,
+            compute_dtype=mx.bfloat16,
+            param_dtype=mx.float16,
+            kernel_init=mlx_initializers.zeros,
+            bias_init=mlx_initializers.ones,
+            name='einsum_dense',
+        ),
+    ),
+}
+
+_CONVERSION_CASES = (
+    _SIMPLE_CONVERSION_CASES | _CONV_CONVERSION_CASES | _DENSE_CONVERSION_CASES
+)
 
 
 class ConvertConfigTest(parameterized.TestCase):
@@ -615,6 +688,51 @@ class ConvertConfigTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, r"precision='highest'"):
       jax_to_mlx.convert_config(
           dataclasses.replace(jax_config, precision='highest')
+      )
+
+  def test_cases_cover_every_dense_layer(self):
+    self.assertSameElements(_DENSE_CONVERSION_CASES, mlx_dense.__all__)
+
+  @parameterized.named_parameters(
+      (name, jax_config)
+      for name, (jax_config, _) in sorted(_DENSE_CONVERSION_CASES.items())
+  )
+  def test_converted_dense_dtypes_are_mlx_dtypes(self, jax_config):
+    mlx_config = jax_to_mlx.convert_config(jax_config)
+    self.assertIs(type(mlx_config.param_dtype), mx.Dtype)
+    if jax_config.compute_dtype is None:
+      self.assertIsNone(mlx_config.compute_dtype)
+    else:
+      self.assertIs(type(mlx_config.compute_dtype), mx.Dtype)
+
+  @parameterized.parameters(
+      # MLX has no matmul precision setting; precision=None converts.
+      ('precision', jax.lax.Precision.HIGHEST, 'precision=.*HIGHEST'),
+      ('einsum_factory', lambda: jnp.einsum, 'einsum_factory'),
+      (
+          'quantization_provider',
+          _FakeQuantizationProvider(),
+          'quantization_provider',
+      ),
+  )
+  def test_unsupported_dense_options_raise(self, option, value, error):
+    for jax_config in (
+        jax_dense.Dense.Config(features=4),
+        jax_dense.EinsumDense.Config(
+            equation='...a,ab->...b', output_shape=(4,)
+        ),
+    ):
+      with self.subTest(type(jax_config).__qualname__):
+        with self.assertRaisesRegex(ValueError, error):
+          jax_to_mlx.convert_config(
+              dataclasses.replace(jax_config, **{option: value})
+          )
+
+  def test_dense_kernel_constraint_raises(self):
+    l2_norm = jax_normalization.L2WeightNormalization.Config()
+    with self.assertRaisesRegex(ValueError, 'kernel_constraint'):
+      jax_to_mlx.convert_config(
+          jax_dense.Dense.Config(features=4, kernel_constraint=l2_norm)
       )
 
   def test_registered_config_converter_is_used(self):
@@ -1383,6 +1501,259 @@ class LoadLinenParamsTest(parameterized.TestCase):
         skip_materialization=True,
     )
     np.testing.assert_array_equal(np.array(layer.running_mean), mean)
+
+  @parameterized.named_parameters(
+      (
+          'dense',
+          jax_dense.Dense.Config(
+              features=4,
+              kernel_sharding=(None, 'model'),
+              bias_sharding=('model',),
+          ),
+          (3,),
+          (3, 4),
+          (4,),
+      ),
+      (
+          'einsum_dense',
+          jax_dense.EinsumDense.Config(
+              equation='...nh,dnh->...d',
+              output_shape=(5,),
+              bias_axes='d',
+              kernel_sharding=('model', None, None),
+              bias_sharding=('model',),
+          ),
+          (2, 3),
+          (5, 2, 3),
+          (5,),
+      ),
+  )
+  def test_dense_kernel_and_bias_are_loaded(
+      self, jax_config, input_shape, kernel_shape, bias_shape
+  ):
+    def assert_loaded(config, params):
+      mlx_layer = jax_to_mlx.convert_config(config).make()
+      jax_to_mlx.load_linen_params(mlx_layer, params, config)
+      if isinstance(mlx_layer, mlx_dense.Dense):
+        assert mlx_layer.linear is not None
+        kernel, bias = mlx_layer.linear.weight.T, mlx_layer.linear.bias
+      else:
+        kernel, bias = mlx_layer.kernel, mlx_layer.bias
+      np.testing.assert_array_equal(
+          np.array(kernel), np.asarray(nn.unbox(params['kernel']))
+      )
+      np.testing.assert_array_equal(
+          np.array(bias), np.asarray(nn.unbox(params['bias']))
+      )
+
+    raw_params = {
+        'kernel': (
+            np.arange(math.prod(kernel_shape), dtype=np.float32).reshape(
+                kernel_shape
+            )
+        ),
+        'bias': np.arange(math.prod(bias_shape), dtype=np.float32) - 2.5,
+    }
+    for config in (jax_config, jax_to_mlx.convert_config(jax_config)):
+      with self.subTest(config=type(config).__module__):
+        assert_loaded(config, raw_params)
+
+    # Flax init boxes sharded params in `AxisMetadata`; they load unboxed.
+    x = _jax_sequence(
+        np.zeros((1, 3, *input_shape), np.float32), np.ones((1, 3), bool)
+    )
+    _, variables = self._init_jax(jax_config, x)
+    params = variables['params']
+    self.assertIsInstance(params['kernel'], flax.core.meta.AxisMetadata)
+    self.assertIsInstance(params['bias'], flax.core.meta.AxisMetadata)
+    assert_loaded(jax_config, params)
+
+  def test_einsum_dense_biased_none_output_dim_is_loaded(self):
+    # Bias on an inferred (None) output axis absent from kernel ('a'=5).
+    jax_config = jax_dense.EinsumDense.Config(
+        equation='...ab,bc->...ac', output_shape=(None, 11), bias_axes='a'
+    )
+    kernel = np.arange(77, dtype=np.float32).reshape(7, 11)
+    bias = np.arange(5, dtype=np.float32).reshape(5, 1)
+    for input_spec, skip_materialization in (
+        (None, False),
+        (mlx_types.ShapeDType((5, 7), mx.float32), False),
+        (None, True),
+    ):
+      mlx_layer = jax_to_mlx.convert_config(jax_config).make()
+      jax_to_mlx.load_linen_params(
+          mlx_layer,
+          {'kernel': kernel, 'bias': bias},
+          jax_config,
+          input_spec=input_spec,
+          skip_materialization=skip_materialization,
+      )
+      assert mlx_layer.kernel is not None
+      assert mlx_layer.bias is not None
+      np.testing.assert_array_equal(np.array(mlx_layer.kernel), kernel)
+      np.testing.assert_array_equal(np.array(mlx_layer.bias), bias)
+
+    # Mismatched materialized bias shape must still raise.
+    mlx_layer = jax_to_mlx.convert_config(jax_config).make()
+    with self.assertRaisesRegex(
+        ValueError, "Expected EinsumDense parameter 'bias' of shape \\(3, 1\\)"
+    ):
+      jax_to_mlx.load_linen_params(
+          mlx_layer,
+          {'kernel': kernel, 'bias': bias},
+          jax_config,
+          input_spec=mlx_types.ShapeDType((3, 7), mx.float32),
+      )
+
+  def test_invalid_dense_params_raise(self):
+    dense_bias = jax_dense.Dense.Config(features=4)
+    dense_no_bias = jax_dense.Dense.Config(features=4, use_bias=False)
+    einsum_bias = jax_dense.EinsumDense.Config(
+        equation='...a,abc->...bc', output_shape=(4, 3), bias_axes='b'
+    )
+    einsum_no_bias = jax_dense.EinsumDense.Config(
+        equation='...nh,dnh->...d', output_shape=(5,)
+    )
+    input_spec_5 = {'input_spec': mlx_types.ShapeDType((5,), mx.float32)}
+    skip = {'skip_materialization': True}
+    dense_kernel_shape = (
+        r"Expected Dense parameter 'kernel' of shape \(in_features, 4\)"
+    )
+    # (config, param shapes, extra `load_linen_params` kwargs, error regex).
+    cases: tuple[tuple[Any, dict[str, Any], dict[str, Any], str], ...] = (
+        (dense_no_bias, {}, {}, "Expected Dense parameter 'kernel'"),
+        (dense_no_bias, {'kernel': (3, 4, 1)}, {}, dense_kernel_shape),
+        (dense_no_bias, {'kernel': (3, 5)}, {}, dense_kernel_shape),
+        (
+            dense_no_bias,
+            {'kernel': (3, 4)},
+            input_spec_5,
+            r"Expected Dense parameter 'kernel' of shape \(5, 4\)",
+        ),
+        (dense_bias, {'kernel': (3, 4)}, {}, "Expected Dense parameter 'bias'"),
+        (
+            dense_bias,
+            {'kernel': (3, 4), 'bias': (5,)},
+            {},
+            r"Expected Dense parameter 'bias' of shape \(4,\)",
+        ),
+        (
+            dense_no_bias,
+            {'kernel': (3, 4), 'bias': (4,)},
+            {},
+            r"Unexpected Dense parameters \['bias'\]; expected \['kernel'\]",
+        ),
+        (
+            dense_bias,
+            {'kernel': (3, 4), 'bias': (4,), 'scale': (4,)},
+            {},
+            r"Unexpected Dense parameters \['scale'\]",
+        ),
+        (einsum_bias, {}, {}, "Expected EinsumDense parameter 'kernel'"),
+        (
+            einsum_bias,
+            {'kernel': (2, 4)},
+            {},
+            "Invalid EinsumDense parameter 'kernel' shape",
+        ),
+        (
+            einsum_bias,
+            {'kernel': (2, 9, 3)},
+            skip,
+            "conflicts with.*on axis 'b'",
+        ),
+        (
+            einsum_bias,
+            {'kernel': (2, 4, 3)},
+            {},
+            "Expected EinsumDense parameter 'bias'",
+        ),
+        (
+            einsum_bias,
+            {'kernel': (2, 4, 3), 'bias': (4, 3)},
+            skip,
+            "Expected EinsumDense parameter 'bias' size 1 on non-bias",
+        ),
+        (
+            einsum_no_bias,
+            {'kernel': (5, 2, 3), 'bias': (5,)},
+            {},
+            r"Unexpected EinsumDense parameters \['bias'\]; expected",
+        ),
+        (
+            einsum_bias,
+            {'kernel': (2, 4, 3), 'bias': (4, 1), 'scale': (4,)},
+            {},
+            r"Unexpected EinsumDense parameters \['scale'\]",
+        ),
+    )
+    for config, shapes, kwargs, error in cases:
+      with self.subTest(config=type(config).__qualname__, shapes=shapes):
+        with self.assertRaisesRegex(ValueError, error):
+          jax_to_mlx.load_linen_params(
+              jax_to_mlx.convert_config(config).make(),
+              {k: np.zeros(shape, np.float32) for k, shape in shapes.items()},
+              config,
+              **kwargs,
+          )
+
+  def test_unsupported_dense_options_raise_on_load(self):
+    dense = jax_dense.Dense.Config(features=4)
+    einsum = jax_dense.EinsumDense.Config(
+        equation='...a,ab->...b', output_shape=(4,)
+    )
+    dense_params = {
+        'kernel': np.zeros((3, 4), np.float32),
+        'bias': np.zeros((4,), np.float32),
+    }
+    einsum_params = {'kernel': np.zeros((3, 4), np.float32)}
+    provider = _FakeQuantizationProvider()
+    # (option, config of the MLX layer, params, config with the option set).
+    cases = (
+        (
+            'kernel_constraint',
+            dense,
+            dense_params,
+            dataclasses.replace(
+                dense,
+                kernel_constraint=(
+                    jax_normalization.L2WeightNormalization.Config()
+                ),
+            ),
+        ),
+        (
+            'einsum_factory',
+            dense,
+            dense_params,
+            dataclasses.replace(dense, einsum_factory=lambda: jnp.einsum),
+        ),
+        (
+            'quantization_provider',
+            dense,
+            dense_params,
+            dataclasses.replace(dense, quantization_provider=provider),
+        ),
+        (
+            'einsum_factory',
+            einsum,
+            einsum_params,
+            dataclasses.replace(einsum, einsum_factory=lambda: jnp.einsum),
+        ),
+        (
+            'quantization_provider',
+            einsum,
+            einsum_params,
+            dataclasses.replace(einsum, quantization_provider=provider),
+        ),
+    )
+    for option, config, params, unsupported_config in cases:
+      with self.subTest(config=type(config).__qualname__, option=option):
+        with self.assertRaisesRegex(NotImplementedError, option):
+          jax_to_mlx.load_linen_params(
+              jax_to_mlx.convert_config(config).make(),
+              params,
+              unsupported_config,
+          )
 
 
 class CrossBackendEquivalenceTest(parameterized.TestCase):
@@ -2261,6 +2632,110 @@ class CrossBackendEquivalenceTest(parameterized.TestCase):
     self.assertFalse(
         np.allclose(np.array(mlx_y.values), np.asarray(jax_y.values), atol=1e-3)
     )
+
+  # Dense with bias is compared against a NumPy oracle in the next test.
+  @parameterized.named_parameters(
+      (
+          'dense_no_bias_rank4',
+          jax_dense.Dense.Config(features=6, use_bias=False),
+          (2, 4, 5, 7),
+          1e-5,
+      ),
+      (
+          'einsum_multihead_with_bias',
+          jax_dense.EinsumDense.Config(
+              equation='...nh,dnh->...d',
+              output_shape=(6,),
+              bias_axes='d',
+              bias_init=nn.initializers.normal(0.2),
+          ),
+          (2, 5, 3, 4),
+          1e-5,
+      ),
+      (
+          'einsum_broadcast_bias',
+          jax_dense.EinsumDense.Config(
+              equation='...a,abc->...bc',
+              output_shape=(4, 3),
+              bias_axes='b',
+              activation=jax.nn.swish,
+              bias_init=nn.initializers.normal(0.2),
+          ),
+          (2, 5, 6),
+          1e-5,
+      ),
+      (
+          'dense_param_bf16',
+          jax_dense.Dense.Config(
+              features=5,
+              compute_dtype=jnp.bfloat16,
+              param_dtype=jnp.bfloat16,
+              bias_init=nn.initializers.normal(0.2),
+          ),
+          (2, 5, 4),
+          2e-2,
+      ),
+      (
+          'dense_param_fp16',
+          jax_dense.Dense.Config(
+              features=5,
+              compute_dtype=jnp.float16,
+              param_dtype=jnp.float16,
+              bias_init=nn.initializers.normal(0.2),
+          ),
+          (2, 5, 4),
+          2e-2,
+      ),
+      (
+          'einsum_biased_none_output_dim',
+          jax_dense.EinsumDense.Config(
+              equation='...ab,bc->...ac',
+              output_shape=(None, 11),
+              bias_axes='a',
+              bias_init=nn.initializers.normal(0.2),
+          ),
+          (2, 4, 5, 7),
+          1e-5,
+      ),
+  )
+  def test_dense_and_einsum_dense(self, jax_config, shape, tol):
+    values, mask = self._float_input(shape=shape)
+    self._assert_equivalent(
+        jax_config, values, mask, check_step=True, rtol=tol, atol=tol
+    )
+
+  def test_dense_oracle_and_untransposed_negative_control(self):
+    # Square (4, 4) kernel so forgetting .T still multiplies without a shape
+    # error, catching the transpose bug cleanly.
+    jax_config = jax_dense.Dense.Config(
+        features=4, bias_init=nn.initializers.normal(0.2)
+    )
+    values, mask = self._float_input(shape=(2, 5, 4))
+    mlx_values = self._assert_equivalent(
+        jax_config, values, mask, check_step=True, rtol=1e-5, atol=1e-5
+    )
+
+    jax_x = _jax_sequence(values, mask)
+    jax_layer = jax_config.make()
+    variables = jax_layer.init(jax.random.PRNGKey(0), jax_x, training=False)
+    kernel = np.asarray(nn.unbox(variables['params']['kernel']), np.float64)
+    bias = np.asarray(nn.unbox(variables['params']['bias']), np.float64)
+    expected = np.where(
+        mask[..., None], values.astype(np.float64) @ kernel + bias, 0.0
+    ).astype(np.float32)
+    np.testing.assert_allclose(mlx_values, expected, rtol=1e-5, atol=1e-5)
+
+    # Negative control: assigning untransposed kernel produces wrong outputs.
+    bad_mlx = jax_to_mlx.convert_config(jax_config).make()
+    jax_to_mlx.load_linen_params(bad_mlx, variables['params'], jax_config)
+    assert bad_mlx.linear is not None
+    bad_mlx.linear.weight = mx.array(
+        np.asarray(nn.unbox(variables['params']['kernel']))
+    )
+    bad_y = bad_mlx.layer(
+        mlx_types.Sequence(mx.array(values), mx.array(mask)), training=False
+    ).mask_invalid()
+    self.assertFalse(np.allclose(np.array(bad_y.values), expected, atol=1e-3))
 
 
 class LambdaParityTest(parameterized.TestCase):
