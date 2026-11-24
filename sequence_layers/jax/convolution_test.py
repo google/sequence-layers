@@ -13,6 +13,8 @@
 # limitations under the License.
 """Tests for convolution helpers."""
 
+from typing import override
+
 from absl.testing import parameterized
 import flax
 import jax
@@ -22,199 +24,42 @@ from sequence_layers.jax import normalization
 from sequence_layers.jax import test_utils
 from sequence_layers.jax import utils
 from sequence_layers.jax._src import types
+from sequence_layers.specs._src import convolution_behaviors as spec
 
 
-def _expected_conv_mask(
-    mask: jax.Array,
-    kernel_size: int,
-    stride: int,
-    dilation_rate: int,
-    padding: types.PaddingModeString,
-) -> jax.Array:
-  """Output timesteps are valid iff they only touch valid input timesteps."""
-  match padding:
-    case (
-        types.PaddingMode.SAME.value
-        | types.PaddingMode.CAUSAL.value
-        | types.PaddingMode.REVERSE_CAUSAL.value
-        | types.PaddingMode.SEMICAUSAL.value
-    ):
-      return jax.lax.conv_general_dilated(
-          mask[:, :, jnp.newaxis].astype(jnp.float32),
-          jnp.ones([1, 1, 1]),
-          window_strides=[stride],
-          padding='VALID',
-          rhs_dilation=[dilation_rate],
-          dimension_numbers=('NHC', 'HIO', 'NHC'),
-      )[:, :, 0].astype(jnp.bool_)
-    case (
-        types.PaddingMode.VALID.value
-        | types.PaddingMode.CAUSAL_VALID.value
-        | types.PaddingMode.REVERSE_CAUSAL_VALID.value
-    ):
-      explicit_padding = utils.convolution_explicit_padding(
-          # TODO(rryan): Why do we need to validate here?
-          types.validate_padding(padding),
-          kernel_size,
-          stride,
-          dilation_rate,
-      )
-      # Causal padding pads the mask with valid samples.
-      mask = jnp.pad(
-          mask,
-          [(0, 0), explicit_padding],
-          constant_values=padding == types.PaddingMode.CAUSAL_VALID.value,
-      )
-      mask_golden = jax.lax.conv_general_dilated(
-          mask[:, :, jnp.newaxis].astype(jnp.float32),
-          jnp.ones([kernel_size, 1, 1]),
-          window_strides=[stride],
-          padding='VALID',
-          rhs_dilation=[dilation_rate],
-          dimension_numbers=('NHC', 'HIO', 'NHC'),
-      )[:, :, 0]
-      # Only timesteps that add up to kernel_size are valid.
-      return mask_golden > kernel_size - 1e-3
-    case types.PaddingMode.SEMICAUSAL_FULL.value:
-      explicit_padding = utils.convolution_explicit_padding(
-          types.validate_padding(padding),
-          kernel_size,
-          stride,
-          dilation_rate,
-      )
-      # Causal padding pads the mask with valid samples.
-      mask = jnp.pad(
-          mask,
-          [(0, 0), explicit_padding],
-          constant_values=False,
-      )
-      mask_golden = jax.lax.conv_general_dilated(
-          mask[:, :, jnp.newaxis].astype(jnp.float32),
-          jnp.ones([kernel_size, 1, 1]),
-          window_strides=[stride],
-          padding='VALID',
-          rhs_dilation=[dilation_rate],
-          dimension_numbers=('NHC', 'HIO', 'NHC'),
-      )[:, :, 0]
-      # All timesteps where the kernel overlaps with the mask.
-      return mask_golden > 0
+class ModuleSpecTest(test_utils.SequenceLayerTest, spec.ModuleSpecTest):
+  pass
 
 
-class ComputeConvMaskTest(test_utils.SequenceLayerTest):
+class ValidationTest(test_utils.SequenceLayerTest, spec.ValidationTest):
+  pass
 
-  @parameterized.product(
-      params=[
-          # kernel_size 1
-          (1, 1, 1),
-          (1, 2, 1),
-          (1, 1, 2),
-          (1, 3, 1),
-          (1, 1, 3),
-          # kernel_size > stride or dilation:
-          (5, 1, 1),
-          (5, 2, 1),
-          (5, 1, 2),
-          (5, 3, 1),
-          (5, 1, 3),
-          # kernel_size = stride or dilation:
-          (2, 2, 1),
-          (2, 1, 2),
-          (3, 3, 1),
-          (3, 1, 3),
-          # kernel_size < stride or dilation:
-          (3, 4, 1),
-          (3, 1, 4),
-          (3, 5, 1),
-          (3, 1, 5),
-      ],
-      padding=[
-          'valid',
-          'same',
-          'causal_valid',
-          'reverse_causal_valid',
-          'causal',
-          'reverse_causal',
-          'semicausal',
-          'semicausal_full',
-      ],
-  )
-  def test_dense_left_aligned_mask(self, params, padding):
-    kernel_size, stride, dilation_rate = params
-    # Try even and odd tensor lengths.
-    for maxlen in [16, 17]:
-      # Sweep all possible lengths.
-      lengths = jnp.arange(maxlen + 1, dtype=jnp.int32)[:, jnp.newaxis]
-      mask = jnp.arange(maxlen, dtype=jnp.int32)[jnp.newaxis, :] < lengths
 
-      expected = _expected_conv_mask(
-          mask, kernel_size, stride, dilation_rate, padding
-      )
-      actual = convolution.compute_conv_mask(
-          mask,
-          kernel_size,
-          stride,
-          dilation_rate,
-          padding,
-          is_step=False,
-      )
+class DTypeTest(test_utils.SequenceLayerTest, spec.DTypeTest):
 
-      self.assertAllEqual(actual, expected)
+  @override
+  def _check_param_dtype(self, l, param_dtype: jnp.dtype) -> None:
+    params = flax.core.meta.unbox(l.variables)['params']
+    self.assertEqual(params['kernel'].dtype, param_dtype)
+    self.assertEqual(params['bias'].dtype, param_dtype)
 
-  @parameterized.product(
-      params=[
-          # kernel_size 1
-          (1, 1, 1),
-          (1, 2, 1),
-          (1, 1, 2),
-          (1, 3, 1),
-          (1, 1, 3),
-          # kernel_size > stride or dilation:
-          (5, 1, 1),
-          (5, 2, 1),
-          (5, 1, 2),
-          (5, 3, 1),
-          (5, 1, 3),
-          # kernel_size = stride or dilation:
-          (2, 2, 1),
-          (2, 1, 2),
-          (3, 3, 1),
-          (3, 1, 3),
-          # kernel_size < stride or dilation:
-          (3, 4, 1),
-          (3, 1, 4),
-          (3, 5, 1),
-          (3, 1, 5),
-      ],
-      padding=[
-          'valid',
-          'same',
-          'causal_valid',
-          'reverse_causal_valid',
-          'causal',
-          'reverse_causal',
-          'semicausal',
-      ],
-  )
-  def test_sparse_mask(self, params, padding):
-    key = jax.random.PRNGKey(1234)
-    kernel_size, stride, dilation_rate = params
-    # Try even and odd tensor lengths.
-    for key, maxlen in zip(jax.random.split(key, 2), [16, 17]):
-      # Sweep all possible lengths.
-      mask = jax.random.uniform(key, shape=[maxlen, maxlen]) > 0.5
-      expected = _expected_conv_mask(
-          mask, kernel_size, stride, dilation_rate, padding
-      )
-      actual = convolution.compute_conv_mask(
-          mask,
-          kernel_size,
-          stride,
-          dilation_rate,
-          padding,
-          is_step=False,
-      )
 
-      self.assertAllEqual(actual, expected)
+class ComputeConvMaskTest(
+    test_utils.SequenceLayerTest, spec.ComputeConvMaskTest
+):
+
+  @override
+  def _compute_conv_mask(
+      self,
+      mask: jax.Array,
+      kernel_size: int,
+      stride: int,
+      dilation_rate: int,
+      padding: types.PaddingModeString,
+  ) -> jax.Array:
+    return convolution.compute_conv_mask(
+        mask, kernel_size, stride, dilation_rate, padding, is_step=False
+    )
 
   @parameterized.product(
       params=[

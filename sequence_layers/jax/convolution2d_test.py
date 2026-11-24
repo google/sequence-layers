@@ -13,7 +13,7 @@
 # limitations under the License.
 """Tests for 2D convolution layers."""
 
-from typing import Any
+from typing import Any, override
 
 from absl.testing import parameterized
 import chex
@@ -27,6 +27,7 @@ from sequence_layers.jax import normalization
 from sequence_layers.jax import test_utils
 from sequence_layers.jax import utils
 from sequence_layers.jax._src import types
+from sequence_layers.specs._src import convolution2d_behaviors as spec
 
 
 class IdentityArrayConstraint(nn.Module):
@@ -46,112 +47,24 @@ class MakeableIdentityArrayConstraint(
     return IdentityArrayConstraint()
 
 
-class IdentityArrayFactory:
+class IdentityArrayFactory(convolution.ConvArrayConstraintFactory):
   """Identity array factory."""
 
-  weight_factory = MakeableIdentityArrayConstraint()
-  input_factory = MakeableIdentityArrayConstraint()
-  output_factory = MakeableIdentityArrayConstraint()
-
-
-class Conv2DTest(test_utils.SequenceLayerTest):
-
-  @parameterized.product(
-      kernel_size_strides_dilation_rate=(
-          # 1x1 conv.
-          (1, 1, 1),
-          # even kernel_size with smaller, equal and larger strides.
-          (2, 1, 1),
-          (2, 2, 1),
-          (2, 3, 1),
-          (3, 2, 1),
-          # odd kernel_size with smaller, equal and larger strides.
-          (3, 3, 1),
-          (3, 4, 1),
-          # kernel_size smaller, equal and larger than even dilation_rate.
-          (1, 1, 2),
-          (2, 1, 2),
-          (3, 1, 2),
-          # kernel_size smaller, equal and larger than odd dilation_rate.
-          (1, 1, 3),
-          (2, 1, 3),
-          (3, 1, 3),
-      ),
-      time_padding=(
-          'same',
-          'valid',
-          'causal_valid',
-          'reverse_causal_valid',
-          'causal',
-          'reverse_causal',
-          'semicausal',
-      ),
-      spatial_padding=(
-          'same',
-          'valid',
-          'causal_valid',
-          'reverse_causal_valid',
-          'semicausal',
-          (2, 3),
-      ),
-      array_factory=(
-          IdentityArrayFactory(),
-          convolution.ConvArrayConstraintFactory(),
-      ),
+  weight_factory: convolution.MakeableArrayConstraintModule | None = (
+      MakeableIdentityArrayConstraint()
   )
-  def test_conv2d(
-      self,
-      kernel_size_strides_dilation_rate,
-      time_padding,
-      spatial_padding,
-      array_factory,
-  ):
-    key = jax.random.PRNGKey(1234)
-    kernel_size, strides, dilation_rate = kernel_size_strides_dilation_rate
-    filters = 2
-    l = convolution.Conv2D.Config(
-        filters=filters,
-        kernel_size=kernel_size,
-        strides=strides,
-        dilation_rate=dilation_rate,
-        time_padding=time_padding,
-        spatial_padding=spatial_padding,
-        bias_init=nn.initializers.normal(),
-        name='conv2d',
-        array_factory=array_factory,
-    ).make()
-    self.assertEqual(l.block_size, strides)
-    self.assertEqual(1 / l.output_ratio, strides)
-    self.assertEqual(l.name, 'conv2d')
-    self.assertEqual(
-        l.supports_step,
-        time_padding
-        in (
-            'causal_valid',
-            'reverse_causal_valid',
-            'causal',
-            'reverse_causal',
-            'semicausal',
-        ),
-    )
+  input_factory: convolution.MakeableArrayConstraintModule | None = (
+      MakeableIdentityArrayConstraint()
+  )
+  output_factory: convolution.MakeableArrayConstraintModule | None = (
+      MakeableIdentityArrayConstraint()
+  )
 
-    effective_kernel_size = utils.convolution_effective_kernel_size(
-        kernel_size, dilation_rate
-    )
-    expected_input_latency = (
-        effective_kernel_size - 1
-        if time_padding in ('reverse_causal_valid', 'reverse_causal')
-        else 0
-    )
-    self.assertEqual(
-        l.input_latency,
-        expected_input_latency,
-    )
-    self.assertEqual(l.output_latency, expected_input_latency // strides)
 
-    batch_size, spatial, channels = 2, 7, 3
-    x = test_utils.random_sequence(batch_size, 1, spatial, channels)
-    l = self.init_and_bind_layer(key, l, x)
+class Conv2DTest(test_utils.SequenceLayerTest, spec.Conv2DTest):
+
+  @override
+  def _check_conv2d_variables(self, l, kernel_size, channels, filters):
     variables = flax.core.meta.unbox(l.variables)
     chex.assert_trees_all_equal_shapes_and_dtypes(
         variables,
@@ -165,64 +78,68 @@ class Conv2DTest(test_utils.SequenceLayerTest):
         },
     )
 
-    for time in range(20 * l.block_size - 1, 20 * l.block_size + 2):
-      with self.subTest(f'time{time}'):
-        x = test_utils.random_sequence(batch_size, time, spatial, channels)
-        spatial_output = utils.convolution_padding_output_size(
-            spatial, spatial_padding, kernel_size, strides, dilation_rate
-        )
-        self.assertEqual(
-            l.get_output_shape_for_sequence(x),
-            (spatial_output, filters),
-        )
-        y = self.verify_contract(
-            l,
-            x,
-            training=False,
-            grad_rtol=1e-5,
-            grad_atol=1e-5,
-        )
+  @override
+  def _check_conv2d_golden(
+      self,
+      l,
+      x,
+      y,
+      kernel_size,
+      strides,
+      dilation_rate,
+      time_padding,
+      spatial_padding,
+  ):
+    variables = flax.core.meta.unbox(l.variables)
+    kernel = variables['params']['kernel']
+    bias = variables['params']['bias']
 
-        # Correctness test: Compare the layer-wise output to manually executing
-        # a 2D convolution with the same weights. We manually pad the
-        # input to be causal in time and have same/valid behavior over space.
-        kernel = variables['params']['kernel']
-        bias = variables['params']['bias']
+    explicit_time_padding = utils.convolution_explicit_padding(
+        time_padding, kernel_size, strides, dilation_rate
+    )
+    explicit_spatial_padding = utils.convolution_explicit_padding(
+        spatial_padding, kernel_size, strides, dilation_rate
+    )
 
-        explicit_time_padding = utils.convolution_explicit_padding(
-            time_padding, kernel_size, strides, dilation_rate
-        )
-        explicit_spatial_padding = utils.convolution_explicit_padding(
-            spatial_padding, kernel_size, strides, dilation_rate
-        )
+    values_golden = jax.lax.conv_general_dilated(
+        x.values,
+        kernel,
+        window_strides=[strides, strides],
+        rhs_dilation=[dilation_rate, dilation_rate],
+        padding=[explicit_time_padding, explicit_spatial_padding],
+        dimension_numbers=('NHWC', 'HWIO', 'NHWC'),
+    )
+    values_golden += jnp.reshape(bias, (1,) * (values_golden.ndim - 1) + (-1,))
+    mask_golden = convolution.compute_conv_mask(
+        x.mask,
+        kernel_size,
+        strides,
+        dilation_rate,
+        time_padding,
+        is_step=False,
+    )
 
-        values_golden = jax.lax.conv_general_dilated(
-            x.values,
-            kernel,
-            window_strides=[strides, strides],
-            rhs_dilation=[dilation_rate, dilation_rate],
-            padding=[explicit_time_padding, explicit_spatial_padding],
-            dimension_numbers=('NHWC', 'HWIO', 'NHWC'),
-        )
-        values_golden += jnp.reshape(
-            bias, (1,) * (values_golden.ndim - 1) + (-1,)
-        )
-        mask_golden = convolution.compute_conv_mask(
-            x.mask,
-            kernel_size,
-            strides,
-            dilation_rate,
-            time_padding,
-            is_step=False,
-        )
+    values_golden = values_golden * mask_golden[:, :, np.newaxis, np.newaxis]
 
-        # Apply masking.
-        values_golden = (
-            values_golden * mask_golden[:, :, np.newaxis, np.newaxis]
-        )
+    chex.assert_trees_all_close(y.values, values_golden)
+    chex.assert_trees_all_equal(y.mask, mask_golden)
 
-        chex.assert_trees_all_close(y.values, values_golden)
-        chex.assert_trees_all_equal(y.mask, mask_golden)
+  def test_conv2d_array_factory(self):
+    key = jax.random.PRNGKey(1234)
+    l = convolution.Conv2D.Config(
+        filters=2,
+        kernel_size=3,
+        strides=2,
+        dilation_rate=1,
+        time_padding='causal',
+        spatial_padding='same',
+        bias_init=nn.initializers.normal(),
+        name='conv2d',
+        array_factory=IdentityArrayFactory(),
+    ).make()
+    x = test_utils.random_sequence(2, 10, 7, 3)
+    l = self.init_and_bind_layer(key, l, x)
+    self.verify_contract(l, x, training=False, grad_rtol=1e-5, grad_atol=1e-5)
 
   @parameterized.product(
       input_dtype=[jnp.float32, jnp.bfloat16],
@@ -322,38 +239,7 @@ class Conv2DTest(test_utils.SequenceLayerTest):
     )
     self.verify_contract(l, x, training=False, grad_rtol=1e-5, grad_atol=1e-5)
 
-  def _assert_conv2d_masked_sequence(
-      self,
-      config: convolution.Conv2D.Config,
-      xm: types.Sequence,
-      *,
-      expects_masked: bool,
-  ) -> None:
-    self.assertIs(type(xm), types.MaskedSequence)
-    key = jax.random.PRNGKey(0)
-    xu = xm.unmask()
-    l = self.init_and_bind_layer(key, config.make(), xm)
-    state = l.get_initial_state(xm.shape[0], xm.channel_spec, training=False)
-
-    y_layer = l.layer(xm, training=False)
-    y_step, _ = l.step(xm, state, training=False)
-    y_unmasked_layer = l.layer(xu, training=False)
-    y_unmasked_step, _ = l.step(xu, state, training=False)
-    self.assertIs(type(y_unmasked_layer), types.Sequence)
-    self.assertIs(type(y_unmasked_step), types.Sequence)
-
-    if expects_masked:
-      self.assertIs(type(y_layer), types.MaskedSequence)
-      self.assertIs(type(y_step), types.MaskedSequence)
-      self.verify_masked(y_layer)
-      self.verify_masked(y_step)
-    else:
-      self.assertIs(type(y_layer), types.Sequence)
-      self.assertIs(type(y_step), types.Sequence)
-      self.verify_masked(y_layer.mask_invalid())
-      self.verify_masked(y_step.mask_invalid())
-
-  def test_conv2d_masked_sequence(self):
+  def test_conv2d_masked_sequence_array_factory(self):
     xm = types.Sequence(
         jnp.ones((1, 4, 3, 2), dtype=jnp.float32),
         jnp.array([[True, True, False, False]]),
@@ -369,17 +255,7 @@ class Conv2DTest(test_utils.SequenceLayerTest):
         output_factory=MakeableIdentityArrayConstraint()
     )
 
-    self._assert_conv2d_masked_sequence(
-        convolution.Conv2D.Config(
-            filters=2,
-            kernel_size=(1, 3),
-            time_padding='causal',
-            use_bias=False,
-        ),
-        xm,
-        expects_masked=True,
-    )
-    self._assert_conv2d_masked_sequence(
+    self._assert_masked_sequence_behavior(
         convolution.Conv2D.Config(
             filters=2,
             kernel_size=1,
@@ -390,29 +266,7 @@ class Conv2DTest(test_utils.SequenceLayerTest):
         xm,
         expects_masked=True,
     )
-    self._assert_conv2d_masked_sequence(
-        convolution.Conv2D.Config(
-            filters=2,
-            kernel_size=1,
-            time_padding='causal',
-            use_bias=True,
-            bias_init=nn.initializers.ones_init(),
-        ),
-        xm,
-        expects_masked=False,
-    )
-    self._assert_conv2d_masked_sequence(
-        convolution.Conv2D.Config(
-            filters=2,
-            kernel_size=1,
-            time_padding='causal',
-            use_bias=False,
-            activation=jax.nn.sigmoid,
-        ),
-        xm,
-        expects_masked=False,
-    )
-    self._assert_conv2d_masked_sequence(
+    self._assert_masked_sequence_behavior(
         convolution.Conv2D.Config(
             filters=2,
             kernel_size=1,
@@ -423,7 +277,7 @@ class Conv2DTest(test_utils.SequenceLayerTest):
         xm,
         expects_masked=False,
     )
-    self._assert_conv2d_masked_sequence(
+    self._assert_masked_sequence_behavior(
         convolution.Conv2D.Config(
             filters=2,
             kernel_size=1,
@@ -434,176 +288,89 @@ class Conv2DTest(test_utils.SequenceLayerTest):
         xm,
         expects_masked=False,
     )
-    xm_odd = types.Sequence(
-        jnp.ones((1, 2, 3, 2), dtype=jnp.float32),
-        jnp.array([[True, False]]),
-    ).mask_invalid()
-    self._assert_conv2d_masked_sequence(
-        convolution.Conv2D.Config(
-            filters=2,
-            kernel_size=(2, 1),
-            strides=(2, 1),
-            time_padding='semicausal',
-            use_bias=False,
-        ),
-        xm_odd,
-        expects_masked=False,
-    )
 
 
-class Conv2DTransposeTest(test_utils.SequenceLayerTest):
+class Conv2DTransposeTest(
+    test_utils.SequenceLayerTest, spec.Conv2DTransposeTest
+):
 
-  @parameterized.product(
-      params=[
-          # 1x1 conv.
-          (1, 1, 1),
-          (1, 2, 1),
-          # even kernel_size with smaller, equal and larger strides.
-          (2, 1, 1),
-          (2, 2, 1),
-          (2, 3, 1),
-          # odd kernel_size with smaller, equal and larger strides.
-          (3, 2, 1),
-          (3, 3, 1),
-          (3, 4, 1),
-          # kernel_size smaller, equal and larger than even dilation_rate.
-          # TODO(rryan): Support dilated transpose convolution.
-          # (1, 1, 2),
-          # (2, 1, 2),
-          # (3, 1, 2),
-          # kernel_size smaller, equal and larger than odd dilation_rate.
-          # TODO(rryan): Support dilated transpose convolution.
-          # (1, 1, 3),
-          # (2, 1, 3),
-          # (3, 1, 3),
-      ],
-      time_padding=['causal', 'valid', 'same'],
-      spatial_padding=['causal', 'valid', 'same'],
-  )
-  def test_conv2d_transpose(self, params, time_padding, spatial_padding):
-    key = jax.random.PRNGKey(1234)
-    kernel_size, strides, dilation_rate = params
-    l = convolution.Conv2DTranspose.Config(
-        filters=2,
-        kernel_size=kernel_size,
-        dilation_rate=dilation_rate,
-        strides=strides,
-        time_padding=time_padding,
-        spatial_padding=spatial_padding,
-        name='transpose_conv2d',
-    ).make()
-
-    self.assertEqual(l.block_size, 1)
-    self.assertEqual(l.output_ratio, strides)
-    self.assertEqual(l.name, 'transpose_conv2d')
-    self.assertEqual(l.supports_step, time_padding == 'causal')
-
-    batch_size, spatial, channels = 2, 7, 3
-    x = test_utils.random_sequence(batch_size, 1, spatial, channels)
-    l = self.init_and_bind_layer(key, l, x)
-
+  @override
+  def _check_conv2d_transpose_variables(
+      self, l, kernel_size, channels, filters
+  ):
     variables = flax.core.meta.unbox(l.variables)
     chex.assert_trees_all_equal_shapes_and_dtypes(
         variables,
         {
             'params': {
                 'kernel': jnp.zeros(
-                    (kernel_size, kernel_size, channels, 2),
+                    (kernel_size, kernel_size, channels, filters),
                 ),
-                'bias': jnp.zeros((2,)),
+                'bias': jnp.zeros((filters,)),
             }
         },
     )
 
-    for time in range(20 * l.block_size - 1, 20 * l.block_size + 2):
-      with self.subTest(f'time{time}'):
-        x = test_utils.random_sequence(batch_size, time, spatial, channels)
-        spatial_output = convolution._compute_conv_transpose_output_length(
-            spatial, kernel_size, strides, dilation_rate, spatial_padding
-        )
-        self.assertEqual(
-            l.get_output_shape_for_sequence(x),
-            (
-                spatial_output,
-                2,
-            ),
-        )
-        y = self.verify_contract(
-            l,
-            x,
-            training=False,
-            grad_rtol=1e-5,
-            grad_atol=1e-5,
-        )
-
-        # Correctness test: Compare the layer-wise output to manually executing
-        # a transpose 1D convolution with the same weights and explicit padding
-        # of the input.
-        kernel = variables['params']['kernel']
-        bias = variables['params']['bias']
-
-        explicit_time_padding = convolution.transpose_conv_explicit_padding(
-            kernel_size,
-            strides,
-            dilation_rate,
-            time_padding,
-        )
-        explicit_spatial_padding = convolution.transpose_conv_explicit_padding(
-            kernel_size,
-            strides,
-            dilation_rate,
-            spatial_padding,
-        )
-
-        values_golden = jax.lax.conv_transpose(
-            x.values,
-            kernel,
-            strides=(strides, strides),
-            padding=(explicit_time_padding, explicit_spatial_padding),
-            rhs_dilation=(dilation_rate, dilation_rate),
-            dimension_numbers=('NHWC', 'HWIO', 'NHWC'),
-        )
-        values_golden += jnp.reshape(
-            bias, (1,) * (values_golden.ndim - 1) + (-1,)
-        )
-        mask_golden = convolution.compute_conv_transpose_mask(
-            x.mask,
-            kernel_size,
-            strides,
-            dilation_rate,
-            time_padding,
-        )
-
-        # Apply masking.
-        values_golden = (
-            values_golden * mask_golden[:, :, np.newaxis, np.newaxis]
-        )
-
-        chex.assert_trees_all_close(
-            y.values, values_golden, rtol=1e-6, atol=1e-6
-        )
-        chex.assert_trees_all_equal(y.mask, mask_golden)
-
-  @parameterized.parameters(
-      ((1, 1), 'causal'),
-      ((0, 2), 'causal'),
-      ((1, 1), 'valid'),
-  )
-  def test_conv2d_transpose_explicit_spatial_padding(
-      self, spatial_padding, time_padding
+  @override
+  def _check_conv2d_transpose_golden(
+      self,
+      l,
+      x,
+      y,
+      kernel_size,
+      strides,
+      dilation_rate,
+      time_padding,
+      spatial_padding,
   ):
-    key = jax.random.PRNGKey(0)
-    l = convolution.Conv2DTranspose.Config(
-        filters=2,
-        kernel_size=(2, 3),
-        strides=(2, 2),
-        time_padding=time_padding,
-        spatial_padding=spatial_padding,
-    ).make()
-    x = test_utils.random_sequence(2, 4, 5, 3, low_length=1)
-    l = self.init_and_bind_layer(key, l, x)
-    y = self.verify_contract(l, x, training=False)
+    variables = flax.core.meta.unbox(l.variables)
+    kernel = variables['params']['kernel']
+    bias = variables['params']['bias']
 
+    explicit_time_padding = convolution.transpose_conv_explicit_padding(
+        kernel_size,
+        strides,
+        dilation_rate,
+        time_padding,
+    )
+    explicit_spatial_padding = convolution.transpose_conv_explicit_padding(
+        kernel_size,
+        strides,
+        dilation_rate,
+        spatial_padding,
+    )
+
+    values_golden = jax.lax.conv_transpose(
+        x.values,
+        kernel,
+        strides=(strides, strides),
+        padding=(explicit_time_padding, explicit_spatial_padding),
+        rhs_dilation=(dilation_rate, dilation_rate),
+        dimension_numbers=('NHWC', 'HWIO', 'NHWC'),
+    )
+    values_golden += jnp.reshape(bias, (1,) * (values_golden.ndim - 1) + (-1,))
+    mask_golden = convolution.compute_conv_transpose_mask(
+        x.mask,
+        kernel_size,
+        strides,
+        dilation_rate,
+        time_padding,
+    )
+
+    values_golden = values_golden * mask_golden[:, :, np.newaxis, np.newaxis]
+
+    chex.assert_trees_all_close(y.values, values_golden, rtol=1e-6, atol=1e-6)
+    chex.assert_trees_all_equal(y.mask, mask_golden)
+
+  @override
+  def _check_conv2d_transpose_explicit_spatial_padding_golden(
+      self,
+      l,
+      x,
+      y,
+      spatial_padding: tuple[int, int],
+      time_padding: types.PaddingModeString,
+  ) -> None:
     kernel = flax.core.meta.unbox(l.variables['params']['kernel'])
     bias = flax.core.meta.unbox(l.variables['params']['bias'])
     explicit_time_pad = convolution.transpose_conv_explicit_padding(
@@ -761,23 +528,6 @@ class Conv2DTransposeTest(test_utils.SequenceLayerTest):
         0
     ]
     self.assertFalse(bool(jnp.array_equal(u_init, u_step)))
-
-  def test_conv2d_transpose_groups_invalid(self):
-    key = jax.random.PRNGKey(1234)
-    l = convolution.Conv2DTranspose.Config(
-        filters=2,
-        kernel_size=(3, 2),
-        groups=2,
-        name='transpose_conv2d',
-    ).make()
-
-    # 3 channels is not divisible into 2 groups.
-    batch_size, time, space, channels = 2, 20, 10, 3
-    x = test_utils.random_sequence(
-        batch_size, time, space, channels, dtype=jnp.float32
-    )
-    with self.assertRaises(ValueError):
-      self.init_and_bind_layer(key, l, x)
 
 
 if __name__ == '__main__':

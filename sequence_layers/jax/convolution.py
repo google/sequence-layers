@@ -17,7 +17,7 @@ import abc
 import dataclasses
 import fractions
 import typing
-from typing import Callable, Protocol, Sequence as TypingSequence
+from typing import Callable, Protocol, Sequence as TypingSequence, override
 
 import flax.linen as nn
 import jax
@@ -29,6 +29,7 @@ from sequence_layers.jax import typing as jt
 from sequence_layers.jax import utils
 from sequence_layers.jax._src import dataclass_repr
 from sequence_layers.jax._src import types
+from sequence_layers.specs._src import convolution as spec
 
 __all__ = (
     # go/keep-sorted start
@@ -208,7 +209,8 @@ def compute_conv_mask(
       # mask[:, past_pad + i * stride] for each output frame i. Compute it with
       # a strided slice instead of a convolution, which avoids lowering to a
       # (depthwise) convolution on backends such as TFLite.
-      return mask[:, past_pad : mask.shape[1] - future_pad : stride]
+      stop = max(0, mask.shape[1] - future_pad)
+      return mask[:, past_pad:stop:stride]
     else:
       assert padding in (
           types.PaddingMode.VALID.value,
@@ -687,7 +689,7 @@ class BaseConv(types.SequenceLayer, metaclass=abc.ABCMeta):
   def get_initial_state(
       self,
       batch_size: int,
-      input_spec: types.ShapeDType,
+      input_spec: types.ChannelSpec,
       *,
       training: bool,
       constants: types.Constants | None = None,
@@ -865,11 +867,11 @@ def _apply_kernel_weight_constraints(
   return kernel
 
 
-class Conv1D(BaseConv):
+class Conv1D(BaseConv, spec.Conv1D[types.Sequence, types.ShapeDType]):
   """A 1D strided or dilated convolution layer."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.Conv1D.Config):
     """Config for Conv1D."""
 
     filters: int
@@ -907,6 +909,7 @@ class Conv1D(BaseConv):
       _validate_positive_tuple((self.strides,), 'strides')
       _validate_positive_tuple((self.dilation_rate,), 'dilation_rate')
 
+    @override
     def make(self) -> 'Conv1D':
       return Conv1D(self, name=self.name)
 
@@ -917,34 +920,42 @@ class Conv1D(BaseConv):
       self.kernel_constraint = self.config.kernel_constraint.make()
 
   @property
+  @override
   def _kernel_size(self) -> tuple[int, ...]:
     return (self.config.kernel_size,)
 
   @property
+  @override
   def _strides(self) -> tuple[int, ...]:
     return (self.config.strides,)
 
   @property
+  @override
   def _dilation_rate(self) -> tuple[int, ...]:
     return (self.config.dilation_rate,)
 
   @property
+  @override
   def _paddings(self) -> tuple[types.PaddingModeString | tuple[int, int], ...]:
     return (self.config.padding,)
 
   @property
+  @override
   def _use_bias(self) -> bool:
     return self.config.use_bias
 
   @property
+  @override
   def _activation(self) -> Callable[[jax.Array], jax.Array] | None:
     return self.config.activation
 
   @property
+  @override
   def _array_factory(self) -> ConvArrayConstraintFactory | None:
     return None
 
   @nn.nowrap
+  @override
   def get_output_shape(
       self,
       input_shape: types.ShapeLike,
@@ -965,6 +976,7 @@ class Conv1D(BaseConv):
     return (self.config.filters,)
 
   @nn.nowrap
+  @override
   def get_output_dtype(
       self,
       input_dtype: types.DType,
@@ -978,6 +990,7 @@ class Conv1D(BaseConv):
     )
 
   @nn.compact
+  @override
   def _layer(
       self,
       x: jt.Float[jt.ArrayT, 'B T D'],
@@ -1051,11 +1064,13 @@ class Conv1D(BaseConv):
     return y
 
 
-class DepthwiseConv1D(BaseConv):
+class DepthwiseConv1D(
+    BaseConv, spec.DepthwiseConv1D[types.Sequence, types.ShapeDType]
+):
   """A 1D depthwise strided or dilated convolution layer."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.DepthwiseConv1D.Config):
     """Config for DepthwiseConv1D."""
 
     kernel_size: int
@@ -1093,6 +1108,7 @@ class DepthwiseConv1D(BaseConv):
       _validate_positive_tuple((self.depth_multiplier,), 'depth_multiplier')
       _validate_positive_tuple((self.dilation_rate,), 'dilation_rate')
 
+    @override
     def make(self) -> 'DepthwiseConv1D':
       return DepthwiseConv1D(self, name=self.name)
 
@@ -1103,34 +1119,42 @@ class DepthwiseConv1D(BaseConv):
       self.kernel_constraint = self.config.kernel_constraint.make()
 
   @property
+  @override
   def _kernel_size(self) -> tuple[int, ...]:
     return (self.config.kernel_size,)
 
   @property
+  @override
   def _strides(self) -> tuple[int, ...]:
     return (self.config.strides,)
 
   @property
+  @override
   def _dilation_rate(self) -> tuple[int, ...]:
     return (self.config.dilation_rate,)
 
   @property
+  @override
   def _paddings(self) -> tuple[types.PaddingModeString | tuple[int, int], ...]:
     return (self.config.padding,)
 
   @property
+  @override
   def _use_bias(self) -> bool:
     return self.config.use_bias
 
   @property
+  @override
   def _activation(self) -> Callable[[jax.Array], jax.Array] | None:
     return self.config.activation
 
   @property
+  @override
   def _array_factory(self) -> ConvArrayConstraintFactory | None:
     return self.config.array_factory
 
   @nn.nowrap
+  @override
   def get_output_shape(
       self,
       input_shape: types.ShapeLike,
@@ -1146,6 +1170,7 @@ class DepthwiseConv1D(BaseConv):
     return (input_shape[0] * self.config.depth_multiplier,)
 
   @nn.nowrap
+  @override
   def get_output_dtype(
       self,
       input_dtype: types.DType,
@@ -1159,6 +1184,7 @@ class DepthwiseConv1D(BaseConv):
     )
 
   @nn.compact
+  @override
   def _layer(
       self,
       x: jt.Float[jt.ArrayT, 'B T D'],
@@ -1516,11 +1542,11 @@ class SeparableConv1D(BaseConv):
     return y
 
 
-class Conv2D(BaseConv):
+class Conv2D(BaseConv, spec.Conv2D[types.Sequence, types.ShapeDType]):
   """A 2D strided or dilated convolution layer."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.Conv2D.Config):
     """Config for Conv2D."""
 
     filters: int
@@ -1588,6 +1614,7 @@ class Conv2D(BaseConv):
       _validate_positive_tuple(self.strides, 'strides')
       _validate_positive_tuple(self.dilation_rate, 'dilation_rate')
 
+    @override
     def make(self) -> 'Conv2D':
       return Conv2D(self, name=self.name)
 
@@ -1598,6 +1625,7 @@ class Conv2D(BaseConv):
       self.kernel_constraint = self.config.kernel_constraint.make()
 
   @property
+  @override
   def _kernel_size(self) -> tuple[int, ...]:
     # Config normalizes these for us in __post_init__.
     assert (
@@ -1607,6 +1635,7 @@ class Conv2D(BaseConv):
     return typing.cast(tuple[int, ...], self.config.kernel_size)
 
   @property
+  @override
   def _strides(self) -> tuple[int, ...]:
     # Config normalizes these for us in __post_init__.
     assert (
@@ -1615,6 +1644,7 @@ class Conv2D(BaseConv):
     return typing.cast(tuple[int, ...], self.config.strides)
 
   @property
+  @override
   def _dilation_rate(self) -> tuple[int, ...]:
     # Config normalizes these for us in __post_init__.
     assert (
@@ -1624,22 +1654,27 @@ class Conv2D(BaseConv):
     return typing.cast(tuple[int, ...], self.config.dilation_rate)
 
   @property
+  @override
   def _paddings(self) -> tuple[types.PaddingModeString | tuple[int, int], ...]:
     return (self.config.time_padding, self.config.spatial_padding)
 
   @property
+  @override
   def _use_bias(self) -> bool:
     return self.config.use_bias
 
   @property
+  @override
   def _activation(self) -> Callable[[jax.Array], jax.Array] | None:
     return self.config.activation
 
   @property
+  @override
   def _array_factory(self) -> ConvArrayConstraintFactory | None:
     return self.config.array_factory
 
   @nn.nowrap
+  @override
   def get_output_shape(
       self,
       input_shape: types.ShapeLike,
@@ -1670,6 +1705,7 @@ class Conv2D(BaseConv):
     )
 
   @nn.nowrap
+  @override
   def get_output_dtype(
       self,
       input_dtype: types.DType,
@@ -1683,6 +1719,7 @@ class Conv2D(BaseConv):
     )
 
   @nn.compact
+  @override
   def _layer(
       self,
       x: jt.Float[jt.ArrayT, 'B T H D'],
@@ -1769,10 +1806,10 @@ class Conv2D(BaseConv):
     y = jax.lax.conv_general_dilated(
         x,
         kernel,
-        window_strides=self.config.strides,
+        window_strides=self._strides,
         padding=padding,
         lhs_dilation=(1, 1),
-        rhs_dilation=self.config.dilation_rate,
+        rhs_dilation=self._dilation_rate,
         dimension_numbers=('NHWC', 'HWIO', 'NHWC'),
         feature_group_count=self.config.groups,
         precision=self.config.precision,
@@ -2064,11 +2101,14 @@ class Conv3D(BaseConv):
     return y
 
 
-class Conv1DTranspose(types.SequenceLayer):
+class Conv1DTranspose(
+    types.SequenceLayer,
+    spec.Conv1DTranspose[types.Sequence, types.ShapeDType],
+):
   """A 1D transpose convolution layer."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.Conv1DTranspose.Config):
     """Config for Conv1DTranspose."""
 
     filters: int
@@ -2115,6 +2155,7 @@ class Conv1DTranspose(types.SequenceLayer):
       _validate_positive_tuple((self.strides,), 'strides')
       _validate_positive_tuple((self.dilation_rate,), 'dilation_rate')
 
+    @override
     def make(self) -> 'Conv1DTranspose':
       return Conv1DTranspose(self, name=self.name)
 
@@ -2125,14 +2166,17 @@ class Conv1DTranspose(types.SequenceLayer):
       self.kernel_constraint = self.config.kernel_constraint.make()
 
   @property
+  @override
   def supports_step(self) -> bool:
     return self.config.padding == types.PaddingMode.CAUSAL.value
 
   @property
+  @override
   def output_ratio(self) -> fractions.Fraction:
     return fractions.Fraction(self.config.strides, 1)
 
   @property
+  @override
   def receptive_field_per_step(self) -> dict[int, types.ReceptiveField]:
     return transpose_conv_receptive_field_per_step(
         self.config.kernel_size,
@@ -2142,6 +2186,7 @@ class Conv1DTranspose(types.SequenceLayer):
     )
 
   @nn.nowrap
+  @override
   def get_output_shape(
       self,
       input_shape: types.ShapeLike,
@@ -2163,6 +2208,7 @@ class Conv1DTranspose(types.SequenceLayer):
     return (self.config.filters,)
 
   @nn.nowrap
+  @override
   def get_output_dtype(
       self,
       input_dtype: types.DType,
@@ -2182,6 +2228,7 @@ class Conv1DTranspose(types.SequenceLayer):
     )
     return max(0, effective_kernel_size - self.config.strides)
 
+  @override
   def get_initial_state(
       self,
       batch_size: int,
@@ -2274,6 +2321,7 @@ class Conv1DTranspose(types.SequenceLayer):
 
   @nn.nowrap
   @types.check_layer
+  @override
   def layer(
       self,
       x: types.Sequence,
@@ -2323,6 +2371,7 @@ class Conv1DTranspose(types.SequenceLayer):
 
   @types.check_step
   @nn.nowrap
+  @override
   def step(
       self,
       x: types.Sequence,
@@ -2344,34 +2393,38 @@ class Conv1DTranspose(types.SequenceLayer):
     )
 
     values, bias = self._layer(x.values, explicit_padding, training=training)
-    mask = compute_conv_transpose_mask(
-        x.mask,
-        self.config.kernel_size,
-        self.config.strides,
-        self.config.dilation_rate,
-        self.config.padding,
-    )
-
-    if self._buffer_width:
-      time = x.shape[1]
-
-      # Pad the state to extend it to the length of the layer output.
-      # output_time is at least kernel_size and buffer_width is at most
-      # kernel_size - 1, so output_time - buffer_width is positive.
-      state = jnp.pad(
-          state, [[0, 0], [0, values.shape[1] - self._buffer_width], [0, 0]]
+    if x.shape[1] == 0:
+      values = values[:, :0]
+      mask = jnp.zeros((x.shape[0], 0), dtype=types.MASK_DTYPE)
+    else:
+      mask = compute_conv_transpose_mask(
+          x.mask,
+          self.config.kernel_size,
+          self.config.strides,
+          self.config.dilation_rate,
+          self.config.padding,
       )
 
-      # Overlap-add outputs from previous timesteps into values.
-      values = values + state
+      if self._buffer_width:
+        time = x.shape[1]
 
-      # Stride samples are "ready" for output after one timestep, so the number
-      # of output samples for the block is stride * time.
-      output_samples = self.config.strides * time
+        # Pad the state to extend it to the length of the layer output.
+        # output_time is at least kernel_size and buffer_width is at most
+        # kernel_size - 1, so output_time - buffer_width is positive.
+        state = jnp.pad(
+            state, [[0, 0], [0, values.shape[1] - self._buffer_width], [0, 0]]
+        )
 
-      # We need to store (effective_kernel_size - stride) samples for future
-      # steps, since their value depends on future inputs.
-      values, state = jnp.split(values, [output_samples], axis=1)
+        # Overlap-add outputs from previous timesteps into values.
+        values = values + state
+
+        # Stride samples are "ready" for output after one timestep, so the
+        # number of output samples for the block is stride * time.
+        output_samples = self.config.strides * time
+
+        # We need to store (effective_kernel_size - stride) samples for future
+        # steps, since their value depends on future inputs.
+        values, state = jnp.split(values, [output_samples], axis=1)
 
     if bias is not None:
       values = utils.bias_add(values, bias)
@@ -2383,11 +2436,14 @@ class Conv1DTranspose(types.SequenceLayer):
     return types.Sequence(values, mask), state
 
 
-class Conv2DTranspose(types.SequenceLayer):
+class Conv2DTranspose(
+    types.SequenceLayer,
+    spec.Conv2DTranspose[types.Sequence, types.ShapeDType],
+):
   """A 2D transpose convolution layer."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.Conv2DTranspose.Config):
     """Configuration for Conv2DTranspose."""
 
     filters: int
@@ -2466,6 +2522,7 @@ class Conv2DTranspose(types.SequenceLayer):
       _validate_positive_tuple(self.strides, 'strides')
       _validate_positive_tuple(self.dilation_rate, 'dilation_rate')
 
+    @override
     def make(self) -> 'Conv2DTranspose':
       return Conv2DTranspose(self, name=self.name)
 
@@ -2506,14 +2563,17 @@ class Conv2DTranspose(types.SequenceLayer):
     return (self.config.time_padding, self.config.spatial_padding)
 
   @property
+  @override
   def supports_step(self) -> bool:
     return self.config.time_padding == types.PaddingMode.CAUSAL.value
 
   @property
+  @override
   def output_ratio(self) -> fractions.Fraction:
     return fractions.Fraction(self._strides[0], 1)
 
   @property
+  @override
   def receptive_field_per_step(self) -> dict[int, types.ReceptiveField]:
     return transpose_conv_receptive_field_per_step(
         self._kernel_size[0],
@@ -2523,6 +2583,7 @@ class Conv2DTranspose(types.SequenceLayer):
     )
 
   @nn.nowrap
+  @override
   def get_output_shape(
       self,
       input_shape: types.ShapeLike,
@@ -2553,6 +2614,7 @@ class Conv2DTranspose(types.SequenceLayer):
     )
 
   @nn.nowrap
+  @override
   def get_output_dtype(
       self,
       input_dtype: types.DType,
@@ -2572,6 +2634,7 @@ class Conv2DTranspose(types.SequenceLayer):
     )
     return max(0, effective_kernel_size - self._strides[0])
 
+  @override
   def get_initial_state(
       self,
       batch_size: int,
@@ -2668,6 +2731,7 @@ class Conv2DTranspose(types.SequenceLayer):
 
   @nn.nowrap
   @types.check_layer
+  @override
   def layer(
       self,
       x: types.Sequence,
@@ -2727,6 +2791,7 @@ class Conv2DTranspose(types.SequenceLayer):
 
   @types.check_step
   @nn.nowrap
+  @override
   def step(
       self,
       x: types.Sequence,
@@ -2759,35 +2824,39 @@ class Conv2DTranspose(types.SequenceLayer):
         (explicit_time_padding, explicit_spatial_padding),
         training=training,
     )
-    mask = compute_conv_transpose_mask(
-        x.mask,
-        self._kernel_size[0],
-        self._strides[0],
-        self._dilation_rate[0],
-        self.config.time_padding,
-    )
-
-    if self._buffer_width:
-      time = x.shape[1]
-
-      # Pad the state to extend it to the length of the layer output.
-      # output_time is at least kernel_size and buffer_width is at most
-      # kernel_size - 1, so output_time - buffer_width is positive.
-      state = jnp.pad(
-          state,
-          [[0, 0], [0, values.shape[1] - self._buffer_width], [0, 0], [0, 0]],
+    if x.shape[1] == 0:
+      values = values[:, :0]
+      mask = jnp.zeros((x.shape[0], 0), dtype=types.MASK_DTYPE)
+    else:
+      mask = compute_conv_transpose_mask(
+          x.mask,
+          self._kernel_size[0],
+          self._strides[0],
+          self._dilation_rate[0],
+          self.config.time_padding,
       )
 
-      # Overlap-add outputs from previous timesteps into values.
-      values = values + state
+      if self._buffer_width:
+        time = x.shape[1]
 
-      # Stride samples are "ready" for output after one timestep, so the number
-      # of output samples for the block is stride * time.
-      output_samples = self._strides[0] * time
+        # Pad the state to extend it to the length of the layer output.
+        # output_time is at least kernel_size and buffer_width is at most
+        # kernel_size - 1, so output_time - buffer_width is positive.
+        state = jnp.pad(
+            state,
+            [[0, 0], [0, values.shape[1] - self._buffer_width], [0, 0], [0, 0]],
+        )
 
-      # We need to store (effective_kernel_size - stride) samples for future
-      # steps, since their value depends on future inputs.
-      values, state = jnp.split(values, [output_samples], axis=1)
+        # Overlap-add outputs from previous timesteps into values.
+        values = values + state
+
+        # Stride samples are "ready" for output after one timestep, so the
+        # number of output samples for the block is stride * time.
+        output_samples = self._strides[0] * time
+
+        # We need to store (effective_kernel_size - stride) samples for future
+        # steps, since their value depends on future inputs.
+        values, state = jnp.split(values, [output_samples], axis=1)
 
     if bias is not None:
       values = utils.bias_add(values, bias)

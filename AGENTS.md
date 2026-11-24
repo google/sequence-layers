@@ -148,6 +148,9 @@ scenarios (or a **Full Port** combining them):
         `test_utils.SequenceLayerTest` first (MRO convention). Shared tests
         access the backend package under test via `self.sl` (e.g.,
         `self.sl.<ClassName>`), provided by `SequenceLayerTest`.
+    -   Large modules whose JAX tests are split across files (e.g., 1D/2D
+        convolutions or attention) may mirror that split in
+        `specs/_src/<m>*_behaviors.py`.
 2.  **Backend-native syntax in tests**: In backend test files, use
     backend-specific types (`jnp`, `sl.Sequence`, etc.). Import the backend as
     `sl` (e.g., `import sequence_layers.mlx as sl`).

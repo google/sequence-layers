@@ -21,12 +21,18 @@ from typing import Protocol, runtime_checkable
 # backend and initializers below shadow the modules in their annotations.
 from sequence_layers.specs import backend as backend_spec
 from sequence_layers.specs import initializers as initializers_spec
+from sequence_layers.specs._src import convolution as convolution_spec
 from sequence_layers.specs._src import simple as simple_spec
 from sequence_layers.specs._src import types as types_spec
 
 
 @runtime_checkable
-class ModuleSpec(types_spec.ModuleSpec, simple_spec.ModuleSpec, Protocol):
+class ModuleSpec(
+    types_spec.ModuleSpec,
+    simple_spec.ModuleSpec,
+    convolution_spec.ModuleSpec,
+    Protocol,
+):
   """Protocol for a backend-specific SequenceLayers module (sequence_layers.<backend> as sl)."""
 
   # pylint: disable=missing-function-docstring

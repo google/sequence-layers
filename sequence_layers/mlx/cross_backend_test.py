@@ -261,34 +261,6 @@ class DenseCrossBackendTest(parameterized.TestCase):
     _compare_parametric_float(self, config, (8,))
 
 
-class ConvolutionCrossBackendTest(parameterized.TestCase):
-  """Convolution: JAX vs MLX."""
-
-  def test_conv1d_causal(self):
-    config = sl.Conv1D.Config(filters=8, kernel_size=3, padding='causal')
-    _compare_parametric_float(self, config, (4,))
-
-  def test_conv1d_causal_valid(self):
-    config = sl.Conv1D.Config(filters=8, kernel_size=3, padding='causal_valid')
-    _compare_parametric_float(self, config, (4,))
-
-  def test_depthwise_conv1d(self):
-    config = sl.DepthwiseConv1D.Config(kernel_size=3, padding='causal')
-    _compare_parametric_float(self, config, (4,))
-
-  def test_conv1d_transpose(self):
-    config = sl.Conv1DTranspose.Config(
-        filters=8, kernel_size=3, strides=2, padding='causal'
-    )
-    _compare_parametric_float(self, config, (4,))
-
-  def test_conv1d_with_bias(self):
-    config = sl.Conv1D.Config(
-        filters=8, kernel_size=3, padding='causal', use_bias=True
-    )
-    _compare_parametric_float(self, config, (4,))
-
-
 class NormalizationCrossBackendTest(parameterized.TestCase):
   """Normalization: JAX vs MLX."""
 
@@ -878,24 +850,6 @@ def _compare_step_mode(
     )
 
 
-class StepModeConvolutionTest(parameterized.TestCase):
-  """Step-mode cross-backend: convolution layers."""
-
-  def test_conv1d_causal(self):
-    config = sl.Conv1D.Config(filters=8, kernel_size=3, padding='causal')
-    _compare_step_mode(self, config, (4,))
-
-  def test_depthwise_conv1d_causal(self):
-    config = sl.DepthwiseConv1D.Config(kernel_size=3, padding='causal')
-    _compare_step_mode(self, config, (4,))
-
-  def test_conv1d_transpose_causal(self):
-    config = sl.Conv1DTranspose.Config(
-        filters=8, kernel_size=3, strides=2, padding='causal'
-    )
-    _compare_step_mode(self, config, (4,))
-
-
 class StepModeDenseNormTest(parameterized.TestCase):
   """Step-mode cross-backend: Dense and normalization."""
 
@@ -1461,18 +1415,6 @@ class MaskedInputDenseTest(parameterized.TestCase):
   def test_dense_masked(self):
     config = sl.Dense.Config(features=16)
     _compare_parametric_float_masked(self, config, (8,))
-
-
-class MaskedInputConvTest(parameterized.TestCase):
-  """Cross-backend with partially-masked inputs: Conv1D."""
-
-  def test_conv1d_causal_masked(self):
-    config = sl.Conv1D.Config(filters=8, kernel_size=3, padding='causal')
-    _compare_parametric_float_masked(self, config, (4,))
-
-  def test_depthwise_conv1d_masked(self):
-    config = sl.DepthwiseConv1D.Config(kernel_size=3, padding='causal')
-    _compare_parametric_float_masked(self, config, (4,))
 
 
 class MaskedInputNormTest(parameterized.TestCase):

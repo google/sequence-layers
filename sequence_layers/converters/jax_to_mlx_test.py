@@ -31,9 +31,13 @@ import mlx.nn as mlx_nn
 import mlx.utils
 import numpy as np
 from sequence_layers.converters import jax_to_mlx
+from sequence_layers.jax import convolution as jax_convolution
+from sequence_layers.jax import normalization as jax_normalization
 from sequence_layers.jax import simple as jax_simple
 from sequence_layers.jax._src import types as jax_types
 from sequence_layers.mlx import initializers as mlx_initializers
+from sequence_layers.mlx import test_utils as mlx_test_utils
+from sequence_layers.mlx._src import convolution as mlx_convolution
 from sequence_layers.mlx._src import simple as mlx_simple
 from sequence_layers.mlx._src import types as mlx_types
 
@@ -86,7 +90,7 @@ def _assert_parameters_visible(
 
 # For each simple layer: a JAX config with non-default fields where possible,
 # and the MLX config that convert_config should return, written out by hand.
-_CONVERSION_CASES = {
+_SIMPLE_CONVERSION_CASES = {
     'Abs': (
         jax_simple.Abs.Config(name='abs'),
         mlx_simple.Abs.Config(name='abs'),
@@ -265,11 +269,186 @@ _CONVERSION_CASES = {
     ),
 }
 
+# For each convolution layer: a JAX config with non-default fields (including
+# JAX-only sharding fields that are dropped) and the expected MLX config.
+_CONV_CONVERSION_CASES = {
+    'Conv1D': (
+        jax_convolution.Conv1D.Config(
+            filters=8,
+            kernel_size=5,
+            strides=2,
+            dilation_rate=3,
+            padding='semicausal',
+            groups=2,
+            use_bias=True,
+            activation=jax.nn.swish,
+            compute_dtype=jnp.bfloat16,
+            param_dtype=jnp.float16,
+            kernel_init=nn.initializers.zeros_init(),
+            bias_init=nn.initializers.ones_init(),
+            kernel_sharding=(None, None, 'model'),
+            bias_sharding=('model',),
+            name='c1d',
+        ),
+        mlx_convolution.Conv1D.Config(
+            filters=8,
+            kernel_size=5,
+            strides=2,
+            dilation_rate=3,
+            padding='semicausal',
+            groups=2,
+            use_bias=True,
+            activation=mlx_nn.silu,
+            compute_dtype=mx.bfloat16,
+            param_dtype=mx.float16,
+            kernel_init=mlx_initializers.zeros,
+            bias_init=mlx_initializers.ones,
+            name='c1d',
+        ),
+    ),
+    'Conv1DTranspose': (
+        jax_convolution.Conv1DTranspose.Config(
+            filters=4,
+            kernel_size=3,
+            strides=2,
+            dilation_rate=2,
+            padding='causal',
+            groups=2,
+            use_bias=False,
+            activation=jnp.tanh,
+            compute_dtype=jnp.bfloat16,
+            param_dtype=jnp.float16,
+            kernel_init=nn.initializers.zeros_init(),
+            bias_init=nn.initializers.ones_init(),
+            kernel_sharding=(None, None, 'model'),
+            name='ct1d',
+        ),
+        mlx_convolution.Conv1DTranspose.Config(
+            filters=4,
+            kernel_size=3,
+            strides=2,
+            dilation_rate=2,
+            padding='causal',
+            groups=2,
+            use_bias=False,
+            activation=mx.tanh,
+            compute_dtype=mx.bfloat16,
+            param_dtype=mx.float16,
+            kernel_init=mlx_initializers.zeros,
+            bias_init=mlx_initializers.ones,
+            name='ct1d',
+        ),
+    ),
+    'Conv2D': (
+        jax_convolution.Conv2D.Config(
+            filters=8,
+            kernel_size=(3, 5),
+            strides=(2, 1),
+            dilation_rate=(1, 2),
+            time_padding='causal',
+            spatial_padding=(1, 2),
+            groups=2,
+            use_bias=False,
+            activation=jax.nn.gelu,
+            compute_dtype=jnp.bfloat16,
+            param_dtype=jnp.float16,
+            kernel_init=nn.initializers.zeros_init(),
+            bias_init=nn.initializers.ones_init(),
+            name='c2d',
+        ),
+        mlx_convolution.Conv2D.Config(
+            filters=8,
+            kernel_size=(3, 5),
+            strides=(2, 1),
+            dilation_rate=(1, 2),
+            time_padding='causal',
+            spatial_padding=(1, 2),
+            groups=2,
+            use_bias=False,
+            activation=mlx_nn.gelu_approx,
+            compute_dtype=mx.bfloat16,
+            param_dtype=mx.float16,
+            kernel_init=mlx_initializers.zeros,
+            bias_init=mlx_initializers.ones,
+            name='c2d',
+        ),
+    ),
+    'Conv2DTranspose': (
+        jax_convolution.Conv2DTranspose.Config(
+            filters=6,
+            kernel_size=(3, 2),
+            strides=(2, 3),
+            dilation_rate=(1, 2),
+            time_padding='causal',
+            spatial_padding='valid',
+            groups=2,
+            use_bias=True,
+            activation=jax.nn.elu,
+            compute_dtype=jnp.bfloat16,
+            param_dtype=jnp.float16,
+            kernel_init=nn.initializers.zeros_init(),
+            bias_init=nn.initializers.ones_init(),
+            name='ct2d',
+        ),
+        mlx_convolution.Conv2DTranspose.Config(
+            filters=6,
+            kernel_size=(3, 2),
+            strides=(2, 3),
+            dilation_rate=(1, 2),
+            time_padding='causal',
+            spatial_padding='valid',
+            groups=2,
+            use_bias=True,
+            activation=mlx_nn.elu,
+            compute_dtype=mx.bfloat16,
+            param_dtype=mx.float16,
+            kernel_init=mlx_initializers.zeros,
+            bias_init=mlx_initializers.ones,
+            name='ct2d',
+        ),
+    ),
+    'DepthwiseConv1D': (
+        jax_convolution.DepthwiseConv1D.Config(
+            kernel_size=4,
+            strides=2,
+            depth_multiplier=3,
+            dilation_rate=2,
+            padding='causal_valid',
+            use_bias=False,
+            activation=jax.nn.sigmoid,
+            compute_dtype=jnp.bfloat16,
+            param_dtype=jnp.float16,
+            kernel_init=nn.initializers.zeros_init(),
+            bias_init=nn.initializers.ones_init(),
+            name='dw1d',
+        ),
+        mlx_convolution.DepthwiseConv1D.Config(
+            kernel_size=4,
+            strides=2,
+            depth_multiplier=3,
+            dilation_rate=2,
+            padding='causal_valid',
+            use_bias=False,
+            activation=mx.sigmoid,
+            compute_dtype=mx.bfloat16,
+            param_dtype=mx.float16,
+            kernel_init=mlx_initializers.zeros,
+            bias_init=mlx_initializers.ones,
+            name='dw1d',
+        ),
+    ),
+}
+
+_CONVERSION_CASES = _SIMPLE_CONVERSION_CASES | _CONV_CONVERSION_CASES
+
 
 class ConvertConfigTest(parameterized.TestCase):
 
   def test_cases_cover_every_simple_layer(self):
-    self.assertSameElements(_CONVERSION_CASES, mlx_simple.__all__)
+    self.assertSameElements(_SIMPLE_CONVERSION_CASES, mlx_simple.__all__)
+
+  def test_cases_cover_every_convolution_layer(self):
+    self.assertSameElements(_CONV_CONVERSION_CASES, mlx_convolution.__all__)
 
   @parameterized.named_parameters(
       (name, jax_config, expected)
@@ -350,6 +529,18 @@ class ConvertConfigTest(parameterized.TestCase):
     self.assertIsNone(mlx_config.compute_dtype)
     self.assertIs(type(mlx_config.param_dtype), mx.Dtype)
 
+  @parameterized.named_parameters(
+      (name, jax_config)
+      for name, (jax_config, _) in sorted(_CONV_CONVERSION_CASES.items())
+  )
+  def test_converted_conv_dtypes_are_mlx_dtypes(self, jax_config):
+    mlx_config = jax_to_mlx.convert_config(jax_config)
+    self.assertIs(type(mlx_config.param_dtype), mx.Dtype)
+    if jax_config.compute_dtype is None:
+      self.assertIsNone(mlx_config.compute_dtype)
+    else:
+      self.assertIs(type(mlx_config.compute_dtype), mx.Dtype)
+
   def test_mlx_config_is_returned_unchanged(self):
     mlx_config = mlx_simple.Scale.Config(scale=2.0)
     self.assertIs(jax_to_mlx.convert_config(mlx_config), mlx_config)
@@ -384,6 +575,47 @@ class ConvertConfigTest(parameterized.TestCase):
     # Affine is JAX-only.
     with self.assertRaisesRegex(ValueError, 'No MLX config converter'):
       jax_to_mlx.convert_config(jax_simple.Affine.Config())
+
+  def test_unsupported_conv_options_raise(self):
+    with self.assertRaisesRegex(ValueError, 'use_weight_norm=True'):
+      jax_to_mlx.convert_config(
+          jax_convolution.Conv1D.Config(
+              filters=4, kernel_size=3, use_weight_norm=True
+          )
+      )
+    constraint = jax_normalization.L2WeightNormalization.Config()
+    with self.assertRaisesRegex(ValueError, 'kernel_constraint'):
+      jax_to_mlx.convert_config(
+          jax_convolution.Conv1D.Config(
+              filters=4, kernel_size=3, kernel_constraint=constraint
+          )
+      )
+
+  @parameterized.named_parameters(
+      ('conv1d', jax_convolution.Conv1D.Config(filters=4, kernel_size=3)),
+      (
+          'depthwise_conv1d',
+          jax_convolution.DepthwiseConv1D.Config(kernel_size=3),
+      ),
+      (
+          'conv1d_transpose',
+          jax_convolution.Conv1DTranspose.Config(filters=4, kernel_size=3),
+      ),
+      ('conv2d', jax_convolution.Conv2D.Config(filters=4, kernel_size=3)),
+      (
+          'conv2d_transpose',
+          jax_convolution.Conv2DTranspose.Config(filters=4, kernel_size=3),
+      ),
+  )
+  def test_conv_precision_raises(self, jax_config):
+    # MLX has no matmul precision setting, so a non-default JAX precision has
+    # no MLX equivalent. The default, precision=None, converts.
+    self.assertIsNone(jax_config.precision)
+    jax_to_mlx.convert_config(jax_config)
+    with self.assertRaisesRegex(ValueError, r"precision='highest'"):
+      jax_to_mlx.convert_config(
+          dataclasses.replace(jax_config, precision='highest')
+      )
 
   def test_registered_config_converter_is_used(self):
     class FakeJaxConfig:
@@ -833,9 +1065,155 @@ class LoadLinenParamsTest(parameterized.TestCase):
         [('embedding',)],
     )
 
+  def test_conv1d_kernel_and_bias_are_loaded(self):
+    jax_config = jax_convolution.Conv1D.Config(filters=4, kernel_size=3)
+    # JAX shape: (kernel_size=3, in_features=2, filters=4)
+    kernel = np.arange(24, dtype=np.float32).reshape(3, 2, 4)
+    bias = np.array([1.0, -2.0, 3.0, -4.0], dtype=np.float32)
+    for config in (jax_config, jax_to_mlx.convert_config(jax_config)):
+      mlx_layer = jax_to_mlx.convert_config(config).make()
+      jax_to_mlx.load_linen_params(
+          mlx_layer, {'kernel': kernel, 'bias': bias}, config
+      )
+      # MLX shape: (filters=4, kernel_size=3, in_features=2)
+      np.testing.assert_array_equal(
+          np.array(mlx_layer.kernel), np.transpose(kernel, (2, 0, 1))
+      )
+      np.testing.assert_array_equal(np.array(mlx_layer.bias), bias)
+
+  def test_conv2d_transpose_flips_spatial_axes_and_transposes(self):
+    jax_config = jax_convolution.Conv2DTranspose.Config(
+        filters=4, kernel_size=(2, 3), groups=2, use_bias=False
+    )
+    # JAX shape: (kt=2, kh=3, in_per_group=2, filters=4)
+    kernel = np.arange(48, dtype=np.float32).reshape(2, 3, 2, 4)
+    mlx_layer = jax_to_mlx.convert_config(jax_config).make()
+    jax_to_mlx.load_linen_params(mlx_layer, {'kernel': kernel}, jax_config)
+    expected = np.transpose(np.flip(kernel, axis=(0, 1)), (3, 0, 1, 2))
+    np.testing.assert_array_equal(np.array(mlx_layer.kernel), expected)
+    self.assertNotIn('bias', mlx_layer)
+
+  def test_conv1d_from_flax_partitioned_params(self):
+    jax_config = jax_convolution.Conv1D.Config(
+        filters=4,
+        kernel_size=3,
+        kernel_sharding=(None, None, 'model'),
+        bias_sharding=('model',),
+    )
+    x = _jax_sequence(np.zeros((1, 5, 2), np.float32), np.ones((1, 5), bool))
+    _, variables = self._init_jax(jax_config, x)
+    params = variables['params']
+    self.assertIsInstance(params['kernel'], flax.core.meta.AxisMetadata)
+    self.assertIsInstance(params['bias'], flax.core.meta.AxisMetadata)
+    mlx_layer = jax_to_mlx.convert_config(jax_config).make()
+    jax_to_mlx.load_linen_params(
+        mlx_layer,
+        params,
+        jax_config,
+        input_spec=mlx_types.ShapeDType((2,), mx.float32),
+    )
+    np.testing.assert_array_equal(
+        np.array(mlx_layer.kernel),
+        np.transpose(np.asarray(nn.unbox(params['kernel'])), (2, 0, 1)),
+    )
+    np.testing.assert_array_equal(
+        np.array(mlx_layer.bias), np.asarray(nn.unbox(params['bias']))
+    )
+
+  def test_conv_validation_errors_raise(self):
+    jax_config = jax_convolution.Conv1D.Config(filters=4, kernel_size=3)
+    mlx_layer = jax_to_mlx.convert_config(jax_config).make()
+    with self.assertRaisesRegex(ValueError, "parameter 'kernel'"):
+      jax_to_mlx.load_linen_params(mlx_layer, {}, jax_config)
+    with self.assertRaisesRegex(ValueError, 'spatial dimensions'):
+      jax_to_mlx.load_linen_params(
+          mlx_layer, {'kernel': np.zeros((5, 2, 4), np.float32)}, jax_config
+      )
+    with self.assertRaisesRegex(ValueError, '4 output filters'):
+      jax_to_mlx.load_linen_params(
+          mlx_layer, {'kernel': np.zeros((3, 2, 6), np.float32)}, jax_config
+      )
+    with self.assertRaisesRegex(ValueError, 'positive input channels'):
+      jax_to_mlx.load_linen_params(
+          mlx_layer, {'kernel': np.zeros((3, 0, 4), np.float32)}, jax_config
+      )
+    with self.assertRaisesRegex(ValueError, "parameter 'bias'"):
+      jax_to_mlx.load_linen_params(
+          mlx_layer, {'kernel': np.zeros((3, 2, 4), np.float32)}, jax_config
+      )
+    with self.assertRaisesRegex(
+        ValueError, r"parameter 'bias' of shape \(4,\)"
+    ):
+      jax_to_mlx.load_linen_params(
+          mlx_layer,
+          {
+              'kernel': np.zeros((3, 2, 4), np.float32),
+              'bias': np.zeros((2,), np.float32),
+          },
+          jax_config,
+      )
+    no_bias_config = jax_convolution.Conv1D.Config(
+        filters=4, kernel_size=3, use_bias=False
+    )
+    with self.assertRaisesRegex(
+        ValueError, r"Unexpected convolution parameters \['bias'\]"
+    ):
+      jax_to_mlx.load_linen_params(
+          jax_to_mlx.convert_config(no_bias_config).make(),
+          {
+              'kernel': np.zeros((3, 2, 4), np.float32),
+              'bias': np.zeros((4,), np.float32),
+          },
+          no_bias_config,
+      )
+    dw_config = jax_convolution.DepthwiseConv1D.Config(
+        kernel_size=3, depth_multiplier=2
+    )
+    dw_layer = jax_to_mlx.convert_config(dw_config).make()
+    # Invalid depthwise kernel shapes: in_per_group != 1, non-positive
+    # output channels, and output channels not divisible by depth_multiplier.
+    for bad_shape in ((3, 2, 4), (3, 1, 0), (3, 1, 3)):
+      with self.subTest(depthwise_kernel_shape=bad_shape):
+        with self.assertRaisesRegex(
+            ValueError, r"depthwise convolution parameter 'kernel'"
+        ):
+          jax_to_mlx.load_linen_params(
+              dw_layer,
+              {'kernel': np.zeros(bad_shape, np.float32)},
+              dw_config,
+          )
+
+  def test_conv_unsupported_options_and_params_raise(self):
+    jax_config = jax_convolution.Conv1D.Config(filters=4, kernel_size=3)
+    mlx_layer = jax_to_mlx.convert_config(jax_config).make()
+    params = {
+        'kernel': np.zeros((3, 2, 4), np.float32),
+        'bias': np.zeros((4,), np.float32),
+    }
+    weight_norm_config = jax_convolution.Conv1D.Config(
+        filters=4, kernel_size=3, use_weight_norm=True
+    )
+    with self.assertRaisesRegex(NotImplementedError, 'use_weight_norm=True'):
+      jax_to_mlx.load_linen_params(mlx_layer, params, weight_norm_config)
+    constraint_config = jax_convolution.Conv1D.Config(
+        filters=4,
+        kernel_size=3,
+        kernel_constraint=jax_normalization.L2WeightNormalization.Config(),
+    )
+    with self.assertRaisesRegex(NotImplementedError, 'kernel_constraint'):
+      jax_to_mlx.load_linen_params(mlx_layer, params, constraint_config)
+    with self.assertRaisesRegex(
+        ValueError, r"Unexpected convolution parameters \['scale'\]"
+    ):
+      jax_to_mlx.load_linen_params(
+          mlx_layer,
+          {**params, 'scale': np.ones((4,), np.float32)},
+          jax_config,
+      )
+
   @parameterized.named_parameters(
       (name, jax_config)
-      for name, (jax_config, _) in sorted(_CONVERSION_CASES.items())
+      for name, (jax_config, _) in sorted(_SIMPLE_CONVERSION_CASES.items())
       if name != 'Embedding'
   )
   def test_parameterless_layers_load_empty_params(self, jax_config):
@@ -1017,6 +1395,7 @@ class CrossBackendEquivalenceTest(parameterized.TestCase):
       mask: np.ndarray,
       *,
       input_spec=None,
+      check_step: bool = False,
   ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Returns (jax_values, jax_mask, mlx_values, mlx_mask), invalid zeroed."""
     jax_x = _jax_sequence(values, mask)
@@ -1038,6 +1417,22 @@ class CrossBackendEquivalenceTest(parameterized.TestCase):
     _assert_parameters_visible(mlx_layer, variables.get('params', {}))
     mlx_x = mlx_types.Sequence(mx.array(values), mx.array(mask))
     mlx_y = mlx_layer.layer(mlx_x, training=False).mask_invalid()
+    if check_step and mlx_layer.supports_step:
+      x_padded = mlx_x.pad_time(0, mlx_layer.input_latency, valid=False)
+      mlx_y_step, _ = mlx_test_utils._step_by_step(  # pylint: disable=protected-access
+          mlx_layer, x_padded, block_size=mlx_layer.block_size
+      )
+      mlx_y_step = mlx_y_step[:, mlx_layer.output_latency :].mask_invalid()
+      t_len = mlx_y.shape[1]
+      np.testing.assert_array_equal(
+          np.array(mlx_y_step.mask[:, :t_len]), np.array(mlx_y.mask)
+      )
+      np.testing.assert_allclose(
+          np.array(mlx_y_step.values[:, :t_len].astype(mx.float32)),
+          np.array(mlx_y.values.astype(mx.float32)),
+          rtol=1e-5,
+          atol=1e-5,
+      )
     return (
         np.asarray(jax_y.values.astype(jnp.float32)),
         np.asarray(jax_y.mask),
@@ -1045,12 +1440,14 @@ class CrossBackendEquivalenceTest(parameterized.TestCase):
         np.array(mlx_y.mask),
     )
 
-  def _assert_equivalent(self, jax_config, values, mask, **kwargs):
+  def _assert_equivalent(
+      self, jax_config, values, mask, *, rtol=1e-5, atol=1e-6, **kwargs
+  ):
     jax_values, jax_mask, mlx_values, mlx_mask = self._run(
         jax_config, values, mask, **kwargs
     )
     np.testing.assert_array_equal(mlx_mask, jax_mask)
-    np.testing.assert_allclose(mlx_values, jax_values, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(mlx_values, jax_values, rtol=rtol, atol=atol)
     return mlx_values
 
   def _float_input(self, shape=(2, 5, 4)) -> tuple[np.ndarray, np.ndarray]:
@@ -1484,6 +1881,385 @@ class CrossBackendEquivalenceTest(parameterized.TestCase):
         np.where(mask[..., None], expected, 0.0),
         rtol=1e-5,
         atol=1e-6,
+    )
+
+  @parameterized.named_parameters(
+      (
+          'conv1d_causal_stride2_groups2',
+          jax_convolution.Conv1D.Config(
+              filters=6,
+              kernel_size=3,
+              strides=2,
+              padding='causal',
+              groups=2,
+              bias_init=nn.initializers.normal(0.1),
+              activation=jax.nn.swish,
+          ),
+      ),
+      (
+          'conv1d_causal_valid',
+          jax_convolution.Conv1D.Config(
+              filters=4,
+              kernel_size=3,
+              padding='causal_valid',
+              bias_init=nn.initializers.normal(0.1),
+          ),
+      ),
+      (
+          'conv1d_valid_dilated',
+          jax_convolution.Conv1D.Config(
+              filters=4,
+              kernel_size=3,
+              dilation_rate=2,
+              padding='valid',
+              use_bias=False,
+          ),
+      ),
+      (
+          'conv1d_same',
+          jax_convolution.Conv1D.Config(
+              filters=4,
+              kernel_size=4,
+              strides=2,
+              padding='same',
+              bias_init=nn.initializers.normal(0.1),
+          ),
+      ),
+      (
+          'conv1d_reverse_causal',
+          jax_convolution.Conv1D.Config(
+              filters=4,
+              kernel_size=3,
+              strides=2,
+              padding='reverse_causal',
+              bias_init=nn.initializers.normal(0.1),
+          ),
+      ),
+      (
+          'conv1d_semicausal',
+          jax_convolution.Conv1D.Config(
+              filters=4,
+              kernel_size=3,
+              strides=2,
+              padding='semicausal',
+              bias_init=nn.initializers.normal(0.1),
+          ),
+      ),
+      (
+          'conv1d_semicausal_full',
+          jax_convolution.Conv1D.Config(
+              filters=4,
+              kernel_size=3,
+              strides=2,
+              padding='semicausal_full',
+              bias_init=nn.initializers.normal(0.1),
+          ),
+      ),
+      (
+          'depthwise_conv1d',
+          jax_convolution.DepthwiseConv1D.Config(
+              kernel_size=3,
+              strides=2,
+              depth_multiplier=2,
+              dilation_rate=2,
+              padding='causal',
+              bias_init=nn.initializers.normal(0.1),
+              activation=jax.nn.relu,
+          ),
+      ),
+      (
+          'conv1d_transpose_causal_groups2',
+          jax_convolution.Conv1DTranspose.Config(
+              filters=6,
+              kernel_size=3,
+              strides=2,
+              padding='causal',
+              groups=2,
+              bias_init=nn.initializers.normal(0.1),
+              activation=jnp.tanh,
+          ),
+      ),
+      (
+          'conv1d_transpose_causal_dilated',
+          jax_convolution.Conv1DTranspose.Config(
+              filters=4,
+              kernel_size=3,
+              strides=2,
+              dilation_rate=2,
+              padding='causal',
+              bias_init=nn.initializers.normal(0.1),
+          ),
+      ),
+      (
+          'conv1d_transpose_same_dilated',
+          jax_convolution.Conv1DTranspose.Config(
+              filters=4,
+              kernel_size=3,
+              strides=2,
+              dilation_rate=2,
+              padding='same',
+              use_bias=False,
+          ),
+      ),
+      (
+          'conv1d_transpose_semicausal_full',
+          jax_convolution.Conv1DTranspose.Config(
+              filters=4,
+              kernel_size=4,
+              strides=2,
+              padding='semicausal_full',
+              bias_init=nn.initializers.normal(0.1),
+          ),
+      ),
+      (
+          'conv1d_transpose_valid',
+          jax_convolution.Conv1DTranspose.Config(
+              filters=4,
+              kernel_size=4,
+              strides=2,
+              padding='valid',
+              bias_init=nn.initializers.normal(0.1),
+          ),
+      ),
+  )
+  def test_convolution_1d(self, jax_config):
+    values, mask = self._float_input(shape=(2, 8, 4))
+    self._assert_equivalent(
+        jax_config, values, mask, check_step=True, rtol=1e-5, atol=1e-5
+    )
+
+  @parameterized.named_parameters(
+      (
+          'conv1d_causal',
+          jax_convolution.Conv1D.Config(
+              filters=6,
+              kernel_size=3,
+              padding='causal',
+              bias_init=nn.initializers.normal(0.1),
+          ),
+      ),
+      (
+          'conv1d_causal_valid',
+          jax_convolution.Conv1D.Config(
+              filters=6,
+              kernel_size=3,
+              padding='causal_valid',
+              bias_init=nn.initializers.normal(0.1),
+          ),
+      ),
+      (
+          'depthwise_conv1d_causal',
+          jax_convolution.DepthwiseConv1D.Config(
+              kernel_size=3,
+              depth_multiplier=2,
+              padding='causal',
+              bias_init=nn.initializers.normal(0.1),
+          ),
+      ),
+      (
+          'conv1d_transpose_causal',
+          jax_convolution.Conv1DTranspose.Config(
+              filters=6,
+              kernel_size=3,
+              strides=2,
+              padding='causal',
+              bias_init=nn.initializers.normal(0.1),
+          ),
+      ),
+  )
+  def test_convolution_sparse_mask(self, jax_config):
+    values = np.random.default_rng(7).normal(size=(2, 8, 4)).astype(np.float32)
+    # Interior False timesteps precede valid True timesteps within the causal
+    # receptive field, testing invalid-input zeroing and mask propagation.
+    mask = np.array([
+        [True, False, True, True, False, True, True, False],
+        [False, True, True, False, True, False, True, True],
+    ])
+    self._assert_equivalent(
+        jax_config, values, mask, check_step=True, rtol=1e-5, atol=1e-5
+    )
+
+  @parameterized.named_parameters(
+      (
+          'conv2d_causal_groups2',
+          jax_convolution.Conv2D.Config(
+              filters=6,
+              kernel_size=(3, 3),
+              strides=(2, 1),
+              dilation_rate=(1, 2),
+              time_padding='causal',
+              spatial_padding='same',
+              groups=2,
+              bias_init=nn.initializers.normal(0.1),
+              activation=jax.nn.gelu,
+          ),
+      ),
+      (
+          'conv2d_explicit_spatial_padding',
+          jax_convolution.Conv2D.Config(
+              filters=4,
+              kernel_size=(2, 3),
+              strides=(1, 2),
+              time_padding='valid',
+              spatial_padding=(1, 2),
+              use_bias=False,
+          ),
+      ),
+      (
+          'conv2d_transpose_causal_groups2',
+          jax_convolution.Conv2DTranspose.Config(
+              filters=6,
+              kernel_size=(3, 2),
+              strides=(2, 2),
+              time_padding='causal',
+              spatial_padding='same',
+              groups=2,
+              bias_init=nn.initializers.normal(0.1),
+          ),
+      ),
+      (
+          'conv2d_semicausal_full',
+          jax_convolution.Conv2D.Config(
+              filters=4,
+              kernel_size=(3, 2),
+              strides=(2, 1),
+              time_padding='semicausal_full',
+              spatial_padding='same',
+              bias_init=nn.initializers.normal(0.1),
+          ),
+      ),
+      (
+          'conv2d_transpose_causal_dilated',
+          jax_convolution.Conv2DTranspose.Config(
+              filters=4,
+              kernel_size=(3, 2),
+              strides=(2, 2),
+              dilation_rate=(2, 2),
+              time_padding='causal',
+              spatial_padding='same',
+              bias_init=nn.initializers.normal(0.1),
+          ),
+      ),
+      (
+          'conv2d_transpose_explicit_spatial_padding',
+          jax_convolution.Conv2DTranspose.Config(
+              filters=4,
+              kernel_size=(2, 3),
+              strides=(2, 2),
+              time_padding='causal',
+              spatial_padding=(1, 2),
+              bias_init=nn.initializers.normal(0.1),
+          ),
+      ),
+      (
+          'conv2d_transpose_valid',
+          jax_convolution.Conv2DTranspose.Config(
+              filters=4,
+              kernel_size=(2, 3),
+              strides=(2, 1),
+              time_padding='valid',
+              spatial_padding='valid',
+              use_bias=False,
+          ),
+      ),
+  )
+  def test_convolution_2d(self, jax_config):
+    values, mask = self._float_input(shape=(2, 6, 5, 4))
+    self._assert_equivalent(
+        jax_config, values, mask, check_step=True, rtol=1e-5, atol=1e-5
+    )
+
+  def test_conv1d_oracle(self):
+    # Independent NumPy sliding-window oracle for causal dilated Conv1D.
+    jax_config = jax_convolution.Conv1D.Config(
+        filters=3,
+        kernel_size=2,
+        strides=1,
+        dilation_rate=2,
+        padding='causal',
+        bias_init=nn.initializers.normal(0.2),
+    )
+    values, mask = self._float_input(shape=(2, 5, 4))
+    mlx_values = self._assert_equivalent(
+        jax_config, values, mask, check_step=True, rtol=1e-5, atol=1e-5
+    )
+
+    jax_x = _jax_sequence(values, mask)
+    variables = jax_config.make().init(
+        jax.random.PRNGKey(0), jax_x, training=False
+    )
+    kernel = np.asarray(nn.unbox(variables['params']['kernel']), np.float64)
+    bias = np.asarray(nn.unbox(variables['params']['bias']), np.float64)
+
+    # Zero invalid input positions and prepend (ek - 1) = 2 causal zeros.
+    masked_in = np.where(mask[..., None], values.astype(np.float64), 0.0)
+    padded_in = np.pad(masked_in, ((0, 0), (2, 0), (0, 0)))
+    expected = np.zeros((2, 5, 3), dtype=np.float64)
+    for t in range(5):
+      expected[:, t, :] = (
+          padded_in[:, t, :] @ kernel[0]
+          + padded_in[:, t + 2, :] @ kernel[1]
+          + bias
+      )
+    expected = np.where(mask[..., None], expected, 0.0).astype(np.float32)
+    np.testing.assert_allclose(mlx_values, expected, rtol=1e-5, atol=1e-5)
+
+  def test_conv1d_transpose_oracle(self):
+    # Independent NumPy scatter-add oracle for causal Conv1DTranspose.
+    jax_config = jax_convolution.Conv1DTranspose.Config(
+        filters=3,
+        kernel_size=3,
+        strides=2,
+        padding='causal',
+        bias_init=nn.initializers.normal(0.2),
+    )
+    values, mask = self._float_input(shape=(2, 4, 2))
+    mlx_values = self._assert_equivalent(
+        jax_config, values, mask, check_step=True, rtol=1e-5, atol=1e-5
+    )
+
+    jax_x = _jax_sequence(values, mask)
+    variables = jax_config.make().init(
+        jax.random.PRNGKey(0), jax_x, training=False
+    )
+    kernel = np.asarray(nn.unbox(variables['params']['kernel']), np.float64)
+    bias = np.asarray(nn.unbox(variables['params']['bias']), np.float64)
+
+    # JAX Conv1DTranspose uses lax.conv_general_dilated with lhs_dilation=2
+    # and explicit causal padding=(ek - 1, stride - 1) = (2, 1), which means
+    # input step t scatters kernel[::-1][k] to output step 2 * t + k.
+    masked_in = np.where(mask[..., None], values.astype(np.float64), 0.0)
+    flipped_kernel = kernel[::-1]
+    full_out = np.zeros((2, 4 * 2 + 1, 3), dtype=np.float64)
+    for t in range(4):
+      for k in range(3):
+        full_out[:, 2 * t + k, :] += masked_in[:, t, :] @ flipped_kernel[k]
+    out_mask = np.repeat(mask, 2, axis=1)
+    expected = np.where(
+        out_mask[..., None], full_out[:, :8, :] + bias, 0.0
+    ).astype(np.float32)
+    np.testing.assert_allclose(mlx_values, expected, rtol=1e-5, atol=1e-5)
+
+  def test_conv1d_transpose_without_flip_differs(self):
+    # Negative control: loading the unflipped JAX kernel into MLX
+    # Conv1DTranspose produces the wrong time-reversed impulse response.
+    jax_config = jax_convolution.Conv1DTranspose.Config(
+        filters=2, kernel_size=3, strides=2, padding='causal', use_bias=False
+    )
+    values, mask = self._float_input(shape=(2, 4, 2))
+    jax_x = _jax_sequence(values, mask)
+    jax_layer = jax_config.make()
+    variables = jax_layer.init(jax.random.PRNGKey(0), jax_x, training=False)
+    jax_y = _jax_apply(jax_layer, variables, jax_x).mask_invalid()
+
+    mlx_layer = jax_to_mlx.convert_config(jax_config).make()
+    raw_k = np.asarray(nn.unbox(variables['params']['kernel']))
+    mlx_layer.kernel = mx.array(np.transpose(raw_k, (2, 0, 1)))
+    mlx_y = mlx_layer.layer(
+        mlx_types.Sequence(mx.array(values), mx.array(mask)), training=False
+    ).mask_invalid()
+    self.assertFalse(
+        np.allclose(np.array(mlx_y.values), np.asarray(jax_y.values), atol=1e-3)
     )
 
 

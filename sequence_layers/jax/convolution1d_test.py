@@ -16,6 +16,7 @@
 import dataclasses
 import fractions
 from typing import Any
+from typing import override
 
 from absl.testing import parameterized
 import chex
@@ -32,6 +33,7 @@ from sequence_layers.jax import normalization
 from sequence_layers.jax import test_utils
 from sequence_layers.jax import utils
 from sequence_layers.jax._src import types
+from sequence_layers.specs._src import convolution1d_behaviors as spec
 import tensorflow as tf
 
 
@@ -691,138 +693,64 @@ class LatencyTest(test_utils.SequenceLayerTest):
     self.verify_contract(l, x, training=False, grad_rtol=1e-5, grad_atol=1e-5)
 
 
-class Conv1DTest(test_utils.SequenceLayerTest):
+class Conv1DTest(test_utils.SequenceLayerTest, spec.Conv1DTest):
 
-  @parameterized.product(
-      params=[
-          # 1x1 conv.
-          (1, 1, 1),
-          # even kernel_size with smaller, equal and larger strides.
-          (2, 1, 1),
-          (2, 2, 1),
-          (2, 3, 1),
-          # odd kernel_size with smaller, equal and larger strides.
-          (3, 2, 1),
-          (3, 3, 1),
-          (3, 4, 1),
-          # kernel_size smaller, equal and larger than even dilation_rate.
-          (1, 1, 2),
-          (2, 1, 2),
-          (3, 1, 2),
-          # kernel_size smaller, equal and larger than odd dilation_rate.
-          (1, 1, 3),
-          (2, 1, 3),
-          (3, 1, 3),
-      ],
-      padding=[
-          'same',
-          'valid',
-          'causal_valid',
-          'reverse_causal_valid',
-          'causal',
-          'reverse_causal',
-          'semicausal',
-      ],
-  )
-  def test_conv1d(self, params, padding):
-    key = jax.random.PRNGKey(1234)
-    kernel_size, stride, dilation_rate = params
-    # Initialize the bias randomly so that we can tell it is being applied.
-    l = convolution.Conv1D.Config(
-        filters=2,
-        kernel_size=kernel_size,
-        strides=stride,
-        dilation_rate=dilation_rate,
-        padding=padding,
-        bias_init=nn.initializers.normal(),
-        name='conv1d',
-    ).make()
-    self.assertEqual(l.block_size, stride)
-    self.assertEqual(1 / l.output_ratio, stride)
-    self.assertEqual(l.name, 'conv1d')
-    self.assertEqual(
-        l.supports_step,
-        padding
-        in (
-            'causal_valid',
-            'reverse_causal_valid',
-            'causal',
-            'reverse_causal',
-            'semicausal',
-        ),
-    )
-
-    effective_kernel_size = utils.convolution_effective_kernel_size(
-        kernel_size, dilation_rate
-    )
-    expected_input_latency = (
-        effective_kernel_size - 1
-        if padding in ('reverse_causal_valid', 'reverse_causal')
-        else 0
-    )
-    self.assertEqual(
-        l.input_latency,
-        expected_input_latency,
-    )
-    self.assertEqual(l.output_latency, expected_input_latency // stride)
-
-    batch_size, channels = 2, 3
-
-    x = test_utils.random_sequence(batch_size, 1, channels)
-    l = self.init_and_bind_layer(key, l, x)
+  @override
+  def _check_conv1d_variables(
+      self, l, kernel_size: int, channels: int, filters: int
+  ) -> None:
     variables = flax.core.meta.unbox(l.variables)
     chex.assert_trees_all_equal_shapes_and_dtypes(
         variables,
         {
             'params': {
-                'kernel': jnp.zeros((kernel_size, channels, l.config.filters)),
-                'bias': jnp.zeros((l.config.filters)),
+                'kernel': jnp.zeros((kernel_size, channels, filters)),
+                'bias': jnp.zeros((filters,)),
             }
         },
     )
 
-    output_spec = l.get_output_spec(x.channel_spec)
-    self.assertEqual(output_spec.dtype, jnp.float32)
-    self.assertEqual(output_spec.shape, (l.config.filters,))
+  @override
+  def _check_conv1d_golden(
+      self,
+      l,
+      x,
+      y,
+      kernel_size: int,
+      stride: int,
+      dilation_rate: int,
+      padding: types.PaddingModeString,
+  ) -> None:
+    variables = flax.core.meta.unbox(l.variables)
+    kernel = variables['params']['kernel']
+    bias = variables['params']['bias']
 
-    for time in range(20 * l.block_size - 1, 20 * l.block_size + 2):
-      x = test_utils.random_sequence(batch_size, time, channels)
-      y = self.verify_contract(l, x, training=False)
+    explicit_padding = utils.convolution_explicit_padding(
+        padding, kernel_size, stride, dilation_rate
+    )
 
-      # Correctness test: Compare the layer-wise output to manually executing a
-      # 1D convolution with the same weights and explicit padding of the input.
-      kernel = variables['params']['kernel']
-      bias = variables['params']['bias']
+    values_golden = jax.lax.conv_general_dilated(
+        x.values,
+        kernel,
+        window_strides=[stride],
+        rhs_dilation=[dilation_rate],
+        padding=[explicit_padding],
+        dimension_numbers=('NHC', 'HIO', 'NHC'),
+    )
+    values_golden += jnp.reshape(bias, (1,) * (values_golden.ndim - 1) + (-1,))
+    mask_golden = convolution.compute_conv_mask(
+        x.mask,
+        kernel_size,
+        stride,
+        dilation_rate,
+        padding,
+        is_step=False,
+    )
 
-      explicit_padding = utils.convolution_explicit_padding(
-          padding, kernel_size, stride, dilation_rate
-      )
+    values_golden = values_golden * mask_golden[:, :, np.newaxis]
 
-      values_golden = jax.lax.conv_general_dilated(
-          x.values,
-          kernel,
-          window_strides=[stride],
-          rhs_dilation=[dilation_rate],
-          padding=[explicit_padding],
-          dimension_numbers=('NHC', 'HIO', 'NHC'),
-      )
-      values_golden += jnp.reshape(
-          bias, (1,) * (values_golden.ndim - 1) + (-1,)
-      )
-      mask_golden = convolution.compute_conv_mask(
-          x.mask,
-          kernel_size,
-          stride,
-          dilation_rate,
-          padding,
-          is_step=False,
-      )
-
-      # Apply masking.
-      values_golden = values_golden * mask_golden[:, :, np.newaxis]
-
-      chex.assert_trees_all_close(y.values, values_golden, atol=1e-5)
-      chex.assert_trees_all_equal(y.mask, mask_golden)
+    chex.assert_trees_all_close(y.values, values_golden, atol=1e-5)
+    chex.assert_trees_all_equal(y.mask, mask_golden)
 
   @parameterized.product(
       input_dtype=[jnp.float32, jnp.bfloat16],
@@ -854,7 +782,7 @@ class Conv1DTest(test_utils.SequenceLayerTest):
     )
     l = self.init_and_bind_layer(key, l, x)
     variables = flax.core.meta.unbox(l.variables)
-    expected_variables = {
+    expected_variables: dict[str, dict[str, Any]] = {
         'params': {
             'kernel': jnp.zeros(
                 (kernel_size, channels, l.config.filters), param_dtype
@@ -920,95 +848,11 @@ class Conv1DTest(test_utils.SequenceLayerTest):
     )
     self.verify_contract(l, x, training=False)
 
-  def _assert_masked_sequence_behavior(
-      self,
-      config: types.SequenceLayerConfig,
-      xm: types.Sequence,
-      *,
-      expects_masked: bool,
-  ) -> None:
-    self.assertIs(type(xm), types.MaskedSequence)
-    key = jax.random.PRNGKey(0)
-    xu = xm.unmask()
-    l = self.init_and_bind_layer(key, config.make(), xm)
-    state = l.get_initial_state(xm.shape[0], xm.channel_spec, training=False)
-
-    y_layer = l.layer(xm, training=False)
-    y_step, _ = l.step(xm, state, training=False)
-    y_unmasked_layer = l.layer(xu, training=False)
-    y_unmasked_step, _ = l.step(xu, state, training=False)
-    self.assertIs(type(y_unmasked_layer), types.Sequence)
-    self.assertIs(type(y_unmasked_step), types.Sequence)
-
-    if expects_masked:
-      self.assertIs(type(y_layer), types.MaskedSequence)
-      self.assertIs(type(y_step), types.MaskedSequence)
-      self.verify_masked(y_layer)
-      self.verify_masked(y_step)
-    else:
-      self.assertIs(type(y_layer), types.Sequence)
-      self.assertIs(type(y_step), types.Sequence)
-      self.verify_masked(y_layer.mask_invalid())
-      self.verify_masked(y_step.mask_invalid())
-
-  def test_conv1d_masked_sequence(self):
+  def test_conv1d_masked_sequence_jax_only(self):
     xm = types.Sequence(
         jnp.ones((1, 4, 2), dtype=jnp.float32),
         jnp.array([[True, True, False, False]]),
     ).mask_invalid()
-
-    self._assert_masked_sequence_behavior(
-        convolution.Conv1D.Config(
-            filters=2,
-            kernel_size=1,
-            padding='causal',
-            use_bias=False,
-            activation=None,
-        ),
-        xm,
-        expects_masked=True,
-    )
-    self._assert_masked_sequence_behavior(
-        convolution.Conv1D.Config(
-            filters=2,
-            kernel_size=1,
-            padding='causal',
-            use_bias=True,
-            activation=None,
-        ),
-        xm,
-        expects_masked=False,
-    )
-    self._assert_masked_sequence_behavior(
-        convolution.Conv1D.Config(
-            filters=2,
-            kernel_size=1,
-            padding='causal',
-            use_bias=False,
-            activation=jax.nn.sigmoid,
-        ),
-        xm,
-        expects_masked=False,
-    )
-    # Semicausal kernel_size=2, strides=2 has buffer_width == 0; neither layer
-    # nor step may return MaskedSequence since valid frames bleed into invalid
-    # windows.
-    xm_odd = types.Sequence(
-        jnp.ones((1, 2, 2), dtype=jnp.float32),
-        jnp.array([[True, False]]),
-    ).mask_invalid()
-    self._assert_masked_sequence_behavior(
-        convolution.Conv1D.Config(
-            filters=2,
-            kernel_size=2,
-            strides=2,
-            padding='semicausal',
-            use_bias=False,
-            activation=None,
-        ),
-        xm_odd,
-        expects_masked=False,
-    )
 
     # DepthwiseConv1D and SeparableConv1D: weight_factory alone preserves zero
     # on invalid frames, whereas input_factory or output_factory may not.
@@ -1021,17 +865,21 @@ class Conv1DTest(test_utils.SequenceLayerTest):
     output_only_factory = convolution.ConvArrayConstraintFactory(
         output_factory=MakeableIdentityArrayConstraint()
     )
+    separable_config = lambda **kw: convolution.SeparableConv1D.Config(
+        filters=2, kernel_size=1, padding='causal', use_bias=False, **kw
+    )
+    self._assert_masked_sequence_behavior(
+        separable_config(), xm, expects_masked=True
+    )
+    self._assert_masked_sequence_behavior(
+        separable_config(activation=jax.nn.sigmoid), xm, expects_masked=False
+    )
     for config_fn in (
         lambda **kw: convolution.DepthwiseConv1D.Config(
             kernel_size=1, padding='causal', use_bias=False, **kw
         ),
-        lambda **kw: convolution.SeparableConv1D.Config(
-            filters=2, kernel_size=1, padding='causal', use_bias=False, **kw
-        ),
+        separable_config,
     ):
-      self._assert_masked_sequence_behavior(
-          config_fn(), xm, expects_masked=True
-      )
       self._assert_masked_sequence_behavior(
           config_fn(array_factory=weight_only_factory),
           xm,
@@ -1047,148 +895,81 @@ class Conv1DTest(test_utils.SequenceLayerTest):
           xm,
           expects_masked=False,
       )
-      self._assert_masked_sequence_behavior(
-          config_fn(activation=jax.nn.sigmoid),
-          xm,
-          expects_masked=False,
-      )
 
-  @parameterized.product(
-      params=[
-          # 1x1 conv.
-          (1, 1, 1),
-          # even kernel_size with smaller, equal and larger strides.
-          (2, 1, 1),
-          (2, 2, 1),
-          (2, 3, 1),
-          # odd kernel_size with smaller, equal and larger strides.
-          (3, 2, 1),
-          (3, 3, 1),
-          (3, 4, 1),
-          # kernel_size smaller, equal and larger than even dilation_rate.
-          (1, 1, 2),
-          (2, 1, 2),
-          (3, 1, 2),
-          # kernel_size smaller, equal and larger than odd dilation_rate.
-          (1, 1, 3),
-          (2, 1, 3),
-          (3, 1, 3),
-      ],
-      padding=[
-          'same',
-          'valid',
-          'causal_valid',
-          'reverse_causal_valid',
-          'causal',
-          'reverse_causal',
-          'semicausal',
-      ],
-      array_factory=[
-          IdentityArrayFactory(),
-          convolution.ConvArrayConstraintFactory(),
-      ],
-  )
-  def test_depthwise_conv1d(self, params, padding, array_factory):
-    key = jax.random.PRNGKey(1234)
-    kernel_size, stride, dilation_rate = params
-    # Initialize the bias randomly so that we can tell it is being applied.
-    l = convolution.DepthwiseConv1D.Config(
-        kernel_size=kernel_size,
-        strides=stride,
-        depth_multiplier=2,
-        dilation_rate=dilation_rate,
-        bias_init=nn.initializers.normal(),
-        padding=padding,
-        name='depthwise_conv1d',
-        array_factory=array_factory,
-    ).make()
-    self.assertEqual(l.block_size, stride)
-    self.assertEqual(1 / l.output_ratio, stride)
-    self.assertEqual(l.name, 'depthwise_conv1d')
-    self.assertEqual(
-        l.supports_step,
-        padding
-        in (
-            'causal_valid',
-            'reverse_causal_valid',
-            'causal',
-            'reverse_causal',
-            'semicausal',
-        ),
-    )
 
-    effective_kernel_size = utils.convolution_effective_kernel_size(
-        kernel_size, dilation_rate
-    )
-    expected_input_latency = (
-        effective_kernel_size - 1
-        if padding in ('reverse_causal_valid', 'reverse_causal')
-        else 0
-    )
-    self.assertEqual(
-        l.input_latency,
-        expected_input_latency,
-    )
-    self.assertEqual(l.output_latency, expected_input_latency // stride)
+class DepthwiseConv1DTest(
+    test_utils.SequenceLayerTest, spec.DepthwiseConv1DTest
+):
 
-    batch_size, channels = 2, 3
-    x = test_utils.random_sequence(batch_size, 1, channels)
-    l = self.init_and_bind_layer(key, l, x)
+  @override
+  def _check_depthwise_conv1d_variables(
+      self, l, kernel_size: int, channels: int, depth_multiplier: int
+  ) -> None:
     variables = flax.core.meta.unbox(l.variables)
     chex.assert_trees_all_equal_shapes_and_dtypes(
         variables,
         {
             'params': {
                 'kernel': jnp.zeros(
-                    (kernel_size, 1, channels * l.config.depth_multiplier)
+                    (kernel_size, 1, channels * depth_multiplier)
                 ),
-                'bias': jnp.zeros((channels * l.config.depth_multiplier)),
+                'bias': jnp.zeros((channels * depth_multiplier,)),
             }
         },
     )
 
-    for time in range(20 * l.block_size - 1, 20 * l.block_size + 2):
-      x = test_utils.random_sequence(batch_size, time, channels)
-      self.assertEqual(l.get_output_shape_for_sequence(x), (6,))
-      y = self.verify_contract(
-          l,
-          x,
-          training=False,
-          grad_rtol=1e-5,
-          grad_atol=1e-5,
-      )
+  @override
+  def _check_depthwise_conv1d_golden(
+      self,
+      l,
+      x,
+      y,
+      kernel_size: int,
+      stride: int,
+      dilation_rate: int,
+      padding: types.PaddingModeString,
+      channels: int,
+  ) -> None:
+    variables = flax.core.meta.unbox(l.variables)
+    kernel = variables['params']['kernel']
+    bias = variables['params']['bias']
 
-      # Correctness test: Compare the layer-wise output to manually executing a
-      # depthwise 1D convolution with the same weights and explicit padding of
-      # the input.
-      kernel = variables['params']['kernel']
-      bias = variables['params']['bias']
+    explicit_padding = utils.convolution_explicit_padding(
+        padding, kernel_size, stride, dilation_rate
+    )
 
-      explicit_padding = utils.convolution_explicit_padding(
-          padding, kernel_size, stride, dilation_rate
-      )
+    values_golden = jax.lax.conv_general_dilated(
+        x.values,
+        kernel,
+        window_strides=[stride],
+        rhs_dilation=[dilation_rate],
+        padding=[explicit_padding],
+        dimension_numbers=('NHC', 'HIO', 'NHC'),
+        feature_group_count=channels,
+    )
+    values_golden += jnp.reshape(bias, (1,) * (values_golden.ndim - 1) + (-1,))
+    mask_golden = convolution.compute_conv_mask(
+        x.mask, kernel_size, stride, dilation_rate, padding, is_step=False
+    )
 
-      values_golden = jax.lax.conv_general_dilated(
-          x.values,
-          kernel,
-          window_strides=[stride],
-          rhs_dilation=[dilation_rate],
-          padding=[explicit_padding],
-          dimension_numbers=('NHC', 'HIO', 'NHC'),
-          feature_group_count=channels,
-      )
-      values_golden += jnp.reshape(
-          bias, (1,) * (values_golden.ndim - 1) + (-1,)
-      )
-      mask_golden = convolution.compute_conv_mask(
-          x.mask, kernel_size, stride, dilation_rate, padding, is_step=False
-      )
+    values_golden = values_golden * mask_golden[:, :, np.newaxis]
 
-      # Apply masking.
-      values_golden = values_golden * mask_golden[:, :, np.newaxis]
+    chex.assert_trees_all_close(y.values, values_golden)
+    chex.assert_trees_all_equal(y.mask, mask_golden)
 
-      chex.assert_trees_all_close(y.values, values_golden)
-      chex.assert_trees_all_equal(y.mask, mask_golden)
+  def test_depthwise_conv1d_array_factory(self):
+    key = jax.random.PRNGKey(1234)
+    l = convolution.DepthwiseConv1D.Config(
+        kernel_size=3,
+        strides=2,
+        depth_multiplier=2,
+        padding='causal',
+        name='depthwise_conv1d',
+        array_factory=IdentityArrayFactory(),
+    ).make()
+    x = test_utils.random_sequence(2, 10, 3)
+    l = self.init_and_bind_layer(key, l, x)
+    self.verify_contract(l, x, training=False, grad_rtol=1e-5, grad_atol=1e-5)
 
   @parameterized.product(
       input_dtype=[jnp.float32, jnp.bfloat16],
@@ -1220,7 +1001,7 @@ class Conv1DTest(test_utils.SequenceLayerTest):
     )
     l = self.init_and_bind_layer(key, l, x)
     variables = flax.core.meta.unbox(l.variables)
-    expected_variables = {
+    expected_variables: dict[str, dict[str, Any]] = {
         'params': {
             'kernel': jnp.zeros(
                 (kernel_size, 1, channels * l.config.depth_multiplier),
@@ -1314,7 +1095,7 @@ class Conv1DTest(test_utils.SequenceLayerTest):
     l = self.init_and_bind_layer(key, l, x)
 
     variables = flax.core.meta.unbox(l.variables)
-    expected_variables = {
+    expected_variables: dict[str, dict[str, Any]] = {
         'params': {
             'kernel': jnp.zeros((kernel_size, channels, filters), param_dtype),
         }
@@ -1639,112 +1420,61 @@ class Conv1DTest(test_utils.SequenceLayerTest):
       )
 
 
-class Conv1DTransposeTest(test_utils.SequenceLayerTest):
+class Conv1DTransposeTest(
+    test_utils.SequenceLayerTest, spec.Conv1DTransposeTest
+):
 
-  @parameterized.product(
-      params=[
-          # 1x1 conv.
-          (1, 1, 1),
-          (1, 2, 1),
-          # even kernel_size with smaller, equal and larger strides.
-          (2, 1, 1),
-          (2, 2, 1),
-          (2, 3, 1),
-          # odd kernel_size with smaller, equal and larger strides.
-          (3, 2, 1),
-          (3, 3, 1),
-          (3, 4, 1),
-          # kernel_size smaller, equal and larger than even dilation_rate.
-          # TODO(rryan): Support dilated transpose convolution.
-          # (1, 1, 2),
-          # (2, 1, 2),
-          # (3, 1, 2),
-          # kernel_size smaller, equal and larger than odd dilation_rate.
-          # TODO(rryan): Support dilated transpose convolution.
-          # (1, 1, 3),
-          # (2, 1, 3),
-          # (3, 1, 3),
-      ],
-      padding=['causal', 'valid', 'same'],
-  )
-  def test_conv1d_transpose(self, params, padding):
-    key = jax.random.PRNGKey(1234)
-    kernel_size, stride, dilation_rate = params
-    l = convolution.Conv1DTranspose.Config(
-        filters=2,
-        kernel_size=kernel_size,
-        dilation_rate=dilation_rate,
-        strides=stride,
-        padding=padding,
-        name='transpose_conv1d',
-    ).make()
-
-    self.assertEqual(l.block_size, 1)
-    self.assertEqual(l.output_ratio, stride)
-    self.assertEqual(l.name, 'transpose_conv1d')
-    self.assertEqual(l.supports_step, padding == 'causal')
-
-    batch_size, channels = 2, 3
-    x = test_utils.random_sequence(batch_size, 1, channels)
-    l = self.init_and_bind_layer(key, l, x)
-
+  @override
+  def _check_conv1d_transpose_variables(
+      self, l, kernel_size: int, channels: int, filters: int
+  ) -> None:
     variables = flax.core.meta.unbox(l.variables)
     chex.assert_trees_all_equal_shapes_and_dtypes(
         variables,
         {
             'params': {
-                'kernel': jnp.zeros(
-                    (kernel_size, channels, 2),
-                ),
-                'bias': jnp.zeros((2,)),
+                'kernel': jnp.zeros((kernel_size, channels, filters)),
+                'bias': jnp.zeros((filters,)),
             }
         },
     )
 
-    for time in range(20 * l.block_size - 1, 20 * l.block_size + 2):
-      with self.subTest(f'time{time}'):
-        x = test_utils.random_sequence(batch_size, time, channels)
-        self.assertEqual(l.get_output_shape_for_sequence(x), (2,))
-        y = self.verify_contract(
-            l,
-            x,
-            training=False,
-            grad_rtol=1e-5,
-            grad_atol=1e-5,
-        )
+  @override
+  def _check_conv1d_transpose_golden(
+      self,
+      l,
+      x,
+      y,
+      kernel_size: int,
+      stride: int,
+      dilation_rate: int,
+      padding: types.PaddingModeString,
+  ) -> None:
+    variables = flax.core.meta.unbox(l.variables)
+    kernel = variables['params']['kernel']
+    bias = variables['params']['bias']
 
-        # Correctness test: Compare the layer-wise output to manually executing
-        # a transpose 1D convolution with the same weights and explicit padding
-        # of the input.
-        kernel = variables['params']['kernel']
-        bias = variables['params']['bias']
+    explicit_padding = convolution.transpose_conv_explicit_padding(
+        kernel_size, stride, dilation_rate, padding
+    )
 
-        explicit_padding = convolution.transpose_conv_explicit_padding(
-            kernel_size, stride, dilation_rate, padding
-        )
+    values_golden = jax.lax.conv_transpose(
+        x.values,
+        kernel,
+        strides=(stride,),
+        padding=(explicit_padding,),
+        rhs_dilation=(dilation_rate,),
+        dimension_numbers=('NHC', 'HIO', 'NHC'),
+    )
+    values_golden += jnp.reshape(bias, (1,) * (values_golden.ndim - 1) + (-1,))
+    mask_golden = convolution.compute_conv_transpose_mask(
+        x.mask, kernel_size, stride, dilation_rate, padding
+    )
 
-        values_golden = jax.lax.conv_transpose(
-            x.values,
-            kernel,
-            strides=(stride,),
-            padding=(explicit_padding,),
-            rhs_dilation=(dilation_rate,),
-            dimension_numbers=('NHC', 'HIO', 'NHC'),
-        )
-        values_golden += jnp.reshape(
-            bias, (1,) * (values_golden.ndim - 1) + (-1,)
-        )
-        mask_golden = convolution.compute_conv_transpose_mask(
-            x.mask, kernel_size, stride, dilation_rate, padding
-        )
+    values_golden = values_golden * mask_golden[:, :, np.newaxis]
 
-        # Apply masking.
-        values_golden = values_golden * mask_golden[:, :, np.newaxis]
-
-        chex.assert_trees_all_close(
-            y.values, values_golden, rtol=1e-6, atol=1e-6
-        )
-        chex.assert_trees_all_equal(y.mask, mask_golden)
+    chex.assert_trees_all_close(y.values, values_golden, rtol=1e-6, atol=1e-6)
+    chex.assert_trees_all_equal(y.mask, mask_golden)
 
   @parameterized.product(
       input_dtype=[jnp.float32, jnp.bfloat16],
@@ -1776,7 +1506,7 @@ class Conv1DTransposeTest(test_utils.SequenceLayerTest):
     l = self.init_and_bind_layer(key, l, x)
 
     variables = flax.core.meta.unbox(l.variables)
-    expected_variables = {
+    expected_variables: dict[str, dict[str, Any]] = {
         'params': {
             'kernel': jnp.zeros((kernel_size, channels, 2), param_dtype),
             'bias': jnp.zeros((2,), param_dtype),
@@ -1831,23 +1561,6 @@ class Conv1DTransposeTest(test_utils.SequenceLayerTest):
     ]
     self.assertFalse(bool(jnp.array_equal(u_init, u_step)))
 
-  def test_conv1d_transpose_groups_invalid(self):
-    key = jax.random.PRNGKey(1234)
-    l = convolution.Conv1DTranspose.Config(
-        filters=2,
-        kernel_size=3,
-        groups=2,
-        name='transpose_conv1d',
-    ).make()
-
-    # 3 channels is not divisible into 2 groups.
-    batch_size, time, channels = 2, 20, 3
-    x = test_utils.random_sequence(
-        batch_size, time, channels, dtype=jnp.float32
-    )
-    with self.assertRaises(ValueError):
-      self.init_and_bind_layer(key, l, x)
-
   def test_tf_equivalence(self):
     key = jax.random.PRNGKey(1234)
     param_dtype = jnp.float32
@@ -1870,7 +1583,7 @@ class Conv1DTransposeTest(test_utils.SequenceLayerTest):
     l = self.init_and_bind_layer(key, l, x)
 
     variables = flax.core.meta.unbox(l.variables)
-    expected_variables = {
+    expected_variables: dict[str, dict[str, Any]] = {
         'params': {
             'kernel': jnp.zeros((kernel_size, channels, filters), param_dtype),
         }
@@ -1903,27 +1616,6 @@ class Conv1DTransposeTest(test_utils.SequenceLayerTest):
     y_tf = types.Sequence(y_tf.numpy(), y.mask).mask_invalid()
 
     self.assertSequencesClose(y, y_tf)
-
-  @parameterized.parameters(
-      (2, 2, 3, 'causal', {0: (0, 0), 1: (-1, -1)}),
-      (2, 2, 2, 'causal', {0: (-1, 0), 1: None}),
-      (3, 3, 2, 'causal', {0: (0, 0), 1: (-1, -1), 2: (0, 0)}),
-  )
-  def test_dilated_strided_transpose_conv_receptive_field(
-      self, kernel_size, strides, dilation_rate, padding, expected_rf_per_step
-  ):
-    key = jax.random.PRNGKey(0)
-    l = convolution.Conv1DTranspose.Config(
-        filters=2,
-        kernel_size=kernel_size,
-        strides=strides,
-        dilation_rate=dilation_rate,
-        padding=padding,
-    ).make()
-    x = test_utils.random_sequence(2, 5, 3, low_length=1)
-    l = self.init_and_bind_layer(key, l, x)
-    self.assertEqual(l.receptive_field_per_step, expected_rf_per_step)
-    self.verify_contract(l, x, training=False)
 
 
 class SincFilter1DTest(test_utils.SequenceLayerTest):

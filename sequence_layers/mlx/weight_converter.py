@@ -28,7 +28,6 @@ def _load_config(mlx_module, linen_params, config, batch_stats=None):
   """Recursively load params guided by config type."""
   from sequence_layers.jax import combinators as jax_comb
   from sequence_layers.jax import conditioning as jax_cond
-  from sequence_layers.jax import convolution as jax_conv
   from sequence_layers.jax import dense as jax_dense
   from sequence_layers.jax import normalization as jax_norm
   from sequence_layers.jax.attention import (
@@ -70,12 +69,6 @@ def _load_config(mlx_module, linen_params, config, batch_stats=None):
     _load_attention(mlx_module, linen_params, config)
   elif isinstance(config, jax_dense.Dense.Config):
     _load_dense(mlx_module, linen_params, config)
-  elif isinstance(config, jax_conv.Conv1D.Config):
-    _load_conv1d(mlx_module, linen_params, config)
-  elif isinstance(config, jax_conv.DepthwiseConv1D.Config):
-    _load_depthwise_conv1d(mlx_module, linen_params, config)
-  elif isinstance(config, jax_conv.Conv1DTranspose.Config):
-    _load_conv1d_transpose(mlx_module, linen_params, config)
   elif isinstance(config, jax_norm.RMSNormalization.Config):
     _load_rms_norm(mlx_module, linen_params, config)
   elif isinstance(config, jax_norm.LayerNormalization.Config):
@@ -469,47 +462,6 @@ def _load_group_norm(mlx_gn, linen_params, config):
   bias = linen_params.get('bias')
   if bias is not None and mlx_gn.use_bias:
     mlx_gn._bias = mx.array(bias)
-
-
-def _load_conv1d(mlx_conv, linen_params, config):
-  """Load Conv1D: kernel [k, in, out] → [out, k, in]."""
-  inner = mlx_conv
-  if hasattr(inner, 'inner') and inner.inner is not None:
-    inner = inner.inner
-
-  kernel = linen_params.get('kernel')
-  if kernel is not None:
-    inner._conv.weight = mx.array(kernel.transpose(2, 0, 1))
-
-  bias = linen_params.get('bias')
-  if bias is not None:
-    inner._conv.bias = mx.array(bias)
-
-
-def _load_depthwise_conv1d(mlx_conv, linen_params, config):
-  """Load DepthwiseConv1D: same kernel layout as Conv1D."""
-  _load_conv1d(mlx_conv, linen_params, config)
-
-
-def _load_conv1d_transpose(mlx_conv, linen_params, config):
-  """Load Conv1DTranspose: kernel [k, in, out] → [out, k, in].
-
-  The kernel is flipped along the spatial axis because Linen uses
-  conv_general_dilated with lhs_dilation (correlation), while MLX uses
-  conv_transpose1d which reverses the kernel direction.
-  """
-  inner = mlx_conv
-  if hasattr(inner, 'inner') and inner.inner is not None:
-    inner = inner.inner
-
-  kernel = linen_params.get('kernel')
-  if kernel is not None:
-    # Flip spatial axis, then transpose to MLX layout.
-    inner.kernel = mx.array(kernel[::-1].transpose(2, 0, 1))
-
-  bias = linen_params.get('bias')
-  if bias is not None:
-    inner.bias = mx.array(bias)
 
 
 def _load_conditioning(mlx_cond, linen_params, config):

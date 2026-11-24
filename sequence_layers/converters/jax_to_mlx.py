@@ -18,12 +18,16 @@
 -   `load_linen_params` copies Linen-trained parameters into an MLX layer.
 
 Each ported module registers its config converters (`register_config_converter`)
-and parameter loaders (`register_converter`) here. Covered modules: `simple`.
+and parameter loaders (`register_converter`) here. Covered modules:
+`convolution`, `simple`.
 
 Handles the structural differences between Linen (JAX/Flax) and MLX:
   - Flax `Partitioned` boxes -> unboxed NumPy arrays.
   - Linen parameter names -> MLX attributes (e.g. `Embedding`'s
     `embedding_param_name` -> `Embedding.embedding`).
+  - Linen convolution kernels `(*spatial, in_per_group, out_features)` ->
+    MLX `(out_features, *spatial, in_per_group)` (with spatial axes flipped for
+    transposed convolutions).
 """
 
 from collections.abc import Callable, Collection, Mapping
@@ -39,10 +43,13 @@ import jax.numpy as jnp
 import mlx.core as mx
 import mlx.nn as mlx_nn
 import numpy as np
+from sequence_layers.jax import convolution as jax_convolution
 from sequence_layers.jax import simple as jax_simple
 from sequence_layers.mlx import initializers as mlx_initializers
+from sequence_layers.mlx._src import convolution as mlx_convolution
 from sequence_layers.mlx._src import simple as mlx_simple
 from sequence_layers.mlx._src import types as mlx_types
+from sequence_layers.mlx._src import utils as mlx_utils
 from sequence_layers.specs._src import types as types_spec
 
 __all__ = (
@@ -502,8 +509,8 @@ def load_linen_params(
     linen_params: A Linen param dict from model.init(...)['params'].
     config: The JAX config of the Linen model, or the MLX config of `mlx_model`.
     input_spec: Optional ShapeDType for the input. Defaults to scalar int32 (for
-      token models). For float models, pass e.g. ShapeDType((channels,),
-      mx.float32).
+      token models). Standalone convolution models skip materialization, since
+      their loader assigns parameters directly.
     batch_stats: Optional batch_stats dict from model.init(...)['batch_stats'].
     constants: Optional constants dict for layers that need a source sequence
       during materialization (e.g. cross-attention). Sequences and arrays are
@@ -514,21 +521,29 @@ def load_linen_params(
   """
   if not skip_materialization:
     if input_spec is None:
-      input_spec = mlx_types.ShapeDType((), mx.int32)
-    init_constants = None
-    if constants is not None:
-      block_size = mlx_model.block_size
-      init_constants = {}
-      for k, v in constants.items():
-        if isinstance(v, mlx_types.Sequence):
-          init_constants[k] = mlx_types.Sequence(
-              v.values[:1, :block_size], v.mask[:1, :block_size]
-          )
-        elif isinstance(v, mx.array) and v.ndim >= 1:
-          init_constants[k] = v[:1]
-        else:
-          init_constants[k] = v
-    _materialize(mlx_model, input_spec, init_constants)
+      if isinstance(
+          mlx_model,
+          (mlx_convolution.BaseConv, mlx_convolution.BaseConvTranspose),
+      ):
+        # `_load_conv` assigns `kernel` and `bias` directly.
+        input_spec = None
+      else:
+        input_spec = mlx_types.ShapeDType((), mx.int32)
+    if input_spec is not None:
+      init_constants = None
+      if constants is not None:
+        block_size = mlx_model.block_size
+        init_constants = {}
+        for k, v in constants.items():
+          if isinstance(v, mlx_types.Sequence):
+            init_constants[k] = mlx_types.Sequence(
+                v.values[:1, :block_size], v.mask[:1, :block_size]
+            )
+          elif isinstance(v, mx.array) and v.ndim >= 1:
+            init_constants[k] = v[:1]
+          else:
+            init_constants[k] = v
+      _materialize(mlx_model, input_spec, init_constants)
 
   params = _unbox_params(linen_params)
   bs = _unbox_params(batch_stats) if batch_stats is not None else None
@@ -687,3 +702,122 @@ def _register_simple() -> None:
 
 
 _register_simple()
+
+
+# ---------------------------------------------------------------------------
+# convolution
+# ---------------------------------------------------------------------------
+
+
+def _load_conv(
+    mlx_layer: mlx_convolution.BaseConv | mlx_convolution.BaseConvTranspose,
+    linen_params: Mapping[str, Any],
+    config: Any,
+    batch_stats: Any = None,
+) -> None:
+  """Loads Linen convolution kernel (and optional bias) into an MLX layer."""
+  # JAX stores convolution kernels as (*kernel_size, in_per_group, out_features)
+  # while MLX stores them as (out_features, *kernel_size, in_per_group).
+  # For transposed convolutions, JAX uses lax.conv_general_dilated with
+  # lhs_dilation=strides (without flipping the kernel), whereas MLX
+  # mx.conv_transpose{1,2}d flips the spatial/time axes of the kernel, so the
+  # spatial/time axes are flipped before transposing.
+  del batch_stats
+  if getattr(config, 'use_weight_norm', False):
+    raise NotImplementedError(
+        'Converting convolutions with use_weight_norm=True is not supported.'
+    )
+  if getattr(config, 'kernel_constraint', None) is not None:
+    raise NotImplementedError(
+        'Converting convolutions with a kernel_constraint is not supported.'
+    )
+  allowed_keys = {'kernel', 'bias'} if config.use_bias else {'kernel'}
+  unexpected_keys = set(linen_params) - allowed_keys
+  if unexpected_keys:
+    raise ValueError(
+        f'Unexpected convolution parameters {sorted(unexpected_keys)}; expected'
+        f' {sorted(allowed_keys)}.'
+    )
+  if 'kernel' not in linen_params:
+    raise ValueError(
+        f"Expected convolution parameter 'kernel', got {sorted(linen_params)}."
+    )
+  kernel = np.asarray(linen_params['kernel'])
+  if isinstance(
+      mlx_layer, (mlx_convolution.Conv2D, mlx_convolution.Conv2DTranspose)
+  ):
+    expected_spatial = mlx_utils.normalize_ntuple(config.kernel_size, 2)
+  else:
+    expected_spatial = mlx_utils.normalize_ntuple(config.kernel_size, 1)
+  expected_ndim = len(expected_spatial) + 2
+  if (
+      kernel.ndim != expected_ndim
+      or tuple(kernel.shape[:-2]) != expected_spatial
+  ):
+    raise ValueError(
+        "Expected convolution parameter 'kernel' with spatial dimensions"
+        f' {expected_spatial} (rank {expected_ndim}), got shape'
+        f' {kernel.shape}.'
+    )
+  if isinstance(mlx_layer, mlx_convolution.DepthwiseConv1D):
+    if (
+        kernel.shape[-2] != 1
+        or kernel.shape[-1] <= 0
+        or kernel.shape[-1] % config.depth_multiplier != 0
+    ):
+      raise ValueError(
+          "Expected depthwise convolution parameter 'kernel' of shape"
+          f' (*{expected_spatial}, 1, channels * {config.depth_multiplier}),'
+          f' got {kernel.shape}.'
+      )
+  elif kernel.shape[-2] <= 0 or kernel.shape[-1] != config.filters:
+    raise ValueError(
+        "Expected convolution parameter 'kernel' with positive input channels"
+        f' and {config.filters} output filters, got shape {kernel.shape}.'
+    )
+
+  if isinstance(mlx_layer, mlx_convolution.BaseConvTranspose):
+    spatial_axes = tuple(range(kernel.ndim - 2))
+    kernel = np.flip(kernel, axis=spatial_axes)
+  perm = (kernel.ndim - 1, *range(kernel.ndim - 1))
+  mlx_kernel = np.ascontiguousarray(np.transpose(kernel, perm))
+  if (
+      'kernel' in mlx_layer
+      and tuple(mlx_layer.kernel.shape) != mlx_kernel.shape
+  ):
+    expected_mlx = tuple(mlx_layer.kernel.shape)
+    expected_jax = (*expected_mlx[1:], expected_mlx[0])
+    raise ValueError(
+        f"Expected convolution parameter 'kernel' of shape {expected_jax},"
+        f' got {linen_params["kernel"].shape}.'
+    )
+  mlx_layer.kernel = mx.array(mlx_kernel)
+
+  if config.use_bias:
+    if 'bias' not in linen_params:
+      raise ValueError(
+          f"Expected convolution parameter 'bias', got {sorted(linen_params)}."
+      )
+    bias = np.asarray(linen_params['bias'])
+    expected_bias_shape = (mlx_kernel.shape[0],)
+    if bias.shape != expected_bias_shape:
+      raise ValueError(
+          "Expected convolution parameter 'bias' of shape"
+          f' {expected_bias_shape}, got {bias.shape}.'
+      )
+    mlx_layer.bias = mx.array(bias)
+
+
+def _register_convolution() -> None:
+  """Registers converters for every layer in `convolution`."""
+  for name in mlx_convolution.__all__:
+    jax_config_cls = getattr(jax_convolution, name).Config
+    mlx_config_cls = getattr(mlx_convolution, name).Config
+    register_config_converter(
+        jax_config_cls, _dataclass_converter(mlx_config_cls)
+    )
+    register_converter(jax_config_cls, _load_conv)
+    register_converter(mlx_config_cls, _load_conv)
+
+
+_register_convolution()
