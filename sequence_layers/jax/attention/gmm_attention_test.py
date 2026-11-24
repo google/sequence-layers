@@ -16,6 +16,7 @@ import chex
 import flax
 import jax
 import jax.numpy as jnp
+from sequence_layers.jax import meta
 from sequence_layers.jax import test_utils
 from sequence_layers.jax.attention import gmm_attention
 
@@ -152,6 +153,49 @@ class GmmAttentionTest(test_utils.SequenceLayerTest):
         emits.probabilities_by_source[source_name].values.shape,
         (batch_size, 3, num_heads, source_time),
     )
+
+  def test_sharding_metadata(self):
+    source_name = 'source'
+    l = gmm_attention.GmmAttention.Config(
+        source_name,
+        num_heads=4,
+        units_per_head=8,
+        num_components=6,
+        monotonic=True,
+        hidden_kernel_sharding=('data', 'model', None),
+        output_kernel_sharding=('model', None, None, None),
+        output_bias_sharding=('model', None, None),
+        name='gmm_attention',
+    ).make()
+    x = test_utils.random_sequence(2, 1, 4)
+    constants = {source_name: test_utils.random_sequence(2, 5, 3)}
+    variables = l.init(
+        jax.random.PRNGKey(0), x, training=False, constants=constants
+    )
+    hidden_kernel = variables['params']['hidden']['kernel']
+    output_kernel = variables['params']['output']['kernel']
+    output_bias = variables['params']['output']['bias']
+    for param, expected_spec in (
+        (
+            hidden_kernel,
+            jax.sharding.PartitionSpec('data', 'model', None),
+        ),
+        (
+            output_kernel,
+            jax.sharding.PartitionSpec('model', None, None, None),
+        ),
+        (
+            output_bias,
+            jax.sharding.PartitionSpec('model', None, None),
+        ),
+    ):
+      self.assertIsInstance(param, meta.Partitioned)
+      self.assertIsInstance(param.value, jax.Array)
+      self.assertEqual(param.get_partition_spec(), expected_spec)
+    if hasattr(output_bias, 'projectable'):
+      self.assertTrue(getattr(hidden_kernel, 'projectable'))
+      self.assertTrue(getattr(output_kernel, 'projectable'))
+      self.assertFalse(getattr(output_bias, 'projectable'))
 
 
 if __name__ == '__main__':

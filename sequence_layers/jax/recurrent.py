@@ -23,6 +23,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import recurrentgemma
+from sequence_layers.jax import meta
 from sequence_layers.jax import typing as jt
 from sequence_layers.jax import utils
 from sequence_layers.jax._src import types
@@ -106,6 +107,8 @@ class LSTM(types.SequenceLayer):
     bias_init: nn.initializers.Initializer = unit_forget_bias
     # Optional sharding for the bias.
     bias_sharding: types.Sharding | None = None
+    # Whether the projection kernels are projectable by optimizers.
+    projectable: bool = True
     # An optional name for the layer.
     name: str | None = None
 
@@ -178,8 +181,12 @@ class LSTM(types.SequenceLayer):
         compute_dtype=self.config.compute_dtype,
         param_dtype=self.config.param_dtype,
         precision=self.config.precision,
-        kernel_init=self.config.kernel_init,
-        kernel_sharding=self.config.kernel_sharding,
+        kernel_init=utils.shard_initializer(
+            self.config.kernel_init,
+            self.config.kernel_sharding,
+            projectable=self.config.projectable,
+            axes_types=(meta.AxisType.FANIN, None),
+        ),
         name='kernel',
     )(x)
     # Project [b, 1, h] to [b, 1, 4 * units]
@@ -189,8 +196,12 @@ class LSTM(types.SequenceLayer):
         compute_dtype=self.config.compute_dtype,
         param_dtype=self.config.param_dtype,
         precision=self.config.precision,
-        kernel_init=self.config.recurrent_kernel_init,
-        kernel_sharding=self.config.recurrent_kernel_sharding,
+        kernel_init=utils.shard_initializer(
+            self.config.recurrent_kernel_init,
+            self.config.recurrent_kernel_sharding,
+            projectable=self.config.projectable,
+            axes_types=(meta.AxisType.FANIN, None),
+        ),
         name='recurrent_kernel',
     )(h_tm1)
 
@@ -326,6 +337,8 @@ class GRU(types.SequenceLayer):
     bias_init: nn.initializers.Initializer = nn.initializers.zeros_init()
     # Optional sharding for the bias.
     bias_sharding: types.Sharding | None = None
+    # Whether the projection kernels are projectable by optimizers.
+    projectable: bool = True
     # An optional name for the layer.
     name: str | None = None
 
@@ -398,10 +411,21 @@ class GRU(types.SequenceLayer):
         compute_dtype=self.config.compute_dtype,
         param_dtype=self.config.param_dtype,
         precision=self.config.precision,
-        kernel_init=self.config.kernel_init,
-        kernel_sharding=self.config.kernel_sharding,
+        kernel_init=utils.shard_initializer(
+            self.config.kernel_init,
+            self.config.kernel_sharding,
+            projectable=self.config.projectable,
+            axes_types=(meta.AxisType.FANIN, None),
+        ),
         name='kernel',
     )(x)
+
+    recurrent_kernel_init = utils.shard_initializer(
+        self.config.recurrent_kernel_init,
+        self.config.recurrent_kernel_sharding,
+        projectable=self.config.projectable,
+        axes_types=(meta.AxisType.FANIN, None),
+    )
 
     if self.config.reset_after:
       # Project [b, 1, units] to [b, 1, 3 * units].
@@ -411,8 +435,7 @@ class GRU(types.SequenceLayer):
           compute_dtype=self.config.compute_dtype,
           param_dtype=self.config.param_dtype,
           precision=self.config.precision,
-          kernel_init=self.config.recurrent_kernel_init,
-          kernel_sharding=self.config.recurrent_kernel_sharding,
+          kernel_init=recurrent_kernel_init,
           name='recurrent_kernel',
       )(h_tm1)
 
@@ -462,8 +485,7 @@ class GRU(types.SequenceLayer):
           compute_dtype=self.config.compute_dtype,
           param_dtype=self.config.param_dtype,
           precision=self.config.precision,
-          kernel_init=self.config.recurrent_kernel_init,
-          kernel_sharding=self.config.recurrent_kernel_sharding,
+          kernel_init=recurrent_kernel_init,
           name='recurrent_kernel_zr',
       )(h_tm1)
       recurrent_z, recurrent_r = jnp.split(recurrent_zr, 2, axis=-1)
@@ -478,8 +500,7 @@ class GRU(types.SequenceLayer):
           compute_dtype=self.config.compute_dtype,
           param_dtype=self.config.param_dtype,
           precision=self.config.precision,
-          kernel_init=self.config.recurrent_kernel_init,
-          kernel_sharding=self.config.recurrent_kernel_sharding,
+          kernel_init=recurrent_kernel_init,
           name='recurrent_kernel_h',
       )(r_promoted * h_tm1_promoted)
       hh = self.config.activation(x_h + recurrent_h)
@@ -654,6 +675,8 @@ class RGLRU(types.SequenceLayer):
     compute_dtype: types.DType | None = None
     # The dtype of the layer's parameters.
     param_dtype: types.DType = jnp.float32
+    # Whether the gate projection kernels are projectable by optimizers.
+    projectable: bool = True
     # An optional name for the layer.
     name: str | None = None
 
@@ -868,17 +891,26 @@ class RGLRU(types.SequenceLayer):
       )
     units_per_head = width_output // self.config.num_heads
 
-    input_gate = utils.FlaxEinsumDense(
-        '...hi,hij->...hj',
-        output_shape=(self.config.num_heads, units_per_head),
-        bias_axes='hj',
-        kernel_init=nn.initializers.variance_scaling(
+    gate_kernel_init = utils.shard_initializer(
+        nn.initializers.variance_scaling(
             scale=self.config.gate_kernel_variance_scale,
             mode='fan_in',
             distribution='normal',
         ),
-        kernel_sharding=self.config.gate_kernel_sharding,
-        bias_sharding=self.config.gate_bias_sharding,
+        self.config.gate_kernel_sharding,
+        projectable=self.config.projectable,
+        axes_types=(None, meta.AxisType.FANIN, None),
+    )
+    gate_bias_init = utils.shard_initializer(
+        nn.initializers.zeros_init(),
+        self.config.gate_bias_sharding,
+    )
+    input_gate = utils.FlaxEinsumDense(
+        '...hi,hij->...hj',
+        output_shape=(self.config.num_heads, units_per_head),
+        bias_axes='hj',
+        kernel_init=gate_kernel_init,
+        bias_init=gate_bias_init,
         compute_dtype=self.config.compute_dtype,
         param_dtype=self.config.param_dtype,
         name='input_gate',
@@ -887,13 +919,8 @@ class RGLRU(types.SequenceLayer):
         '...hi,hij->...hj',
         output_shape=(self.config.num_heads, units_per_head),
         bias_axes='hj',
-        kernel_init=nn.initializers.variance_scaling(
-            scale=self.config.gate_kernel_variance_scale,
-            mode='fan_in',
-            distribution='normal',
-        ),
-        kernel_sharding=self.config.gate_kernel_sharding,
-        bias_sharding=self.config.gate_bias_sharding,
+        kernel_init=gate_kernel_init,
+        bias_init=gate_bias_init,
         compute_dtype=self.config.compute_dtype,
         param_dtype=self.config.param_dtype,
         name='a_gate',

@@ -21,6 +21,7 @@ import flax
 import jax
 import jax.numpy as jnp
 import recurrentgemma
+from sequence_layers.jax import meta
 from sequence_layers.jax import recurrent
 from sequence_layers.jax import test_utils
 from sequence_layers.jax._src import types
@@ -142,6 +143,43 @@ class LSTMTest(test_utils.SequenceLayerTest):
     y = l.layer(x, training=False).mask_invalid()
     y_keras = types.Sequence(y_keras, y.mask).mask_invalid()
     self.assertSequencesClose(y, y_keras)
+
+  @parameterized.parameters(True, False)
+  def test_sharding_and_projectable_metadata(self, projectable: bool):
+    l = recurrent.LSTM.Config(
+        units=8,
+        kernel_sharding=('data', 'model'),
+        recurrent_kernel_sharding=(None, 'model'),
+        bias_sharding=('model',),
+        projectable=projectable,
+    ).make()
+    variables = l.init(
+        jax.random.PRNGKey(0),
+        test_utils.random_sequence(2, 1, 4),
+        training=False,
+    )
+    kernel = variables['params']['kernel']['kernel']
+    recurrent_kernel = variables['params']['recurrent_kernel']['kernel']
+    bias = variables['params']['bias']
+    for param, spec in (
+        (kernel, jax.sharding.PartitionSpec('data', 'model')),
+        (recurrent_kernel, jax.sharding.PartitionSpec(None, 'model')),
+        (bias, jax.sharding.PartitionSpec('model')),
+    ):
+      self.assertIsInstance(param, meta.Partitioned)
+      self.assertIsInstance(param.value, jax.Array)
+      self.assertEqual(param.get_partition_spec(), spec)
+    if hasattr(kernel, 'projectable'):
+      self.assertEqual(getattr(kernel, 'projectable'), projectable)
+      self.assertEqual(getattr(recurrent_kernel, 'projectable'), projectable)
+      self.assertFalse(getattr(bias, 'projectable'))
+    if hasattr(kernel, 'axes_types'):
+      self.assertEqual(
+          getattr(kernel, 'axes_types'), (meta.AxisType.FANIN, None)
+      )
+      self.assertEqual(
+          getattr(recurrent_kernel, 'axes_types'), (meta.AxisType.FANIN, None)
+      )
 
 
 class GRUTest(test_utils.SequenceLayerTest):
@@ -306,6 +344,65 @@ class GRUTest(test_utils.SequenceLayerTest):
     with self.assertRaises(ValueError):
       l.get_output_shape((3, 4))
 
+  @parameterized.product(reset_after=(True, False), projectable=(True, False))
+  def test_sharding_and_projectable_metadata(
+      self, reset_after: bool, projectable: bool
+  ):
+    bias_sharding = (None, 'model') if reset_after else ('model',)
+    l = recurrent.GRU.Config(
+        units=8,
+        reset_after=reset_after,
+        kernel_sharding=('data', 'model'),
+        recurrent_kernel_sharding=(None, 'model'),
+        bias_sharding=bias_sharding,
+        projectable=projectable,
+    ).make()
+    variables = l.init(
+        jax.random.PRNGKey(0),
+        test_utils.random_sequence(2, 1, 4),
+        training=False,
+    )
+    recurrent_names = (
+        ('recurrent_kernel',)
+        if reset_after
+        else ('recurrent_kernel_zr', 'recurrent_kernel_h')
+    )
+    kernel = variables['params']['kernel']['kernel']
+    self.assertIsInstance(kernel, meta.Partitioned)
+    self.assertIsInstance(kernel.value, jax.Array)
+    self.assertEqual(
+        kernel.get_partition_spec(),
+        jax.sharding.PartitionSpec('data', 'model'),
+    )
+    if hasattr(kernel, 'projectable'):
+      self.assertEqual(getattr(kernel, 'projectable'), projectable)
+    if hasattr(kernel, 'axes_types'):
+      self.assertEqual(
+          getattr(kernel, 'axes_types'), (meta.AxisType.FANIN, None)
+      )
+    for name in recurrent_names:
+      rec_kernel = variables['params'][name]['kernel']
+      self.assertIsInstance(rec_kernel, meta.Partitioned)
+      self.assertIsInstance(rec_kernel.value, jax.Array)
+      self.assertEqual(
+          rec_kernel.get_partition_spec(),
+          jax.sharding.PartitionSpec(None, 'model'),
+      )
+      if hasattr(rec_kernel, 'projectable'):
+        self.assertEqual(getattr(rec_kernel, 'projectable'), projectable)
+      if hasattr(rec_kernel, 'axes_types'):
+        self.assertEqual(
+            getattr(rec_kernel, 'axes_types'), (meta.AxisType.FANIN, None)
+        )
+    bias = variables['params']['bias']
+    self.assertIsInstance(bias, meta.Partitioned)
+    self.assertIsInstance(bias.value, jax.Array)
+    self.assertEqual(
+        bias.get_partition_spec(), jax.sharding.PartitionSpec(*bias_sharding)
+    )
+    if hasattr(bias, 'projectable'):
+      self.assertFalse(getattr(bias, 'projectable'))
+
 
 class RGLRUTest(test_utils.SequenceLayerTest):
 
@@ -432,6 +529,43 @@ class RGLRUTest(test_utils.SequenceLayerTest):
       )
       y_expected = types.Sequence(expected_values, x.mask).mask_invalid()
       self.assertAllClose(y, y_expected)
+
+  @parameterized.parameters(True, False)
+  def test_sharding_and_projectable_metadata(self, projectable: bool):
+    l = recurrent.RGLRU.Config(
+        units=8,
+        num_heads=2,
+        a_sharding=('model',),
+        gate_kernel_sharding=('model', 'data', None),
+        gate_bias_sharding=('model', None),
+        projectable=projectable,
+    ).make()
+    variables = l.init(
+        jax.random.PRNGKey(0),
+        test_utils.random_sequence(2, 1, 8),
+        training=False,
+    )
+    for gate_name in ('input_gate', 'a_gate'):
+      kernel = variables['params'][gate_name]['kernel']
+      bias = variables['params'][gate_name]['bias']
+      self.assertIsInstance(kernel, meta.Partitioned)
+      self.assertIsInstance(kernel.value, jax.Array)
+      self.assertEqual(
+          kernel.get_partition_spec(),
+          jax.sharding.PartitionSpec('model', 'data', None),
+      )
+      self.assertIsInstance(bias, meta.Partitioned)
+      self.assertIsInstance(bias.value, jax.Array)
+      self.assertEqual(
+          bias.get_partition_spec(), jax.sharding.PartitionSpec('model', None)
+      )
+      if hasattr(kernel, 'projectable'):
+        self.assertEqual(getattr(kernel, 'projectable'), projectable)
+        self.assertFalse(getattr(bias, 'projectable'))
+      if hasattr(kernel, 'axes_types'):
+        self.assertEqual(
+            getattr(kernel, 'axes_types'), (None, meta.AxisType.FANIN, None)
+        )
 
 
 class CumulativeSumAcrossTimeTest(test_utils.SequenceLayerTest):

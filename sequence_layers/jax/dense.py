@@ -150,6 +150,18 @@ class Dense(types.Stateless, utils.EinsumCommon):
         else x.apply_values_masked
     )
 
+    kernel_init = utils.shard_initializer(
+        self.config.kernel_init,
+        self.config.kernel_sharding,
+        projectable=self.config.projectable,
+        axes_types=(meta.AxisType.FANIN, None),
+    )
+    bias_init = None
+    if self.config.use_bias:
+      bias_init = utils.shard_initializer(
+          self.config.bias_init, self.config.bias_sharding
+      )
+
     return apply_fn(
         self.einsum,
         '...a,ab->...b',
@@ -159,16 +171,12 @@ class Dense(types.Stateless, utils.EinsumCommon):
         compute_dtype=self.config.compute_dtype,
         param_dtype=self.config.param_dtype,
         precision=self.config.precision,
-        kernel_init=self.config.kernel_init,
+        kernel_init=kernel_init,
         kernel_constraint=self.kernel_constraint
         if self.config.kernel_constraint
         else None,
         training=training,
-        kernel_sharding=self.config.kernel_sharding,
-        bias_init=self.config.bias_init,
-        bias_sharding=self.config.bias_sharding,
-        projectable=self.config.projectable,
-        axes_types=(meta.AxisType.FANIN, None),
+        bias_init=bias_init,
         einsum_factory=self.config.einsum_factory,
         quantization_provider=self.config.quantization_provider,
     )
@@ -293,6 +301,18 @@ class DenseShaped(types.Stateless, utils.EinsumCommon):
         else x.apply_values_masked
     )
 
+    kernel_init = utils.shard_initializer(
+        self.config.kernel_init,
+        self.config.kernel_sharding,
+        projectable=self.config.projectable,
+        axes_types=axes_types,
+    )
+    bias_init = None
+    if self.config.use_bias:
+      bias_init = utils.shard_initializer(
+          self.config.bias_init, self.config.bias_sharding
+      )
+
     return apply_fn(
         self.einsum,
         equation,
@@ -303,12 +323,8 @@ class DenseShaped(types.Stateless, utils.EinsumCommon):
         compute_dtype=self.config.compute_dtype,
         param_dtype=self.config.param_dtype,
         precision=self.config.precision,
-        kernel_init=self.config.kernel_init,
-        kernel_sharding=self.config.kernel_sharding,
-        bias_init=self.config.bias_init,
-        bias_sharding=self.config.bias_sharding,
-        projectable=self.config.projectable,
-        axes_types=axes_types,
+        kernel_init=kernel_init,
+        bias_init=bias_init,
         einsum_factory=self.config.einsum_factory,
         quantization_provider=self.config.quantization_provider,
     )
@@ -513,6 +529,18 @@ class EinsumDense(types.Stateless, utils.EinsumCommon):
         else x.apply_values_masked
     )
 
+    kernel_init = utils.shard_initializer(
+        self.config.kernel_init,
+        self.config.kernel_sharding,
+        projectable=True,
+        axes_types=tuple(axes_types),
+    )
+    bias_init = None
+    if bias_shape is not None:
+      bias_init = utils.shard_initializer(
+          self.config.bias_init, self.config.bias_sharding
+      )
+
     return apply_fn(
         self.einsum,
         self.config.equation,
@@ -523,12 +551,8 @@ class EinsumDense(types.Stateless, utils.EinsumCommon):
         compute_dtype=self.config.compute_dtype,
         param_dtype=self.config.param_dtype,
         precision=self.config.precision,
-        kernel_init=self.config.kernel_init,
-        kernel_sharding=self.config.kernel_sharding,
-        bias_init=self.config.bias_init,
-        bias_sharding=self.config.bias_sharding,
-        projectable=True,
-        axes_types=axes_types,
+        kernel_init=kernel_init,
+        bias_init=bias_init,
         einsum_factory=self.config.einsum_factory,
         quantization_provider=self.config.quantization_provider,
     )

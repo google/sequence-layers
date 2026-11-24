@@ -104,6 +104,45 @@ class FlaxEinsumDenseTest(test_utils.SequenceLayerTest):
     y_expected *= 3
     chex.assert_trees_all_close(y, y_expected)
 
+  def test_presharded_initializers(self):
+    key = jax.random.PRNGKey(1234)
+    l = utils.FlaxEinsumDense(
+        equation='abc,cd->abd',
+        output_shape=(3, 7),
+        bias_axes='d',
+        kernel_init=utils.shard_initializer(
+            nn.linear.default_kernel_init,
+            ('data', 'model'),
+            projectable=True,
+            axes_types=(meta.AxisType.FANIN, None),
+        ),
+        bias_init=utils.shard_initializer(
+            nn.initializers.zeros_init(), ('model',)
+        ),
+    )
+
+    variables = l.init(key, jnp.zeros((2, 3, 5)))
+    kernel = variables['params']['kernel']
+    bias = variables['params']['bias']
+    self.assertIsInstance(kernel, meta.Partitioned)
+    self.assertIsInstance(kernel.value, jax.Array)
+    self.assertEqual(
+        kernel.get_partition_spec(),
+        jax.sharding.PartitionSpec('data', 'model'),
+    )
+    self.assertIsInstance(bias, meta.Partitioned)
+    self.assertIsInstance(bias.value, jax.Array)
+    self.assertEqual(
+        bias.get_partition_spec(), jax.sharding.PartitionSpec('model')
+    )
+    if hasattr(kernel, 'projectable'):
+      self.assertTrue(getattr(kernel, 'projectable'))
+      self.assertFalse(getattr(bias, 'projectable'))
+    if hasattr(kernel, 'axes_types'):
+      self.assertEqual(
+          getattr(kernel, 'axes_types'), (meta.AxisType.FANIN, None)
+      )
+
 
 class AddCountLayer(types.PreservesShape, types.PreservesType, types.Emitting):
   """A test layer that just adds a counter to the input."""

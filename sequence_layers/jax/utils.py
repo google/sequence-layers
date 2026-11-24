@@ -772,23 +772,17 @@ class EinsumCommon(Protocol):
       precision: jax.lax.PrecisionLike = None,
       kernel_init: nn.initializers.Initializer = nn.linear.default_kernel_init,
       kernel_constraint: nn.Module | None = None,
-      kernel_sharding: types.Sharding | None = None,
       bias_init: nn.initializers.Initializer | None = (
           nn.initializers.zeros_init()
       ),
-      bias_sharding: types.Sharding | None = None,
       einsum_factory: types.EinsumFactoryT | None = None,
       quantization_provider: types.QuantizationProviderT | None = None,
-      **kernel_init_kwargs,
   ) -> jax.Array:
     """Compute einsum with the given shapes. Call from an @nn.compact method."""
     if quantization_provider is not None and einsum_factory is not None:
       raise ValueError(
           'quantization_provider and einsum_factory cannot both be set.'
       )
-    kernel_init = shard_initializer(
-        kernel_init, kernel_sharding, **kernel_init_kwargs
-    )
     if quantization_provider is not None:
       assert isinstance(self, nn.Module)
       kernel = quantization_provider.create_weight_with_eqn(
@@ -807,7 +801,6 @@ class EinsumCommon(Protocol):
         raise ValueError(
             'bias_init must not be None when bias_shape is specified.'
         )
-      bias_init = shard_initializer(bias_init, bias_sharding)
       bias = self.param('bias', bias_init, bias_shape, param_dtype)
     else:
       bias = None
@@ -857,9 +850,7 @@ class FlaxEinsumDense(nn.Module, EinsumCommon):
   param_dtype: types.DType = jnp.float32
   precision: jax.lax.PrecisionLike = None
   kernel_init: nn.initializers.Initializer = nn.linear.default_kernel_init
-  kernel_sharding: types.Sharding | None = None
   bias_init: nn.initializers.Initializer | None = nn.initializers.zeros_init()
-  bias_sharding: types.Sharding | None = None
   # Optional einsum factory to replace the default jnp.einsum callable.
   einsum_factory: types.EinsumFactoryT | None = None
   quantization_provider: types.QuantizationProviderT | None = None
@@ -909,9 +900,7 @@ class FlaxEinsumDense(nn.Module, EinsumCommon):
         param_dtype=self.param_dtype,
         precision=self.precision,
         kernel_init=self.kernel_init,
-        kernel_sharding=self.kernel_sharding,
         bias_init=self.bias_init,
-        bias_sharding=self.bias_sharding,
         einsum_factory=self.einsum_factory,
         quantization_provider=self.quantization_provider,
     )

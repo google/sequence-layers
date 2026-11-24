@@ -228,6 +228,8 @@ class QueryKeyValueProjectionConfig(dataclass_repr.DataclassReprMixin):
   einsum_factory: types.EinsumFactoryT | None = None
   # Optional quantization provider for quantization aware training.
   quantization_provider: types.QuantizationProviderT | None = None
+  # Whether the projection kernels are projectable by optimizers.
+  projectable: bool = dataclasses.field(default=True, kw_only=True)
 
   def make(
       self,
@@ -306,7 +308,7 @@ class CombinedQueryKeyValueProjectionModule(InputProjectionModule):
         kernel_init=utils.shard_initializer(
             self.config.qkv_kernel_init,
             self.config.qkv_kernel_sharding,
-            projectable=True,
+            projectable=self.config.projectable,
             axes_types=(
                 meta.AxisType.FANIN,
                 meta.AxisType.STACKED,
@@ -417,7 +419,7 @@ class SeparateQueryKeyValueProjectionModule(InputProjectionModule):
         kernel_init=utils.shard_initializer(
             self.config.q_kernel_init,
             self.config.q_kernel_sharding,
-            projectable=True,
+            projectable=self.config.projectable,
             axes_types=(meta.AxisType.FANIN, None, None),
         ),
         bias_init=utils.shard_initializer(
@@ -437,7 +439,7 @@ class SeparateQueryKeyValueProjectionModule(InputProjectionModule):
         kernel_init=utils.shard_initializer(
             self.config.k_kernel_init,
             self.config.k_kernel_sharding,
-            projectable=True,
+            projectable=self.config.projectable,
             axes_types=(meta.AxisType.FANIN, None, None),
         ),
         bias_init=utils.shard_initializer(
@@ -457,7 +459,7 @@ class SeparateQueryKeyValueProjectionModule(InputProjectionModule):
         kernel_init=utils.shard_initializer(
             self.config.v_kernel_init,
             self.config.v_kernel_sharding,
-            projectable=True,
+            projectable=self.config.projectable,
             axes_types=(meta.AxisType.FANIN, None, None),
         ),
         bias_init=utils.shard_initializer(
@@ -566,7 +568,7 @@ class QueryAndKeyValueProjectionModule(InputProjectionModule):
         kernel_init=utils.shard_initializer(
             self.config.q_kernel_init,
             self.config.q_kernel_sharding,
-            projectable=True,
+            projectable=self.config.projectable,
             axes_types=(meta.AxisType.FANIN, None, None),
         ),
         bias_init=utils.shard_initializer(
@@ -586,7 +588,7 @@ class QueryAndKeyValueProjectionModule(InputProjectionModule):
         kernel_init=utils.shard_initializer(
             self.config.kv_kernel_init,
             self.config.kv_kernel_sharding,
-            projectable=True,
+            projectable=self.config.projectable,
             axes_types=(
                 meta.AxisType.FANIN,
                 meta.AxisType.STACKED,
@@ -699,7 +701,7 @@ class QueryAndSharedKeyValueProjectionModule(InputProjectionModule):
         kernel_init=utils.shard_initializer(
             self.config.q_kernel_init,
             self.config.q_kernel_sharding,
-            projectable=True,
+            projectable=self.config.projectable,
             axes_types=(meta.AxisType.FANIN, None, None),
         ),
         bias_init=utils.shard_initializer(
@@ -719,7 +721,7 @@ class QueryAndSharedKeyValueProjectionModule(InputProjectionModule):
         kernel_init=utils.shard_initializer(
             self.config.kv_kernel_init,
             self.config.kv_kernel_sharding,
-            projectable=True,
+            projectable=self.config.projectable,
             axes_types=(
                 meta.AxisType.FANIN,
                 None,

@@ -109,6 +109,12 @@ class GmmAttention(types.PreservesType, types.Emitting):
         activation=nn.relu,
         name='hidden',
     )
+    output_bias_init = None
+    if self.config.output_use_bias:
+      output_bias_init = utils.shard_initializer(
+          self.config.output_bias_init,
+          self.config.output_bias_sharding,
+      )
     # n: num_heads, u: units_per_head, c: num_components, l: num_logits (3).
     self._mlp_output = utils.FlaxEinsumDense(
         equation='...nu,nucl->...ncl',
@@ -122,21 +128,7 @@ class GmmAttention(types.PreservesType, types.Emitting):
             projectable=True,
             axes_types=(None, meta.AxisType.FANIN, None, meta.AxisType.STACKED),
         ),
-        bias_init=(
-            utils.shard_initializer(
-                self.config.output_bias_init,
-                self.config.output_bias_sharding,
-                projectable=False,
-                axes_types=(None, None, None),
-            )
-            if self.config.output_use_bias
-            else None
-        ),
-        bias_sharding=(
-            self.config.output_bias_sharding
-            if self.config.output_use_bias
-            else None
-        ),
+        bias_init=output_bias_init,
         activation=None,
         name='output',
     )

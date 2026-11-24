@@ -4596,5 +4596,154 @@ class ScatterFreeKVCacheStateTest(test_utils.SequenceLayerTest):
     )
 
 
+class InputProjectionMetadataTest(test_utils.SequenceLayerTest):
+
+  @parameterized.product(
+      projection_case=(
+          (
+              'combined',
+              lambda p: common.CombinedQueryKeyValueProjection(
+                  qkv_kernel_sharding=('data', None, 'model', None),
+                  bias_sharding=(None, 'model', None),
+                  projectable=p,
+              ),
+              {
+                  'query_key_value_projection': (
+                      jax.sharding.PartitionSpec('data', None, 'model', None),
+                      jax.sharding.PartitionSpec(None, 'model', None),
+                      (
+                          meta.AxisType.FANIN,
+                          meta.AxisType.STACKED,
+                          None,
+                          None,
+                      ),
+                  ),
+              },
+          ),
+          (
+              'separate',
+              lambda p: common.SeparateQueryKeyValueProjection(
+                  q_kernel_sharding=('data', 'model', None),
+                  k_kernel_sharding=('data', 'model', None),
+                  v_kernel_sharding=('data', 'model', None),
+                  bias_sharding=('model', None),
+                  projectable=p,
+              ),
+              {
+                  'query_projection': (
+                      jax.sharding.PartitionSpec('data', 'model', None),
+                      jax.sharding.PartitionSpec('model', None),
+                      (meta.AxisType.FANIN, None, None),
+                  ),
+                  'key_projection': (
+                      jax.sharding.PartitionSpec('data', 'model', None),
+                      jax.sharding.PartitionSpec('model', None),
+                      (meta.AxisType.FANIN, None, None),
+                  ),
+                  'value_projection': (
+                      jax.sharding.PartitionSpec('data', 'model', None),
+                      jax.sharding.PartitionSpec('model', None),
+                      (meta.AxisType.FANIN, None, None),
+                  ),
+              },
+          ),
+          (
+              'q_and_kv',
+              lambda p: common.QueryAndKeyValueProjection(
+                  q_kernel_sharding=('data', 'model', None),
+                  q_bias_sharding=('model', None),
+                  kv_kernel_sharding=('data', None, 'model', None),
+                  kv_bias_sharding=(None, 'model', None),
+                  projectable=p,
+              ),
+              {
+                  'query_projection': (
+                      jax.sharding.PartitionSpec('data', 'model', None),
+                      jax.sharding.PartitionSpec('model', None),
+                      (meta.AxisType.FANIN, None, None),
+                  ),
+                  'key_value_projection': (
+                      jax.sharding.PartitionSpec('data', None, 'model', None),
+                      jax.sharding.PartitionSpec(None, 'model', None),
+                      (
+                          meta.AxisType.FANIN,
+                          meta.AxisType.STACKED,
+                          None,
+                          None,
+                      ),
+                  ),
+              },
+          ),
+          (
+              'q_and_shared_kv',
+              lambda p: common.QueryAndSharedKeyValueProjection(
+                  q_kernel_sharding=('data', 'model', None),
+                  q_bias_sharding=('model', None),
+                  kv_kernel_sharding=('data', 'model', None),
+                  kv_bias_sharding=('model', None),
+                  projectable=p,
+              ),
+              {
+                  'query_projection': (
+                      jax.sharding.PartitionSpec('data', 'model', None),
+                      jax.sharding.PartitionSpec('model', None),
+                      (meta.AxisType.FANIN, None, None),
+                  ),
+                  'shared_key_value_projection': (
+                      jax.sharding.PartitionSpec('data', 'model', None),
+                      jax.sharding.PartitionSpec('model', None),
+                      (meta.AxisType.FANIN, None, None),
+                  ),
+              },
+          ),
+      ),
+      projectable=(True, False),
+  )
+  def test_sharding_and_projectable_metadata(
+      self, projection_case, projectable: bool
+  ):
+    _, make_config, expected_submodules = projection_case
+    config = make_config(projectable)
+    self.assertEqual(config.projectable, projectable)
+    module = config.make(
+        num_query_heads=4,
+        num_kv_heads=4,
+        units_per_head=8,
+        use_bias=True,
+        precision=None,
+        compute_dtype=None,
+        param_dtype=jnp.float32,
+    )
+    x = test_utils.random_sequence(2, 3, 6)
+    variables = module.init(jax.random.PRNGKey(0), x, method=module.get_qkv)
+    for name, (
+        kernel_spec,
+        bias_spec,
+        expected_axes_types,
+    ) in expected_submodules.items():
+      kernel = variables['params'][name]['kernel']
+      bias = variables['params'][name]['bias']
+      self.assertIsInstance(kernel, meta.Partitioned)
+      self.assertIsInstance(kernel.value, jax.Array)
+      self.assertEqual(kernel.get_partition_spec(), kernel_spec)
+      self.assertIsInstance(bias, meta.Partitioned)
+      self.assertIsInstance(bias.value, jax.Array)
+      self.assertEqual(bias.get_partition_spec(), bias_spec)
+      if hasattr(kernel, 'projectable'):
+        self.assertEqual(getattr(kernel, 'projectable'), projectable)
+        self.assertFalse(getattr(bias, 'projectable'))
+      if hasattr(kernel, 'axes_types'):
+        self.assertEqual(getattr(kernel, 'axes_types'), expected_axes_types)
+
+  def test_default_projectable_is_true(self):
+    for config in (
+        common.CombinedQueryKeyValueProjection(),
+        common.SeparateQueryKeyValueProjection(),
+        common.QueryAndKeyValueProjection(),
+        common.QueryAndSharedKeyValueProjection(),
+    ):
+      self.assertTrue(config.projectable)
+
+
 if __name__ == '__main__':
   test_utils.main()
