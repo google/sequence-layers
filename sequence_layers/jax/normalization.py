@@ -13,6 +13,8 @@
 # limitations under the License.
 """Normalization layers."""
 
+# pylint: disable=abstract-method,abstract-class-instantiated
+
 import abc
 from collections.abc import Sequence
 import dataclasses
@@ -27,6 +29,7 @@ from sequence_layers.jax import typing as jt
 from sequence_layers.jax import utils
 from sequence_layers.jax._src import dataclass_repr
 from sequence_layers.jax._src import types
+from sequence_layers.specs._src import normalization as spec
 
 __all__ = (
     # go/keep-sorted start
@@ -158,11 +161,15 @@ def _zero_gradient_helper(
   return forward_fn_custom_vjp(*args)
 
 
-class L2Normalize(types.PreservesType, types.StatelessPointwise):
+class L2Normalize(
+    types.PreservesType,
+    types.StatelessPointwise,
+    spec.L2Normalize[types.Sequence, types.ChannelSpec],
+):
   """L2 normalization over the specified channel axes."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.L2Normalize.Config):
     """Config for L2Normalize."""
 
     axis: int | types.ShapeLike = -1
@@ -234,11 +241,15 @@ class L2Normalize(types.PreservesType, types.StatelessPointwise):
     return types.Sequence(y, x.mask)
 
 
-class LayerNormalization(types.PreservesType, types.StatelessPointwise):
+class LayerNormalization(
+    types.PreservesType,
+    types.StatelessPointwise,
+    spec.LayerNormalization[types.Sequence, types.ChannelSpec],
+):
   """Applies layer normalization to input sequences."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.LayerNormalization.Config):
     """Config for LayerNormalization."""
 
     axis: int | types.ShapeLike = -1
@@ -409,7 +420,11 @@ def rms_normalize(
   return reductions(values)
 
 
-class RMSNormalization(types.PreservesType, types.StatelessPointwise):
+class RMSNormalization(
+    types.PreservesType,
+    types.StatelessPointwise,
+    spec.RMSNormalization[types.Sequence, types.ChannelSpec],
+):
   """A simplified version of LayerNormalization used in T5.
 
   No mean statistics or offset terms are included.
@@ -424,7 +439,7 @@ class RMSNormalization(types.PreservesType, types.StatelessPointwise):
   """
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.RMSNormalization.Config):
     """Config for RMSNormalization."""
 
     axis: int | types.ShapeLike = -1
@@ -527,7 +542,11 @@ class RMSNormalization(types.PreservesType, types.StatelessPointwise):
     return types.Sequence(y, x.mask)
 
 
-class BatchNormalization(types.PreservesType, types.StatelessPointwise):
+class BatchNormalization(
+    types.PreservesType,
+    types.StatelessPointwise,
+    spec.BatchNormalization[types.Sequence, types.ChannelSpec],
+):
   """Applies batch normalization to the channels dimensions of input sequences.
 
   In training mode this layer computes statistics from valid sequence timesteps
@@ -540,7 +559,7 @@ class BatchNormalization(types.PreservesType, types.StatelessPointwise):
   """
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.BatchNormalization.Config):
     """Batch normalization config."""
 
     axis: int = -1
@@ -827,14 +846,18 @@ def _masked_moments(
   return mean, variance
 
 
-class GroupNormalization(types.PreservesType, types.StatelessPointwise):
+class GroupNormalization(
+    types.PreservesType,
+    types.StatelessPointwise,
+    spec.GroupNormalization[types.Sequence, types.ChannelSpec],
+):
   """Applies group normalization to input sequences.
 
   https://arxiv.org/abs/1803.08494
   """
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.GroupNormalization.Config):
     """Config for GroupNormalization."""
 
     num_groups: int

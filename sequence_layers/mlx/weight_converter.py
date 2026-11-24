@@ -28,7 +28,6 @@ def _load_config(mlx_module, linen_params, config, batch_stats=None):
   """Recursively load params guided by config type."""
   from sequence_layers.jax import combinators as jax_comb
   from sequence_layers.jax import conditioning as jax_cond
-  from sequence_layers.jax import normalization as jax_norm
   from sequence_layers.jax.attention import (
       dot_product_attention as jax_cross_attn,
   )
@@ -66,14 +65,6 @@ def _load_config(mlx_module, linen_params, config, batch_stats=None):
     _load_attention(mlx_module, linen_params, config)
   elif isinstance(config, jax_self_attn.DotProductSelfAttention.Config):
     _load_attention(mlx_module, linen_params, config)
-  elif isinstance(config, jax_norm.RMSNormalization.Config):
-    _load_rms_norm(mlx_module, linen_params, config)
-  elif isinstance(config, jax_norm.LayerNormalization.Config):
-    _load_layer_norm(mlx_module, linen_params, config)
-  elif isinstance(config, jax_norm.BatchNormalization.Config):
-    _load_batch_norm(mlx_module, linen_params, config, batch_stats)
-  elif isinstance(config, jax_norm.GroupNormalization.Config):
-    _load_group_norm(mlx_module, linen_params, config)
   elif isinstance(config, jax_cond.Conditioning.Config):
     _load_conditioning(mlx_module, linen_params, config)
   # Stateless layers (Flatten, Identity, RoPE, pooling, etc.) have no params.
@@ -371,63 +362,6 @@ def _load_streaming_attention(mlx_attn, linen_params, config):
   per_dim_scale = linen_params.get('per_dim_scale')
   if per_dim_scale is not None:
     inner._per_dim_scale = mx.array(per_dim_scale)
-
-
-def _load_rms_norm(mlx_norm, linen_params, config):
-  """Load RMSNormalization: scale [dim] → same."""
-  scale = linen_params.get('scale')
-  if scale is not None:
-    scale_mx = mx.array(scale)
-    if mlx_norm._use_builtin and mlx_norm._rms_norm is not None:
-      mlx_norm._rms_norm.weight = scale_mx
-    elif hasattr(mlx_norm, '_scale'):
-      mlx_norm._scale = scale_mx
-
-
-def _load_layer_norm(mlx_norm, linen_params, config):
-  """Load LayerNormalization: scale and bias."""
-  scale = linen_params.get('scale')
-  bias = linen_params.get('bias')
-
-  if mlx_norm._use_builtin and mlx_norm._layer_norm is not None:
-    if scale is not None:
-      mlx_norm._layer_norm.weight = mx.array(scale)
-    if bias is not None:
-      mlx_norm._layer_norm.bias = mx.array(bias)
-  else:
-    if scale is not None and mlx_norm._manual_scale is not None:
-      mlx_norm._manual_scale = mx.array(scale)
-    if bias is not None and mlx_norm._manual_bias is not None:
-      mlx_norm._manual_bias = mx.array(bias)
-
-
-def _load_batch_norm(mlx_bn, linen_params, config, batch_stats=None):
-  """Load BatchNormalization: scale/bias from params, mean/var from batch_stats."""
-  scale = linen_params.get('scale')
-  bias = linen_params.get('bias')
-
-  if scale is not None and mlx_bn.use_scale:
-    mlx_bn._scale = mx.array(scale)
-  if bias is not None and mlx_bn.use_bias:
-    mlx_bn._bias = mx.array(bias)
-
-  if batch_stats is not None:
-    mean = batch_stats.get('mean')
-    var = batch_stats.get('var')
-    if mean is not None:
-      mlx_bn._running_mean = mx.array(mean)
-    if var is not None:
-      mlx_bn._running_var = mx.array(var)
-
-
-def _load_group_norm(mlx_gn, linen_params, config):
-  """Load GroupNormalization: scale and bias."""
-  scale = linen_params.get('scale')
-  if scale is not None and mlx_gn.use_scale:
-    mlx_gn._scale = mx.array(scale)
-  bias = linen_params.get('bias')
-  if bias is not None and mlx_gn.use_bias:
-    mlx_gn._bias = mx.array(bias)
 
 
 def _load_conditioning(mlx_cond, linen_params, config):

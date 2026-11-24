@@ -40,6 +40,7 @@ from sequence_layers.mlx import initializers as mlx_initializers
 from sequence_layers.mlx import test_utils as mlx_test_utils
 from sequence_layers.mlx._src import convolution as mlx_convolution
 from sequence_layers.mlx._src import dense as mlx_dense
+from sequence_layers.mlx._src import normalization as mlx_normalization
 from sequence_layers.mlx._src import simple as mlx_simple
 from sequence_layers.mlx._src import types as mlx_types
 
@@ -69,10 +70,16 @@ def _jax_apply(layer, variables, x: jax_types.Sequence) -> jax_types.Sequence:
 
 
 def _assert_parameters_visible(
-    mlx_layer: mlx_nn.Module, jax_params: Mapping[str, Any]
+    mlx_layer: mlx_nn.Module,
+    jax_params: Mapping[str, Any],
+    jax_batch_stats: Mapping[str, Any] | None = None,
 ) -> None:
   """Checks that MLX `parameters()` has each Linen leaf, up to transpose."""
   jax_leaves = jax.tree_util.tree_leaves(nn.unbox(jax_params))
+  if jax_batch_stats is not None:
+    jax_leaves = jax_leaves + jax.tree_util.tree_leaves(
+        nn.unbox(jax_batch_stats)
+    )
   flat_mlx = cast(
       list[tuple[str, mx.array]], mlx.utils.tree_flatten(mlx_layer.parameters())
   )
@@ -510,8 +517,126 @@ _DENSE_CONVERSION_CASES = {
     ),
 }
 
+_NORM_CONVERSION_CASES = {
+    'BatchNormalization': (
+        jax_normalization.BatchNormalization.Config(
+            axis=-2,
+            momentum=0.9,
+            epsilon=1e-4,
+            use_bias=False,
+            use_scale=True,
+            bias_init=nn.initializers.ones_init(),
+            scale_init=nn.initializers.zeros_init(),
+            sharding=('model',),
+            use_fast_variance=False,
+            guard_against_excess_precision=True,
+            param_dtype=jnp.float16,
+            name='bn',
+        ),
+        mlx_normalization.BatchNormalization.Config(
+            axis=-2,
+            momentum=0.9,
+            epsilon=1e-4,
+            use_bias=False,
+            use_scale=True,
+            bias_init=mlx_initializers.ones,
+            scale_init=mlx_initializers.zeros,
+            use_fast_variance=False,
+            param_dtype=mx.float16,
+            name='bn',
+        ),
+    ),
+    'GroupNormalization': (
+        jax_normalization.GroupNormalization.Config(
+            num_groups=4,
+            axis=-2,
+            epsilon=1e-5,
+            cumulative=True,
+            use_bias=False,
+            use_scale=True,
+            bias_init=nn.initializers.ones_init(),
+            scale_init=nn.initializers.zeros_init(),
+            sharding=('model',),
+            guard_against_excess_precision=True,
+            param_dtype=jnp.bfloat16,
+            name='gn',
+        ),
+        mlx_normalization.GroupNormalization.Config(
+            num_groups=4,
+            axis=-2,
+            epsilon=1e-5,
+            cumulative=True,
+            use_bias=False,
+            use_scale=True,
+            bias_init=mlx_initializers.ones,
+            scale_init=mlx_initializers.zeros,
+            param_dtype=mx.bfloat16,
+            name='gn',
+        ),
+    ),
+    'L2Normalize': (
+        jax_normalization.L2Normalize.Config(
+            axis=[-1, -2], epsilon=1e-8, name='l2'
+        ),
+        mlx_normalization.L2Normalize.Config(
+            axis=(-1, -2), epsilon=1e-8, name='l2'
+        ),
+    ),
+    'LayerNormalization': (
+        jax_normalization.LayerNormalization.Config(
+            axis=[-1, -2],
+            epsilon=1e-5,
+            use_bias=False,
+            use_scale=True,
+            bias_init=nn.initializers.ones_init(),
+            scale_init=nn.initializers.zeros_init(),
+            sharding=('model',),
+            reductions_in_at_least_fp32=False,
+            guard_against_excess_precision=True,
+            param_dtype=jnp.bfloat16,
+            name='ln',
+        ),
+        mlx_normalization.LayerNormalization.Config(
+            axis=(-1, -2),
+            epsilon=1e-5,
+            use_bias=False,
+            use_scale=True,
+            bias_init=mlx_initializers.ones,
+            scale_init=mlx_initializers.zeros,
+            reductions_in_at_least_fp32=False,
+            param_dtype=mx.bfloat16,
+            name='ln',
+        ),
+    ),
+    'RMSNormalization': (
+        jax_normalization.RMSNormalization.Config(
+            axis=[-1, -2],
+            epsilon=1e-5,
+            use_scale=True,
+            scale_init=nn.initializers.zeros_init(),
+            sharding=('model',),
+            reductions_in_at_least_fp32=False,
+            guard_against_excess_precision=True,
+            param_dtype=jnp.float16,
+            name='rms',
+        ),
+        mlx_normalization.RMSNormalization.Config(
+            axis=(-1, -2),
+            epsilon=1e-5,
+            use_scale=True,
+            scale_init=mlx_initializers.zeros,
+            reductions_in_at_least_fp32=False,
+            param_dtype=mx.float16,
+            name='rms',
+        ),
+    ),
+}
+
 _CONVERSION_CASES = (
-    _SIMPLE_CONVERSION_CASES | _CONV_CONVERSION_CASES | _DENSE_CONVERSION_CASES
+    _SIMPLE_CONVERSION_CASES
+    | _CONV_CONVERSION_CASES
+    | _DENSE_CONVERSION_CASES
+    | _NORM_CONVERSION_CASES
 )
 
 
@@ -522,6 +647,9 @@ class ConvertConfigTest(parameterized.TestCase):
 
   def test_cases_cover_every_convolution_layer(self):
     self.assertSameElements(_CONV_CONVERSION_CASES, mlx_convolution.__all__)
+
+  def test_cases_cover_every_normalization_layer(self):
+    self.assertSameElements(_NORM_CONVERSION_CASES, mlx_normalization.__all__)
 
   @parameterized.named_parameters(
       (name, jax_config, expected)
@@ -1755,6 +1883,228 @@ class LoadLinenParamsTest(parameterized.TestCase):
               unsupported_config,
           )
 
+  def test_norm_skip_materialization_preserves_loaded_weights(self):
+    x = mlx_types.Sequence(
+        mx.ones((2, 3, 4), dtype=mx.float32),
+        mx.ones((2, 3), dtype=mx.bool_),
+    )
+    scale = np.array([2.0, -3.0, 4.0, -5.0], dtype=np.float32)
+    bias = np.array([0.5, -1.5, 2.5, -3.5], dtype=np.float32)
+    mean = np.array([1.0, -2.0, 3.0, -4.0], dtype=np.float32)
+    var = np.array([0.25, 0.5, 1.0, 2.0], dtype=np.float32)
+    affine = {'scale': scale, 'bias': bias}
+    for jax_config, params, batch_stats, expected in (
+        (jax_normalization.LayerNormalization.Config(), affine, None, affine),
+        (
+            jax_normalization.GroupNormalization.Config(num_groups=2),
+            affine,
+            None,
+            affine,
+        ),
+        (
+            jax_normalization.RMSNormalization.Config(),
+            {'scale': scale},
+            None,
+            {'scale': scale},
+        ),
+        (
+            jax_normalization.BatchNormalization.Config(),
+            {'BatchNorm_0': affine},
+            {'BatchNorm_0': {'mean': mean, 'var': var}},
+            affine | {'mean': mean, 'var': var},
+        ),
+    ):
+      with self.subTest(layer=type(jax_config).__qualname__):
+        mlx_layer = jax_to_mlx.convert_config(jax_config).make()
+        jax_to_mlx.load_linen_params(
+            mlx_layer,
+            params,
+            jax_config,
+            batch_stats=batch_stats,
+            skip_materialization=True,
+        )
+        self.assertCountEqual(
+            dict(mlx.utils.tree_flatten(mlx_layer.trainable_parameters())),
+            set(expected) - {'mean', 'var'},
+        )
+        _ = mlx_layer.layer(x, training=False)
+        for key, value in expected.items():
+          np.testing.assert_array_equal(
+              np.array(getattr(mlx_layer, key)), value
+          )
+
+  def test_batch_norm_load_validates_before_mutating(self):
+    bn_config = jax_normalization.BatchNormalization.Config()
+    mlx_bn = jax_to_mlx.convert_config(bn_config).make()
+    with self.assertRaisesRegex(ValueError, "BatchNormalization 'bias'"):
+      jax_to_mlx.load_linen_params(
+          mlx_bn,
+          {
+              'BatchNorm_0': {
+                  'scale': np.ones(3, np.float32),
+                  'bias': np.zeros(4, np.float32),
+              }
+          },
+          bn_config,
+          batch_stats={
+              'BatchNorm_0': {
+                  'mean': np.zeros(3, np.float32),
+                  'var': np.ones(3, np.float32),
+              }
+          },
+          skip_materialization=True,
+      )
+    self.assertIsNone(mlx_bn.scale)
+    self.assertIsNone(mlx_bn.bias)
+    self.assertIsNone(mlx_bn.mean)
+    self.assertIsNone(mlx_bn.var)
+
+  def test_norm_mixed_sign_axes_materialize_without_input_spec(self):
+    x_np = np.random.default_rng(7).normal(size=(2, 3, 4, 5)).astype(np.float32)
+    mask_np = np.ones((2, 3), dtype=bool)
+    jax_x = _jax_sequence(x_np, mask_np)
+    mlx_x = mlx_types.Sequence(mx.array(x_np), mx.array(mask_np))
+    configs = (
+        jax_normalization.L2Normalize.Config(axis=(2, -1)),
+        jax_normalization.LayerNormalization.Config(
+            axis=(2, -1),
+            scale_init=nn.initializers.normal(0.5),
+            bias_init=nn.initializers.normal(0.2),
+        ),
+        jax_normalization.RMSNormalization.Config(
+            axis=(2, -1),
+            scale_init=nn.initializers.normal(0.5),
+        ),
+    )
+    for jax_config in configs:
+      with self.subTest(layer=type(jax_config).__qualname__):
+        jax_layer = jax_config.make()
+        variables = jax_layer.init(jax.random.PRNGKey(0), jax_x, training=False)
+        jax_y = _jax_apply(jax_layer, variables, jax_x)
+        mlx_layer = jax_to_mlx.convert_config(jax_config).make()
+        jax_to_mlx.load_linen_params(
+            mlx_layer,
+            variables.get('params', {}),
+            jax_config,
+            input_spec=None,
+        )
+        mlx_y = mlx_layer.layer(mlx_x, training=False)
+        np.testing.assert_allclose(
+            np.array(mlx_y.values),
+            np.asarray(jax_y.values),
+            rtol=1e-5,
+            atol=1e-5,
+        )
+
+  def test_norm_load_errors(self):
+    scale = np.ones((4,), np.float32)
+    cases = (
+        (
+            jax_normalization.BatchNormalization.Config(),
+            {'BatchNorm_0': {'scale': np.ones(3), 'bias': np.zeros(3)}},
+            True,
+            'batch_stats',
+        ),
+        (
+            jax_normalization.LayerNormalization.Config(use_scale=False),
+            {'scale': np.ones(3, np.float32), 'bias': np.zeros(3, np.float32)},
+            False,
+            "Unexpected 'scale'",
+        ),
+        (
+            jax_normalization.LayerNormalization.Config(),
+            {'scale': np.ones((2, 4), np.float32), 'bias': scale},
+            True,
+            r"'scale' with 1 positive dimension\(s\)",
+        ),
+        (
+            jax_normalization.LayerNormalization.Config(axis=(-2, -1)),
+            {'scale': scale, 'bias': scale},
+            True,
+            r"'scale' with 2 positive dimension\(s\)",
+        ),
+        (
+            jax_normalization.LayerNormalization.Config(),
+            {'scale': scale, 'bias': np.zeros((3,), np.float32)},
+            True,
+            r"'bias' of shape \(4,\), got \(3,\)",
+        ),
+        (
+            jax_normalization.RMSNormalization.Config(),
+            {'scale': np.ones((0,), np.float32)},
+            True,
+            r"'scale' with 1 positive dimension\(s\)",
+        ),
+        (
+            jax_normalization.GroupNormalization.Config(num_groups=3),
+            {'scale': scale, 'bias': scale},
+            True,
+            'divisible by num_groups=3',
+        ),
+    )
+    for jax_config, params, skip_materialization, regex in cases:
+      with self.subTest(f'{type(jax_config).__qualname__}: {regex}'):
+        mlx_layer = jax_to_mlx.convert_config(jax_config).make()
+        with self.assertRaisesRegex(ValueError, regex):
+          jax_to_mlx.load_linen_params(
+              mlx_layer,
+              params,
+              jax_config,
+              skip_materialization=skip_materialization,
+          )
+
+    bn = jax_normalization.BatchNormalization.Config
+    affine = {'scale': np.ones(3, np.float32), 'bias': np.zeros(3, np.float32)}
+    stats = {'mean': np.zeros(3, np.float32), 'var': np.ones(3, np.float32)}
+    bn_cases = (
+        (
+            bn(),
+            {'BatchNorm_0': affine},
+            {'BatchNorm_0': {'mean': stats['mean']}},
+            r"to contain 'mean' and 'var', got \['mean'\]",
+        ),
+        (
+            bn(),
+            {'BatchNorm_0': affine},
+            {'BatchNorm_0': np.zeros(3, np.float32)},
+            r"to contain 'mean' and 'var', got <class 'numpy.ndarray'>",
+        ),
+        (
+            bn(),
+            {'BatchNorm_0': np.ones(3, np.float32)},
+            {'BatchNorm_0': stats},
+            r"params\['BatchNorm_0'\], got \['BatchNorm_0'\]",
+        ),
+        (
+            bn(use_scale=False),
+            {},
+            {'BatchNorm_0': stats},
+            r"params\['BatchNorm_0'\], got \[\]",
+        ),
+        (
+            bn(use_bias=False),
+            {'Other': affine},
+            {'BatchNorm_0': stats},
+            r"params\['BatchNorm_0'\], got \['Other'\]",
+        ),
+        (
+            bn(),
+            {'BatchNorm_0': {'bias': affine['bias']}},
+            {'BatchNorm_0': stats},
+            r"parameter 'scale' in params\['BatchNorm_0'\], got \['bias'\]",
+        ),
+    )
+    for jax_config, params, batch_stats, regex in bn_cases:
+      with self.subTest(regex):
+        with self.assertRaisesRegex(ValueError, regex):
+          jax_to_mlx.load_linen_params(
+              jax_to_mlx.convert_config(jax_config).make(),
+              params,
+              jax_config,
+              batch_stats=batch_stats,
+              skip_materialization=True,
+          )
+
 
 class CrossBackendEquivalenceTest(parameterized.TestCase):
   """Compares a JAX layer with its converted MLX layer and loaded params."""
@@ -1767,11 +2117,22 @@ class CrossBackendEquivalenceTest(parameterized.TestCase):
       *,
       input_spec=None,
       check_step: bool = False,
+      train_batch_stats: bool = False,
   ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Returns (jax_values, jax_mask, mlx_values, mlx_mask), invalid zeroed."""
     jax_x = _jax_sequence(values, mask)
     jax_layer = jax_config.make()
     variables = jax_layer.init(jax.random.PRNGKey(0), jax_x, training=False)
+    if train_batch_stats:
+      # One JAX training pass populates non-trivial `batch_stats`.
+      _, mutated = jax_layer.apply(
+          variables,
+          jax_x,
+          training=True,
+          method=jax_layer.layer,
+          mutable=['batch_stats'],
+      )
+      variables = {**variables, 'batch_stats': mutated['batch_stats']}
     jax_y = _jax_apply(jax_layer, variables, jax_x).mask_invalid()
 
     mlx_layer = jax_to_mlx.convert_config(jax_config).make()
@@ -1784,10 +2145,16 @@ class CrossBackendEquivalenceTest(parameterized.TestCase):
         variables.get('params', {}),
         jax_config,
         input_spec=input_spec,
+        batch_stats=variables.get('batch_stats'),
     )
-    _assert_parameters_visible(mlx_layer, variables.get('params', {}))
+    _assert_parameters_visible(
+        mlx_layer,
+        variables.get('params', {}),
+        variables.get('batch_stats'),
+    )
     mlx_x = mlx_types.Sequence(mx.array(values), mx.array(mask))
     mlx_y = mlx_layer.layer(mlx_x, training=False).mask_invalid()
+    self.assertEqual(mlx_y.dtype, jax_to_mlx.to_mx_dtype(jax_y.dtype))
     if check_step and mlx_layer.supports_step:
       x_padded = mlx_x.pad_time(0, mlx_layer.input_latency, valid=False)
       mlx_y_step, _ = mlx_test_utils._step_by_step(  # pylint: disable=protected-access
@@ -2736,6 +3103,117 @@ class CrossBackendEquivalenceTest(parameterized.TestCase):
         mlx_types.Sequence(mx.array(values), mx.array(mask)), training=False
     ).mask_invalid()
     self.assertFalse(np.allclose(np.array(bad_y.values), expected, atol=1e-3))
+
+  @parameterized.named_parameters(
+      (
+          'l2_single_axis',
+          jax_normalization.L2Normalize.Config(),
+          (2, 5, 16),
+          True,
+          1e-5,
+      ),
+      (
+          'l2_multiaxis',
+          jax_normalization.L2Normalize.Config(axis=[-1, -2], epsilon=1e-6),
+          (2, 5, 3, 4),
+          True,
+          1e-5,
+      ),
+      (
+          'layernorm_single_axis',
+          jax_normalization.LayerNormalization.Config(
+              scale_init=nn.initializers.normal(0.5),
+              bias_init=nn.initializers.normal(0.2),
+          ),
+          (2, 5, 6),
+          True,
+          1e-5,
+      ),
+      (
+          'layernorm_multiaxis_no_scale',
+          jax_normalization.LayerNormalization.Config(
+              axis=[-1, -2],
+              use_scale=False,
+              bias_init=nn.initializers.normal(0.3),
+          ),
+          (2, 4, 3, 5),
+          True,
+          1e-5,
+      ),
+      (
+          'rmsnorm_single_axis',
+          jax_normalization.RMSNormalization.Config(
+              scale_init=nn.initializers.normal(0.5),
+          ),
+          (2, 5, 6),
+          True,
+          1e-5,
+      ),
+      (
+          'rmsnorm_multiaxis_fp32_off',
+          jax_normalization.RMSNormalization.Config(
+              axis=[-1, -2],
+              reductions_in_at_least_fp32=False,
+              scale_init=nn.initializers.normal(0.5),
+          ),
+          (2, 4, 3, 5),
+          True,
+          1e-5,
+      ),
+      (
+          'groupnorm_non_cumulative',
+          jax_normalization.GroupNormalization.Config(
+              num_groups=3,
+              cumulative=False,
+              scale_init=nn.initializers.normal(0.5),
+              bias_init=nn.initializers.normal(0.2),
+          ),
+          (2, 5, 6),
+          False,
+          1e-5,
+      ),
+      (
+          'groupnorm_cumulative_rank4',
+          jax_normalization.GroupNormalization.Config(
+              num_groups=2,
+              axis=-2,
+              cumulative=True,
+              scale_init=nn.initializers.normal(0.5),
+              bias_init=nn.initializers.normal(0.2),
+          ),
+          (2, 5, 4, 3),
+          True,
+          1e-5,
+      ),
+  )
+  def test_normalizations(self, jax_config, shape, check_step, tol):
+    values, mask = self._float_input(shape=shape)
+    self._assert_equivalent(
+        jax_config, values, mask, check_step=check_step, rtol=tol, atol=tol
+    )
+
+  @parameterized.named_parameters(
+      ('unnamed_default', None, True, True),
+      ('named_bn', 'bn_custom', True, True),
+      ('no_affine', 'bn_no_affine', False, False),
+  )
+  def test_batch_normalization_trained_stats_equivalence(
+      self, name, use_scale, use_bias
+  ):
+    jax_config = jax_normalization.BatchNormalization.Config(
+        axis=-1,
+        momentum=0.5,
+        epsilon=1e-3,
+        use_scale=use_scale,
+        use_bias=use_bias,
+        scale_init=nn.initializers.normal(0.5),
+        bias_init=nn.initializers.normal(0.2),
+        name=name,
+    )
+    values, mask = self._float_input(shape=(2, 5, 4))
+    self._assert_equivalent(
+        jax_config, values, mask, train_batch_stats=True, rtol=1e-5, atol=1e-5
+    )
 
 
 class LambdaParityTest(parameterized.TestCase):

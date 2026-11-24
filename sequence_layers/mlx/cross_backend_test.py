@@ -245,93 +245,6 @@ class PoolingCrossBackendTest(parameterized.TestCase):
     _compare_stateless_float(self, config, input_shape)
 
 
-class NormalizationCrossBackendTest(parameterized.TestCase):
-  """Normalization: JAX vs MLX."""
-
-  def test_rms_norm(self):
-    config = sl.RMSNormalization.Config()
-    _compare_parametric_float(self, config, (16,))
-
-  def test_layer_norm(self):
-    config = sl.LayerNormalization.Config()
-    _compare_parametric_float(self, config, (16,))
-
-  def test_l2_normalize(self):
-    config = sl.L2Normalize.Config()
-    _compare_stateless_float(self, config, (16,))
-
-  def test_l2_normalize_multi_axis(self):
-    config = sl.L2Normalize.Config(axis=(-2, -1))
-    _compare_stateless_float(self, config, (4, 3))
-
-  def test_batch_norm(self):
-    config = sl.BatchNormalization.Config()
-    rng = np.random.RandomState(42)
-    batch_size, time = 2, 8
-    input_shape = (16,)
-    values = rng.randn(batch_size, time, *input_shape).astype(np.float32)
-    mask = np.ones((batch_size, time), dtype=bool)
-
-    # JAX: init returns both 'params' and 'batch_stats'.
-    jax_model = config.make()
-    x_jax = jax_types.Sequence(
-        jnp.array(values), jnp.array(mask, dtype=jnp.bool_)
-    )
-    variables = jax_model.init(jax.random.PRNGKey(0), x_jax, training=False)
-    jax_params = variables['params']
-    jax_batch_stats = variables['batch_stats']
-    jax_out = np.array(jax_model.apply(variables, x_jax, training=False).values)
-
-    # MLX: load params + batch_stats.
-    mlx_model = config.make(backend='mlx')
-    weight_converter.load_linen_params(
-        mlx_model,
-        jax_params,
-        config,
-        input_spec=ShapeDType(input_shape, mx.float32),
-        batch_stats=jax_batch_stats,
-    )
-    x_mx = Sequence(mx.array(values), mx.array(mask, dtype=mx.bool_))
-    mlx_out = np.array(mlx_model.layer(x_mx, training=False).values)
-
-    np.testing.assert_allclose(mlx_out, jax_out, atol=1e-5, rtol=1e-5)
-
-  def test_batch_norm_no_affine(self):
-    config = sl.BatchNormalization.Config(use_scale=False, use_bias=False)
-    rng = np.random.RandomState(42)
-    batch_size, time = 2, 8
-    input_shape = (16,)
-    values = rng.randn(batch_size, time, *input_shape).astype(np.float32)
-    mask = np.ones((batch_size, time), dtype=bool)
-
-    jax_model = config.make()
-    x_jax = jax_types.Sequence(
-        jnp.array(values), jnp.array(mask, dtype=jnp.bool_)
-    )
-    variables = jax_model.init(jax.random.PRNGKey(0), x_jax, training=False)
-    jax_batch_stats = variables.get('batch_stats', {})
-    # No params when scale/bias disabled — only batch_stats.
-    jax_params = variables.get('params', {})
-    jax_out = np.array(jax_model.apply(variables, x_jax, training=False).values)
-
-    mlx_model = config.make(backend='mlx')
-    weight_converter.load_linen_params(
-        mlx_model,
-        jax_params,
-        config,
-        input_spec=ShapeDType(input_shape, mx.float32),
-        batch_stats=jax_batch_stats,
-    )
-    x_mx = Sequence(mx.array(values), mx.array(mask, dtype=mx.bool_))
-    mlx_out = np.array(mlx_model.layer(x_mx, training=False).values)
-
-    np.testing.assert_allclose(mlx_out, jax_out, atol=1e-5, rtol=1e-5)
-
-  # GroupNorm: JAX layer() reduces over time (non-cumulative), MLX normalizes
-  # per-timestep by design. Cross-backend comparison requires cumulative mode
-  # which differs semantically. Skipped.
-
-
 @unittest.skip('Unconformed module: Attention')
 class SelfAttentionCrossBackendTest(parameterized.TestCase):
   """Self-attention: JAX vs MLX."""
@@ -832,22 +745,6 @@ def _compare_step_mode(
         rtol=rtol,
         err_msg=f'{config.__class__.__qualname__} step {i}: outputs differ',
     )
-
-
-class StepModeDenseNormTest(parameterized.TestCase):
-  """Step-mode cross-backend: Dense and normalization."""
-
-  def test_dense(self):
-    config = sl.Dense.Config(features=16)
-    _compare_step_mode(self, config, (8,))
-
-  def test_rms_norm(self):
-    config = sl.RMSNormalization.Config()
-    _compare_step_mode(self, config, (16,))
-
-  def test_layer_norm(self):
-    config = sl.LayerNormalization.Config()
-    _compare_step_mode(self, config, (16,))
 
 
 @unittest.skip('Unconformed module: Attention')
@@ -1391,18 +1288,6 @@ def _compare_parametric_float_masked(
       jax_mask,
       err_msg=f'{config.__class__.__qualname__}: masks differ',
   )
-
-
-class MaskedInputNormTest(parameterized.TestCase):
-  """Cross-backend with partially-masked inputs: normalization."""
-
-  def test_rms_norm_masked(self):
-    config = sl.RMSNormalization.Config()
-    _compare_parametric_float_masked(self, config, (16,))
-
-  def test_layer_norm_masked(self):
-    config = sl.LayerNormalization.Config()
-    _compare_parametric_float_masked(self, config, (16,))
 
 
 @unittest.skip('Unconformed module: Attention')

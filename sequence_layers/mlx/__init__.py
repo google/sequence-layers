@@ -21,6 +21,7 @@ from sequence_layers.mlx import initializers as initializers
 # pylint: disable=wildcard-import
 from sequence_layers.mlx._src.convolution import *
 from sequence_layers.mlx._src.dense import *
+from sequence_layers.mlx._src.normalization import *
 from sequence_layers.mlx._src.simple import *
 from sequence_layers.mlx._src.types import *
 

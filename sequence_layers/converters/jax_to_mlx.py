@@ -19,7 +19,7 @@
 
 Each ported module registers its config converters (`register_config_converter`)
 and parameter loaders (`register_converter`) here. Covered modules:
-`convolution`, `dense`, `simple`.
+`convolution`, `dense`, `normalization`, `simple`.
 
 Handles the structural differences between Linen (JAX/Flax) and MLX:
   - Flax `Partitioned` boxes -> unboxed NumPy arrays.
@@ -45,10 +45,12 @@ import mlx.nn as mlx_nn
 import numpy as np
 from sequence_layers.jax import convolution as jax_convolution
 from sequence_layers.jax import dense as jax_dense
+from sequence_layers.jax import normalization as jax_normalization
 from sequence_layers.jax import simple as jax_simple
 from sequence_layers.mlx import initializers as mlx_initializers
 from sequence_layers.mlx._src import convolution as mlx_convolution
 from sequence_layers.mlx._src import dense as mlx_dense
+from sequence_layers.mlx._src import normalization as mlx_normalization
 from sequence_layers.mlx._src import simple as mlx_simple
 from sequence_layers.mlx._src import types as mlx_types
 from sequence_layers.mlx._src import utils as mlx_utils
@@ -361,6 +363,9 @@ def _convert_value(value: Any) -> Any:
 _IGNORED_JAX_ONLY_FIELDS = frozenset({
     # go/keep-sorted start
     'embedding_param_name',
+    # XLA backward-fusion hint (`jax.lax.reduce_precision` at the array's own
+    # dtype) with no MLX counterpart.
+    'guard_against_excess_precision',
     'projectable',
     'rng_collection',
     # go/keep-sorted end
@@ -511,8 +516,8 @@ def load_linen_params(
     linen_params: A Linen param dict from model.init(...)['params'].
     config: The JAX config of the Linen model, or the MLX config of `mlx_model`.
     input_spec: Optional ShapeDType for the input. Defaults to scalar int32 (for
-      token models). Standalone convolution and dense models skip
-      materialization, since their loaders assign parameters directly.
+      token models). Standalone convolution, dense, and normalization models
+      skip materialization, since their loaders assign parameters directly.
     batch_stats: Optional batch_stats dict from model.init(...)['batch_stats'].
     constants: Optional constants dict for layers that need a source sequence
       during materialization (e.g. cross-attention). Sequences and arrays are
@@ -530,6 +535,11 @@ def load_linen_params(
               mlx_convolution.BaseConvTranspose,
               mlx_dense.Dense,
               mlx_dense.EinsumDense,
+              mlx_normalization.L2Normalize,
+              mlx_normalization.LayerNormalization,
+              mlx_normalization.RMSNormalization,
+              mlx_normalization.BatchNormalization,
+              mlx_normalization.GroupNormalization,
           ),
       ):
         # These loaders validate parameters against `config` and assign them
@@ -1021,3 +1031,194 @@ def _register_dense() -> None:
 
 
 _register_dense()
+
+
+# ---------------------------------------------------------------------------
+# normalization
+# ---------------------------------------------------------------------------
+
+
+def _load_scale_bias_norm(
+    mlx_layer: (
+        mlx_normalization.LayerNormalization
+        | mlx_normalization.RMSNormalization
+        | mlx_normalization.GroupNormalization
+    ),
+    linen_params: Mapping[str, Any],
+    config: Any,
+    batch_stats: Any = None,
+) -> None:
+  """Loads Linen `scale` and optional `bias` into an MLX normalization layer.
+
+  Each parameter is checked against the materialized MLX weight when present.
+  Otherwise (e.g. for a standalone layer), the first parameter is checked
+  against `config` (one dimension per normalized axis, and for
+  `GroupNormalization` a channel count divisible by `num_groups`), and the
+  second must match its shape.
+
+  Args:
+    mlx_layer: The MLX normalization layer to load into.
+    linen_params: The unboxed Linen parameters of the layer.
+    config: The JAX or MLX config of the layer.
+    batch_stats: Unused.
+  """
+  del batch_stats
+  is_group_norm = isinstance(mlx_layer, mlx_normalization.GroupNormalization)
+  if is_group_norm or isinstance(config.axis, int):
+    param_ndim = 1
+  else:
+    param_ndim = len(config.axis)
+  # `RMSNormalization.Config` has no `use_bias` field.
+  use_bias = (
+      not isinstance(mlx_layer, mlx_normalization.RMSNormalization)
+      and config.use_bias
+  )
+
+  loaded: dict[str, np.ndarray] = {}
+  for name, enabled in (('scale', config.use_scale), ('bias', use_bias)):
+    if not enabled:
+      if name in linen_params:
+        raise ValueError(
+            f'Unexpected {name!r} parameter when use_{name}=False.'
+        )
+      continue
+    if name not in linen_params:
+      raise ValueError(
+          f'Expected normalization parameter {name!r}, got'
+          f' {sorted(linen_params)}.'
+      )
+    value = np.asarray(linen_params[name])
+    materialized = getattr(mlx_layer, name)
+    if materialized is not None:
+      expected_shape = tuple(materialized.shape)
+    elif loaded:
+      expected_shape = next(iter(loaded.values())).shape
+    else:
+      expected_shape = None
+    if expected_shape is not None:
+      if value.shape != expected_shape:
+        raise ValueError(
+            f'Expected normalization parameter {name!r} of shape'
+            f' {expected_shape}, got {value.shape}.'
+        )
+    elif value.ndim != param_ndim or any(d <= 0 for d in value.shape):
+      raise ValueError(
+          f'Expected normalization parameter {name!r} with {param_ndim}'
+          f' positive dimension(s) for axis={config.axis!r}, got'
+          f' {value.shape}.'
+      )
+    elif is_group_norm and value.shape[0] % config.num_groups:
+      raise ValueError(
+          f'Expected GroupNormalization parameter {name!r} size divisible by'
+          f' num_groups={config.num_groups}, got {value.shape}.'
+      )
+    loaded[name] = value
+
+  for name, value in loaded.items():
+    setattr(mlx_layer, name, mx.array(value))
+
+
+def _load_batch_norm(
+    mlx_layer: mlx_normalization.BatchNormalization,
+    linen_params: Mapping[str, Any],
+    config: Any,
+    batch_stats: Any = None,
+) -> None:
+  """Loads nested Linen `BatchNorm` `params` and `batch_stats` into MLX."""
+  inner_name = config.name or 'BatchNorm_0'
+  if not isinstance(batch_stats, Mapping) or inner_name not in batch_stats:
+    got = None if batch_stats is None else sorted(batch_stats)
+    raise ValueError(
+        f'Expected BatchNormalization batch_stats[{inner_name!r}], got {got}.'
+    )
+  inner_bs = batch_stats[inner_name]
+  if (
+      not isinstance(inner_bs, Mapping)
+      or 'mean' not in inner_bs
+      or 'var' not in inner_bs
+  ):
+    got = sorted(inner_bs) if isinstance(inner_bs, Mapping) else type(inner_bs)
+    raise ValueError(
+        f'Expected BatchNormalization batch_stats[{inner_name!r}] to contain'
+        f" 'mean' and 'var', got {got}."
+    )
+  mean = np.asarray(inner_bs['mean'])
+  var = np.asarray(inner_bs['var'])
+  if mean.ndim != 1 or mean.shape[0] == 0 or var.shape != mean.shape:
+    raise ValueError(
+        "Expected non-empty 1D matching BatchNormalization 'mean' and 'var',"
+        f' got {mean.shape} and {var.shape}.'
+    )
+  if mlx_layer.mean is not None and mean.shape != tuple(mlx_layer.mean.shape):
+    raise ValueError(
+        "Expected BatchNormalization 'mean' of shape"
+        f' {tuple(mlx_layer.mean.shape)}, got {mean.shape}.'
+    )
+  expected_shape = mean.shape
+
+  if config.use_scale or config.use_bias:
+    if not isinstance(linen_params, Mapping) or not isinstance(
+        linen_params.get(inner_name), Mapping
+    ):
+      got = (
+          sorted(linen_params)
+          if isinstance(linen_params, Mapping)
+          else type(linen_params)
+      )
+      raise ValueError(
+          f'Expected BatchNormalization params[{inner_name!r}], got {got}.'
+      )
+    inner_params = linen_params[inner_name]
+  else:
+    inner_params = (
+        linen_params.get(inner_name, {})
+        if isinstance(linen_params, Mapping)
+        else {}
+    )
+
+  loaded: dict[str, mx.array] = {}
+  for attr, enabled in (
+      ('scale', config.use_scale),
+      ('bias', config.use_bias),
+  ):
+    if enabled:
+      if attr not in inner_params:
+        raise ValueError(
+            f'Expected BatchNormalization parameter {attr!r} in'
+            f' params[{inner_name!r}], got {sorted(inner_params)}.'
+        )
+      arr = np.asarray(inner_params[attr])
+      if arr.shape != expected_shape:
+        raise ValueError(
+            f'Expected BatchNormalization {attr!r} of shape {expected_shape},'
+            f' got {arr.shape}.'
+        )
+      loaded[attr] = mx.array(arr)
+    elif attr in inner_params:
+      raise ValueError(f'Unexpected {attr!r} parameter when use_{attr}=False.')
+
+  for attr, arr in loaded.items():
+    setattr(mlx_layer, attr, arr)
+  mlx_layer.mean = mx.array(mean)
+  mlx_layer.var = mx.array(var)
+
+
+def _register_normalization() -> None:
+  """Registers converters for the 5 ported layers in `normalization`."""
+  for name in mlx_normalization.__all__:
+    jax_config_cls = getattr(jax_normalization, name).Config
+    mlx_config_cls = getattr(mlx_normalization, name).Config
+    register_config_converter(
+        jax_config_cls, _dataclass_converter(mlx_config_cls)
+    )
+    if name == 'L2Normalize':
+      loader: ParamConverter = {}
+    elif name == 'BatchNormalization':
+      loader = _load_batch_norm
+    else:
+      loader = _load_scale_bias_norm
+    register_converter(jax_config_cls, loader)
+    register_converter(mlx_config_cls, loader)
+
+
+_register_normalization()
