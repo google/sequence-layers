@@ -130,7 +130,9 @@ scenarios (or a **Full Port** combining them):
     modules.
 12. **Follow JAX's structure**: Use JAX's layer names and module split unless
     there is a reason to diverge (e.g., efficiency or a cleaner typed design),
-    and explain the divergence in the change description.
+    and explain the divergence in the change description. Where parameter or
+    submodule attribute names differ between frameworks, `converters/` maps
+    between them.
 
 ### Testing
 
@@ -181,11 +183,12 @@ scenarios (or a **Full Port** combining them):
 7.  **`test_utils.main()` entry point**: Backend test files end with
     `if __name__ == '__main__': test_utils.main()`, so the test runner is named
     in one place and can be changed there.
-8.  **Expected values and negative controls**: In new shared tests, check
-    against precomputed expected values or an independent reference (e.g.,
-    NumPy, or comparing JAX and MLX outputs), rather than calling `self.nn.<fn>`
-    or re-deriving the layer's formula. Check that each new assertion fails on a
-    known-wrong answer. Keep existing goldens in `jax/*_test.py` as they are.
+8.  **Expected values and negative controls**: In new shared and converter
+    tests, check against precomputed expected values or an independent reference
+    (e.g., NumPy, or comparing JAX and MLX outputs), rather than calling
+    `self.nn.<fn>` or re-deriving the layer's formula. Check that each new
+    assertion fails on a known-wrong answer. Keep existing goldens in
+    `jax/*_test.py` as they are.
 9.  **`ModuleSpecTest`**: Each `<m>_behaviors.py` next to a spec module
     `<m>.py` defines `class ModuleSpecTest(test_utils_spec.ModuleSpecTest)`
     checking `self.sl` against `<m>_spec.ModuleSpec`.
@@ -277,10 +280,11 @@ scenarios (or a **Full Port** combining them):
 **Tests**: Run `pytest` (`pip install -e '.[dev,mlx]'`). As a rule of thumb
 while iterating (run the full test suite before sending a PR):
 
-What you changed            | Test scope
---------------------------- | --------------------------------------------
-Type annotations only       | Static analysis
-`<backend>/**/*.py` only    | That backend's test files
-`specs/_src/*.py`           | Static analysis; backend test files if
-                            | abstract methods or signatures changed
-`specs/**/*_behaviors.py`   | **All** backend test files that inherit them
+What you changed          | Test scope
+------------------------- | --------------------------------------------
+Type annotations only     | Static analysis
+`<backend>/**/*.py` only  | That backend's test files
+`specs/_src/*.py`         | Static analysis; backend test files if
+                          | abstract methods or signatures changed
+`specs/**/*_behaviors.py` | **All** backend test files that inherit them
+`converters/*.py`         | `converters/*_test.py`

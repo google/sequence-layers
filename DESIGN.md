@@ -212,7 +212,7 @@ enforce equivalence in interfaces and behaviors.
 
 ### Package Structure
 
-SequenceLayers supports multiple frameworks (JAX, MLX) via a three-package
+SequenceLayers supports multiple frameworks (JAX, MLX) via a multi-package
 structure:
 
 ```
@@ -233,6 +233,8 @@ mlx/            ← MLX-native implementations
   _src/<m>{,_test}.py       Private implementation modules
   backend.py, typing.py, initializers.py, test_utils.py, ...
                             Public submodules, used by module name
+
+converters/     ← Cross-backend config/weight conversion (jax_to_mlx.py)
 ```
 
 Flat-exported modules live in private `_src/` packages (`<backend>/_src/<m>.py`,
@@ -259,9 +261,9 @@ Flat-exported modules live in private `_src/` packages (`<backend>/_src/<m>.py`,
     discovery (`parameters()`, `load_weights`, `nn.quantize`) sees them.
 *   **Native backend types & external conversion.** Public backend APIs accept
     and return only native framework types; constructors and `Config`s don't
-    check for or convert other backends' types. Cross-backend config, dtype, and
-    weight conversion lives outside backend packages, verified by layer and step
-    parity tests.
+    check for or convert other backends' types. `converters/` maps JAX configs,
+    dtypes, and parameters to MLX, verified by JAX-vs-MLX layer and step parity
+    tests.
 
 See `AGENTS.md` for concrete porting, `ModuleSpec`, testing, and toolchain
 conventions.

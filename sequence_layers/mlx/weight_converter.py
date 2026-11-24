@@ -24,99 +24,6 @@ import mlx.core as mx
 import numpy as np
 
 
-def _unbox_params(params):
-  """Unwrap Flax Partitioned wrappers and convert to numpy.
-
-  Args:
-    params: A Linen param dict (possibly with Partitioned values).
-
-  Returns:
-    A nested dict of numpy arrays.
-  """
-  import jax
-  from flax import linen as nn
-
-  params = nn.unbox(params)
-  return jax.tree_util.tree_map(lambda x: np.array(x), params)
-
-
-def _set_weight(module, attr_name, value):
-  """Set a weight on an MLX module.
-
-  Handles both direct array attributes and nn.Module child params.
-
-  Args:
-    module: An MLX nn.Module.
-    attr_name: Dot-separated attribute path (e.g. '_linear.weight').
-    value: An mx.array value.
-  """
-  parts = attr_name.split('.')
-  obj = module
-  for part in parts[:-1]:
-    obj = getattr(obj, part)
-  setattr(obj, parts[-1], value)
-
-
-def load_linen_params(
-    mlx_model,
-    linen_params,
-    config,
-    *,
-    input_spec=None,
-    batch_stats=None,
-    constants=None,
-):
-  """Load Linen-trained params into an MLX model.
-
-  Uses the config tree to guide the conversion, handling structural
-  differences between Linen and MLX parameter layouts.
-
-  Args:
-    mlx_model: An MLX SequenceLayer (already initialized via
-      config.make(backend='mlx')).
-    linen_params: A Linen param dict from model.init(...)['params'].
-    config: The SequenceLayerConfig used to create both models.
-    input_spec: Optional ShapeDType for the input. Defaults to scalar int32 (for
-      token models). For float models (e.g. convolution), pass
-      ShapeDType((channels,), mx.float32).
-    batch_stats: Optional batch_stats dict from model.init(...)['batch_stats'].
-      Required for BatchNormalization layers.
-    constants: Optional constants dict for layers that need a source sequence
-      during deferred initialization (e.g. cross-attention).
-  """
-  from sequence_layers.mlx import export
-  from sequence_layers.mlx import basic_types as bt
-
-  if input_spec is None:
-    input_spec = bt.ShapeDType((), mx.int32)
-
-  # Materialize deferred layers with a dummy forward pass.
-  # Slice constants to time=1 to match the dummy input.
-  init_constants = None
-  if constants is not None:
-    init_constants = {}
-    for k, v in constants.items():
-      if hasattr(v, 'values') and hasattr(v, 'mask'):
-        # Slice Sequence to time=1.
-        init_constants[k] = bt.Sequence(v.values[:1, :1], v.mask[:1, :1])
-      else:
-        init_constants[k] = v
-  export._materialize_deferred(
-      mlx_model,
-      batch_size=1,
-      input_spec=input_spec,
-      constants=init_constants,
-  )
-
-  # Unbox and convert to numpy.
-  params = _unbox_params(linen_params)
-  bs = _unbox_params(batch_stats) if batch_stats is not None else None
-
-  # Walk the config tree and load params.
-  _load_config(mlx_model, params, config, batch_stats=bs)
-  mx.eval(mlx_model.parameters())
-
-
 def _load_config(mlx_module, linen_params, config, batch_stats=None):
   """Recursively load params guided by config type."""
   from sequence_layers.jax import combinators as jax_comb
@@ -124,7 +31,6 @@ def _load_config(mlx_module, linen_params, config, batch_stats=None):
   from sequence_layers.jax import convolution as jax_conv
   from sequence_layers.jax import dense as jax_dense
   from sequence_layers.jax import normalization as jax_norm
-  from sequence_layers.jax import simple as jax_simple
   from sequence_layers.jax.attention import (
       dot_product_attention as jax_cross_attn,
   )
@@ -182,8 +88,6 @@ def _load_config(mlx_module, linen_params, config, batch_stats=None):
     _load_einsum_dense(mlx_module, linen_params, config)
   elif isinstance(config, jax_cond.Conditioning.Config):
     _load_conditioning(mlx_module, linen_params, config)
-  elif isinstance(config, jax_simple.Embedding.Config):
-    _load_embedding(mlx_module, linen_params, config)
   # Stateless layers (Flatten, Identity, RoPE, pooling, etc.) have no params.
 
 
@@ -536,13 +440,6 @@ def _load_layer_norm(mlx_norm, linen_params, config):
       mlx_norm._manual_scale = mx.array(scale)
     if bias is not None and mlx_norm._manual_bias is not None:
       mlx_norm._manual_bias = mx.array(bias)
-
-
-def _load_embedding(mlx_emb, linen_params, config):
-  """Load Embedding: table [vocab, dim] → same."""
-  embedding = linen_params.get('embedding')
-  if embedding is not None:
-    mlx_emb._embedding.weight = mx.array(embedding)
 
 
 def _load_batch_norm(mlx_bn, linen_params, config, batch_stats=None):

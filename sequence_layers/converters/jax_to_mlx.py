@@ -1,0 +1,689 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Converts JAX SequenceLayers configs and Linen parameters to MLX.
+
+-   `convert_config` returns the MLX config equivalent to a JAX config. It is a
+    standalone function so that configs need no `backend=` argument.
+-   `load_linen_params` copies Linen-trained parameters into an MLX layer.
+
+Each ported module registers its config converters (`register_config_converter`)
+and parameter loaders (`register_converter`) here. Covered modules: `simple`.
+
+Handles the structural differences between Linen (JAX/Flax) and MLX:
+  - Flax `Partitioned` boxes -> unboxed NumPy arrays.
+  - Linen parameter names -> MLX attributes (e.g. `Embedding`'s
+    `embedding_param_name` -> `Embedding.embedding`).
+"""
+
+from collections.abc import Callable, Collection, Mapping
+import dataclasses
+import functools
+import importlib
+import inspect
+from typing import Any
+
+from flax import linen as flax_nn
+import jax
+import jax.numpy as jnp
+import mlx.core as mx
+import mlx.nn as mlx_nn
+import numpy as np
+from sequence_layers.jax import simple as jax_simple
+from sequence_layers.mlx import initializers as mlx_initializers
+from sequence_layers.mlx._src import simple as mlx_simple
+from sequence_layers.mlx._src import types as mlx_types
+from sequence_layers.specs._src import types as types_spec
+
+__all__ = (
+    # go/keep-sorted start
+    'check_unupdated_params',
+    'collect_all_params',
+    'convert_config',
+    'load_linen_params',
+    'map_activation',
+    'map_initializer',
+    'register_config_converter',
+    'register_converter',
+    'to_mx_dtype',
+    # go/keep-sorted end
+)
+
+# ---------------------------------------------------------------------------
+# Value mappings: dtypes, activations, and initializers.
+# ---------------------------------------------------------------------------
+
+
+def to_mx_dtype(dtype: Any) -> mx.Dtype:
+  """Returns the MLX dtype of the arrays that JAX creates for `dtype`.
+
+  This is the only translation of JAX dtypes to MLX dtypes; MLX layers accept
+  only `mx.Dtype`s. `jax.dtypes.canonicalize_dtype` applies first, so the
+  `jax_enable_x64` setting decides 64-bit dtypes: without it, `jnp.float64`
+  maps to `mx.float32`, the dtype of `jnp.zeros(1, jnp.float64)`.
+
+  Args:
+    dtype: A dtype that JAX accepts, such as `jnp.bfloat16`, `np.dtype('int8')`
+      or `'float32'`, or an `mx.Dtype`, which is returned unchanged.
+
+  Raises:
+    ValueError: If MLX has no dtype of the same name.
+  """
+  if isinstance(dtype, mx.Dtype):
+    return dtype
+  name = jax.dtypes.canonicalize_dtype(dtype).name
+  mx_dtype = getattr(mx, 'bool_' if name == 'bool' else name, None)
+  if not isinstance(mx_dtype, mx.Dtype):
+    raise ValueError(f'MLX does not support dtype {dtype!r}.')
+  return mx_dtype
+
+
+def _is_dtype_field(name: str) -> bool:
+  """Returns whether a config field named `name` holds a dtype."""
+  return name == 'dtype' or name.endswith('_dtype')
+
+
+def _is_dtype(value: Any) -> bool:
+  """Returns whether value is a NumPy dtype or a NumPy/JAX scalar type."""
+  if isinstance(value, np.dtype):
+    return True
+  # jnp.float32 is a class whose dtype attribute is np.dtype('float32').
+  return isinstance(value, type) and (
+      issubclass(value, np.generic)
+      or isinstance(getattr(value, 'dtype', None), np.dtype)
+  )
+
+
+# MLX equivalents of JAX activations, each matching the JAX function called
+# with its default arguments. Keyed by identity: Flax re-exports these objects
+# (e.g. flax.linen.relu is jax.nn.relu), jax.nn.swish is jax.nn.silu, and
+# jax.nn.tanh is jnp.tanh.
+_JAX_TO_MLX_ACTIVATIONS: Mapping[Callable[..., Any], Callable[..., Any]] = {
+    # go/keep-sorted start
+    jax.nn.elu: mlx_nn.elu,
+    # jax.nn.gelu defaults to the tanh approximation, as gelu_approx uses.
+    jax.nn.gelu: mlx_nn.gelu_approx,
+    jax.nn.leaky_relu: mlx_nn.leaky_relu,
+    jax.nn.log_sigmoid: mlx_nn.log_sigmoid,
+    jax.nn.log_softmax: mlx_nn.log_softmax,
+    jax.nn.relu6: mlx_nn.relu6,
+    jax.nn.relu: mlx_nn.relu,
+    jax.nn.sigmoid: mx.sigmoid,
+    jax.nn.silu: mlx_nn.silu,
+    # mx.softmax defaults to all axes; jax.nn.softmax to the last one.
+    jax.nn.softmax: functools.partial(mx.softmax, axis=-1),
+    jax.nn.softplus: mlx_nn.softplus,
+    jnp.abs: mx.abs,
+    jnp.exp: mx.exp,
+    jnp.log: mx.log,
+    jnp.tanh: mx.tanh,
+    # go/keep-sorted end
+}
+
+# The jax.nn.initializers factories that return closures, keyed by the
+# closure's __qualname__, with the closure variables to read as arguments.
+_INITIALIZER_FACTORIES: Mapping[str, tuple[str, tuple[str, ...]]] = {
+    'normal.<locals>.init': ('normal', ('stddev',)),
+    'truncated_normal.<locals>.init': (
+        'truncated_normal',
+        ('stddev', 'lower', 'upper'),
+    ),
+    'uniform.<locals>.init': ('uniform', ('scale',)),
+    'variance_scaling.<locals>.init': (
+        'variance_scaling',
+        ('scale', 'mode', 'distribution', 'in_axis', 'out_axis', 'batch_axis'),
+    ),
+}
+
+
+def map_activation(fn: Callable[..., Any] | None) -> Callable[..., Any] | None:
+  """Returns the MLX equivalent of a JAX activation.
+
+  Args:
+    fn: A callable, e.g. `jax.nn.gelu` or `GatedUnit.Config.gate_activation`.
+
+  Returns:
+    The MLX equivalent if `fn` is a supported JAX activation (e.g.
+    `jax.nn.gelu` or its Flax re-export); otherwise `fn` unchanged for
+    backend-agnostic Python or MLX callables (e.g. `lambda x: 2 * x`).
+
+  Raises:
+    ValueError: If `fn` is an unsupported JAX or Flax callable.
+  """
+  if fn is None:
+    return None
+  try:
+    mlx_fn = _JAX_TO_MLX_ACTIVATIONS.get(fn)
+  except TypeError:  # Unhashable callables are not JAX activations.
+    mlx_fn = None
+  if mlx_fn is not None:
+    return mlx_fn
+  target = fn
+  while isinstance(target, (functools.partial, jax.tree_util.Partial)):
+    target = target.func
+  module = getattr(target, '__module__', '') or ''
+  if module.startswith(('jax.', 'flax.', 'sequence_layers.jax.')):
+    raise ValueError(
+        f'Unsupported JAX/Flax activation {fn!r}: register a custom config'
+        ' converter or use a backend-agnostic callable.'
+    )
+  return fn
+
+
+_FLOAT_INITIALIZER_ARGS = frozenset({'stddev', 'lower', 'upper', 'scale'})
+
+
+def _describe_initializer(
+    init: Callable[..., Any],
+) -> tuple[str, dict[str, Any]]:
+  """Describes a `jax.nn.initializers` initializer as a factory call.
+
+  Glorot, LeCun, and He initializers are `variance_scaling` closures, so they
+  are described as `variance_scaling` calls.
+
+  Args:
+    init: An initializer from `jax.nn.initializers` (or its re-export,
+      `flax.linen.initializers`).
+
+  Returns:
+    `(name, kwargs)` such that `mlx_initializers.<name>(**kwargs)` returns an
+    equivalent initializer. The initializer's default dtype is not described.
+
+  Raises:
+    ValueError: If `init` is not a supported `jax.nn.initializers` initializer.
+  """
+  if init is jax.nn.initializers.zeros:
+    return 'zeros_init', {}
+  if init is jax.nn.initializers.ones:
+    return 'ones_init', {}
+  module = getattr(init, '__module__', '') or ''
+  qualname = getattr(init, '__qualname__', '')
+  if module.startswith('jax.') and qualname in _INITIALIZER_FACTORIES:
+    name, arg_names = _INITIALIZER_FACTORIES[qualname]
+    nonlocals = inspect.getclosurevars(init).nonlocals
+    if all(arg in nonlocals for arg in arg_names):
+      kwargs = {}
+      for arg in arg_names:
+        val = nonlocals[arg]
+        if (
+            arg in _FLOAT_INITIALIZER_ARGS
+            and isinstance(val, (jax.Array, np.ndarray, np.generic))
+            and np.ndim(val) == 0
+        ):
+          val = float(val)
+        kwargs[arg] = val
+      return name, kwargs
+  raise ValueError(
+      f'Unsupported initializer {init!r}: expected zeros, ones, or an'
+      ' initializer returned by jax.nn.initializers.normal, uniform,'
+      ' truncated_normal, or variance_scaling (including glorot_*, lecun_*,'
+      ' and he_*).'
+  )
+
+
+def map_initializer(init: Callable[..., Any]) -> Callable[..., Any]:
+  """Returns the `sequence_layers.mlx.initializers` equivalent of `init`.
+
+  A JAX initializer's own default dtype (e.g. `normal(dtype=jnp.bfloat16)`)
+  carries over, mapped by `to_mx_dtype`; layers pass their parameter dtype
+  explicitly, which overrides it.
+
+  Args:
+    init: An initializer from `sequence_layers.mlx.initializers`, which is
+      returned unchanged, or one of these `jax.nn.initializers` (or
+      `flax.linen.initializers`) initializers: `zeros`, `ones`, or one returned
+      by `normal`, `uniform`, `truncated_normal`, or `variance_scaling`
+      (including `glorot_*`, `lecun_*`, and `he_*`).
+
+  Raises:
+    ValueError: If `init` is an unsupported initializer.
+  """
+  if getattr(init, '__module__', None) == mlx_initializers.__name__:
+    return init
+  name, kwargs = _describe_initializer(init)
+  factory = getattr(mlx_initializers, name)
+  dtype_param = inspect.signature(init).parameters.get('dtype')
+  if (
+      'dtype' in inspect.signature(factory).parameters
+      and dtype_param is not None
+      and dtype_param.default not in (None, inspect.Parameter.empty)
+  ):
+    kwargs['dtype'] = to_mx_dtype(dtype_param.default)
+  return factory(**kwargs)
+
+
+# ---------------------------------------------------------------------------
+# Config conversion.
+# ---------------------------------------------------------------------------
+
+ConfigConverter = Callable[[Any], Any]
+_CONFIG_CONVERTERS: dict[type[Any], ConfigConverter] = {}
+
+
+def register_config_converter(
+    jax_config_cls: type[Any], converter: ConfigConverter
+) -> None:
+  """Registers how `convert_config` converts configs of type `jax_config_cls`.
+
+  Args:
+    jax_config_cls: A JAX config class. Lookup is by exact type.
+    converter: Maps a `jax_config_cls` instance to the MLX config.
+  """
+  _CONFIG_CONVERTERS[jax_config_cls] = converter
+
+
+def convert_config(config: Any) -> Any:
+  """Returns the MLX config equivalent to a JAX `SequenceLayerConfig`.
+
+  Fields of the MLX config take the converted JAX field of the same name:
+
+  -   Fields ending in `_init` map via `map_initializer`.
+  -   Fields named `dtype` or ending in `_dtype`, unless None, map via
+      `to_mx_dtype`, as do dtypes elsewhere, so the MLX config holds only
+      `mx.Dtype`s.
+  -   `HashableArray`s become NumPy arrays; `jax.ShapeDtypeStruct`s become
+      `mlx.types.ShapeDType`s; nested configs convert recursively; other
+      callables map via `map_activation`.
+
+  Fields that only the JAX config declares must keep their defaults, except
+  for fields that do not change outputs (e.g. shardings, `rng_collection`,
+  `Embedding.embedding_param_name`), which are dropped. Fields that only the
+  MLX config declares keep their MLX defaults.
+
+  Args:
+    config: A JAX config of a type registered with `register_config_converter`,
+      or an MLX config, which is returned unchanged.
+
+  Raises:
+    ValueError: If no converter is registered for `type(config)`, or if a
+      JAX-only field such as `in_at_least_fp32` differs from its default.
+  """
+  if isinstance(config, mlx_types.SequenceLayerConfig):
+    return config
+  converter = _CONFIG_CONVERTERS.get(type(config))
+  if converter is None:
+    raise ValueError(
+        f'No MLX config converter is registered for {type(config).__module__}.'
+        f'{type(config).__qualname__}. Register one with'
+        ' register_config_converter.'
+    )
+  return converter(config)
+
+
+def _convert_value(value: Any) -> Any:
+  """Converts a JAX config field value to its MLX equivalent."""
+  if value is None or isinstance(value, (bool, int, float, complex, str)):
+    return value
+  if isinstance(value, types_spec.HashableArray):
+    # MLX configs rewrap arrays in mlx.types.HashableArray in __post_init__.
+    return value.to_array()
+  if isinstance(value, jax.ShapeDtypeStruct):
+    return mlx_types.ShapeDType(tuple(value.shape), to_mx_dtype(value.dtype))
+  if _is_dtype(value):
+    return to_mx_dtype(value)
+  if isinstance(value, types_spec.SequenceLayerConfig):
+    return convert_config(value)
+  if isinstance(value, np.ndarray):
+    return value
+  if isinstance(value, tuple) and hasattr(value, '_fields'):  # namedtuple
+    return type(value)(*(_convert_value(v) for v in value))
+  if isinstance(value, (list, tuple)):
+    return type(value)(_convert_value(v) for v in value)
+  if isinstance(value, Mapping):
+    return {k: _convert_value(v) for k, v in value.items()}
+  if callable(value):
+    return map_activation(value)
+  return value
+
+
+# JAX-only config fields that do not change a layer's outputs, so conversion
+# drops them whatever their value. Fields named sharding or ending in _sharding
+# are also dropped.
+_IGNORED_JAX_ONLY_FIELDS = frozenset({
+    # go/keep-sorted start
+    'embedding_param_name',
+    'projectable',
+    'rng_collection',
+    # go/keep-sorted end
+})
+
+
+def _is_ignored_jax_only_field(name: str) -> bool:
+  """Returns whether conversion may drop the JAX-only field `name`."""
+  return (
+      name in _IGNORED_JAX_ONLY_FIELDS
+      or name == 'sharding'
+      or name.endswith('_sharding')
+  )
+
+
+def _field_default(field: dataclasses.Field[Any]) -> Any:
+  """Returns the default value of `field`, or `dataclasses.MISSING`."""
+  if field.default is not dataclasses.MISSING:
+    return field.default
+  if field.default_factory is not dataclasses.MISSING:
+    return field.default_factory()
+  return dataclasses.MISSING
+
+
+def _dataclass_converter(
+    mlx_config_cls: type[Any], ignored_fields: Collection[str] = ()
+) -> ConfigConverter:
+  """Returns a converter that copies same-named fields into `mlx_config_cls`.
+
+  A JAX-only field must hold its default value unless it is in
+  `_IGNORED_JAX_ONLY_FIELDS`, is a sharding, or is in `ignored_fields`. For
+  example, `Gelu.Config(in_at_least_fp32=True)` raises, since the MLX
+  `Gelu.Config` has no `in_at_least_fp32` field.
+
+  Args:
+    mlx_config_cls: The MLX config class to construct.
+    ignored_fields: Further JAX-only fields to drop whatever their value.
+  """
+  mlx_fields = {f.name for f in dataclasses.fields(mlx_config_cls)}
+
+  def convert(config: Any) -> Any:
+    for field in dataclasses.fields(config):
+      if (
+          field.name in mlx_fields
+          or field.name in ignored_fields
+          or _is_ignored_jax_only_field(field.name)
+      ):
+        continue
+      value = getattr(config, field.name)
+      default = _field_default(field)
+      if default is dataclasses.MISSING or value != default:
+        raise ValueError(
+            f'{type(config).__qualname__}.{field.name}={value!r} has no MLX'
+            f' equivalent; {mlx_config_cls.__qualname__} supports only the'
+            f' default, {default!r}.'
+        )
+    jax_fields = {f.name for f in dataclasses.fields(config)}
+    kwargs: dict[str, Any] = {}
+    for field in dataclasses.fields(mlx_config_cls):
+      if not field.init or field.name not in jax_fields:
+        continue
+      value = getattr(config, field.name)
+      if field.name.endswith('_init') and callable(value):
+        kwargs[field.name] = map_initializer(value)
+      elif _is_dtype_field(field.name) and value is not None:
+        # Also maps dtype names, e.g. 'bfloat16', which _convert_value keeps
+        # as strings.
+        kwargs[field.name] = to_mx_dtype(value)
+      else:
+        kwargs[field.name] = _convert_value(value)
+    return mlx_config_cls(**kwargs)
+
+  return convert
+
+
+# ---------------------------------------------------------------------------
+# Parameter loading.
+# ---------------------------------------------------------------------------
+
+
+def _unbox_params(params: Any) -> Any:
+  """Returns `params` with Flax `Partitioned` boxes removed, as NumPy arrays.
+
+  Args:
+    params: A Linen parameter dict, possibly with `Partitioned` values.
+  """
+  params = flax_nn.unbox(params)
+  return jax.tree_util.tree_map(
+      lambda x: x if isinstance(x, np.ndarray) else np.asarray(x), params
+  )
+
+
+def _set_weight(module: Any, attr_name: str, value: Any) -> None:
+  """Sets a weight on an MLX module or on one of its child modules.
+
+  Args:
+    module: An MLX nn.Module.
+    attr_name: Dot-separated attribute path (e.g. '_linear.weight').
+    value: An mx.array value.
+  """
+  parts = attr_name.split('.')
+  obj = module
+  for part in parts[:-1]:
+    obj = getattr(obj, part)
+  setattr(obj, parts[-1], value)
+
+
+def _materialize(
+    model: Any,
+    input_spec: Any,
+    constants: mlx_types.Constants | None,
+) -> None:
+  """Creates lazily-initialized parameters with a dummy call."""
+  spec = mlx_types.ShapeDType(
+      tuple(input_spec.shape), to_mx_dtype(input_spec.dtype)
+  )
+  block_size = model.block_size
+  x = mlx_types.Sequence(
+      mx.zeros((1, block_size) + spec.shape, dtype=spec.dtype),
+      mx.ones((1, block_size), dtype=mx.bool_),
+  )
+  if model.supports_step:
+    state = model.get_initial_state(
+        1, spec, training=False, constants=constants
+    )
+    model.step(x, state, training=False, constants=constants)
+  else:
+    model.layer(x, training=False, constants=constants)
+
+
+def load_linen_params(
+    mlx_model: Any,
+    linen_params: Any,
+    config: Any,
+    *,
+    input_spec: Any = None,
+    batch_stats: Any = None,
+    constants: mlx_types.Constants | None = None,
+    skip_materialization: bool = False,
+) -> None:
+  """Loads Linen-trained parameters into an MLX model.
+
+  The config tree selects the registered loader for each layer, which handles
+  differences between the Linen and MLX parameter layouts.
+
+  Args:
+    mlx_model: An MLX SequenceLayer, e.g. `convert_config(config).make()`.
+    linen_params: A Linen param dict from model.init(...)['params'].
+    config: The JAX config of the Linen model, or the MLX config of `mlx_model`.
+    input_spec: Optional ShapeDType for the input. Defaults to scalar int32 (for
+      token models). For float models, pass e.g. ShapeDType((channels,),
+      mx.float32).
+    batch_stats: Optional batch_stats dict from model.init(...)['batch_stats'].
+    constants: Optional constants dict for layers that need a source sequence
+      during materialization (e.g. cross-attention). Sequences and arrays are
+      sliced to batch 1, and Sequences to `block_size` timesteps, to match the
+      dummy input.
+    skip_materialization: If True, skip the dummy step that creates
+      lazily-initialized parameters before loading.
+  """
+  if not skip_materialization:
+    if input_spec is None:
+      input_spec = mlx_types.ShapeDType((), mx.int32)
+    init_constants = None
+    if constants is not None:
+      block_size = mlx_model.block_size
+      init_constants = {}
+      for k, v in constants.items():
+        if isinstance(v, mlx_types.Sequence):
+          init_constants[k] = mlx_types.Sequence(
+              v.values[:1, :block_size], v.mask[:1, :block_size]
+          )
+        elif isinstance(v, mx.array) and v.ndim >= 1:
+          init_constants[k] = v[:1]
+        else:
+          init_constants[k] = v
+    _materialize(mlx_model, input_spec, init_constants)
+
+  params = _unbox_params(linen_params)
+  bs = _unbox_params(batch_stats) if batch_stats is not None else None
+
+  # Walk the config tree and load params.
+  _load_config(mlx_model, params, config, batch_stats=bs)
+  mx.eval(mlx_model.parameters())
+
+
+def collect_all_params(module: Any) -> dict[tuple[str, ...], mx.array]:
+  """Returns all parameters of `module`, including those in plain lists."""
+  params = {}
+
+  def _recurse(obj: Any, path: tuple[str, ...]) -> None:
+    if isinstance(obj, mx.array):
+      params[path] = obj
+    elif isinstance(obj, mlx_nn.Module):
+      _recurse(obj.parameters(), path)
+    elif isinstance(obj, dict):
+      for k, v in obj.items():
+        _recurse(v, path + (k,))
+    elif isinstance(obj, list):
+      for i, v in enumerate(obj):
+        _recurse(v, path + (str(i),))
+
+  _recurse(module, ())
+  return params
+
+
+def check_unupdated_params(
+    module: Any, params_before: Mapping[tuple[str, ...], mx.array]
+) -> list[tuple[str, ...]]:
+  """Returns the paths of `params_before` arrays that `module` still holds."""
+  params_after = collect_all_params(module)
+  unupdated = []
+  for k in params_before:
+    if k in params_after and id(params_before[k]) == id(params_after[k]):
+      unupdated.append(k)
+  return unupdated
+
+
+# A parameter loader called as fn(mlx_layer, linen_params, config,
+# batch_stats=...), or a mapping from Linen parameter name to
+# (mlx_attribute_path, transpose).
+ParamConverter = Callable[..., None] | Mapping[str, tuple[str, bool]]
+_MLX_CONVERTERS: dict[Any, ParamConverter] = {}
+
+
+def register_converter(config_cls: Any, mapping_or_fn: ParamConverter) -> None:
+  """Registers a converter for a given Config class."""
+  _MLX_CONVERTERS[config_cls] = mapping_or_fn
+
+
+def _load_config(
+    mlx_module: Any, linen_params: Any, config: Any, batch_stats: Any = None
+) -> None:
+  """Loads parameters into `mlx_module` with the loader for `config`.
+
+  `config` is the JAX config of the Linen layer or the MLX config of
+  `mlx_module` (e.g. `convert_config(jax_config)`). An MLX config whose JAX
+  counterpart has a registered loader uses that loader. A loader registered
+  with `register_converter` is either a mapping from Linen parameter names to
+  MLX attributes or a function, which can remap parameters for layers whose
+  Linen and MLX structures differ and call `load_linen_params` on sublayers.
+
+  Args:
+    mlx_module: The MLX layer to load parameters into.
+    linen_params: The unboxed Linen parameters of the matching JAX layer.
+    config: The JAX or MLX config of the layer.
+    batch_stats: The unboxed Linen batch statistics of the layer, if any.
+
+  Raises:
+    ValueError: If no converter is registered for the config.
+  """
+  config_cls = type(config)
+  original_config_cls = config_cls
+  if '.mlx.' in config_cls.__module__:
+    jax_module_name = config_cls.__module__.replace(
+        '.mlx._src.', '.jax.'
+    ).replace('.mlx.', '.jax.')
+    try:
+      jax_module = importlib.import_module(jax_module_name)
+      obj = jax_module
+      for part in config_cls.__qualname__.split('.'):
+        obj = getattr(obj, part)
+      config_cls = obj
+    except (ImportError, AttributeError):
+      pass  # Fall back to the actual class if JAX counterpart not found
+
+  mapping_or_fn = _MLX_CONVERTERS.get(config_cls)
+
+  if mapping_or_fn is None and original_config_cls != config_cls:
+    mapping_or_fn = _MLX_CONVERTERS.get(original_config_cls)
+
+  if mapping_or_fn is None:
+    raise ValueError(f'No converter registered for config type: {config_cls}')
+
+  if callable(mapping_or_fn):
+    # Custom function fallback
+    mapping_or_fn(mlx_module, linen_params, config, batch_stats=batch_stats)
+  else:
+    # Declarative mapping (dict)
+    for jax_name, (mlx_path, transpose) in mapping_or_fn.items():
+      if jax_name in linen_params:
+        val = mx.array(linen_params[jax_name])
+        if transpose:
+          val = val.T
+        _set_weight(mlx_module, mlx_path, val)
+
+
+# ---------------------------------------------------------------------------
+# simple
+# ---------------------------------------------------------------------------
+
+
+def _load_embedding(
+    mlx_embedding: mlx_simple.Embedding,
+    linen_params: Mapping[str, Any],
+    config: Any,
+    batch_stats: Any = None,
+) -> None:
+  """Loads the `[num_embeddings, dimension]` Embedding table unchanged."""
+  del batch_stats
+  # Only the JAX config can rename the parameter.
+  param_name = (
+      config.embedding_param_name
+      if isinstance(config, jax_simple.Embedding.Config)
+      else 'embedding'
+  )
+  if param_name not in linen_params:
+    raise ValueError(
+        f'Expected Embedding parameter {param_name!r}, got'
+        f' {sorted(linen_params)}.'
+    )
+  embedding = linen_params[param_name]
+  expected_shape = (config.num_embeddings, config.dimension)
+  if tuple(embedding.shape) != expected_shape:
+    raise ValueError(
+        f'Expected Embedding parameter {param_name!r} of shape'
+        f' {expected_shape}, got {embedding.shape}.'
+    )
+  mlx_embedding.embedding = mx.array(embedding)
+
+
+def _register_simple() -> None:
+  """Registers converters for every layer in `simple`."""
+  for name in mlx_simple.__all__:
+    jax_config_cls = getattr(jax_simple, name).Config
+    mlx_config_cls = getattr(mlx_simple, name).Config
+    register_config_converter(
+        jax_config_cls, _dataclass_converter(mlx_config_cls)
+    )
+    loader = _load_embedding if name == 'Embedding' else {}
+    register_converter(jax_config_cls, loader)
+    register_converter(mlx_config_cls, loader)
+
+
+_register_simple()

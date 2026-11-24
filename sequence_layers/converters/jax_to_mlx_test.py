@@ -1,0 +1,1594 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Tests for jax_to_mlx: config conversion and Linen parameter loading."""
+
+import collections
+from collections.abc import Mapping
+import dataclasses
+import functools
+import math
+from typing import Any, cast, override
+
+from absl.testing import absltest
+from absl.testing import parameterized
+import flax
+import flax.linen as nn
+import jax
+import jax.numpy as jnp
+import mlx.core as mx
+import mlx.nn as mlx_nn
+import mlx.utils
+import numpy as np
+from sequence_layers.converters import jax_to_mlx
+from sequence_layers.jax import simple as jax_simple
+from sequence_layers.jax._src import types as jax_types
+from sequence_layers.mlx import initializers as mlx_initializers
+from sequence_layers.mlx._src import simple as mlx_simple
+from sequence_layers.mlx._src import types as mlx_types
+
+
+def _times_three_plus_one(v):
+  # Backend-agnostic: works on jax.Array and mx.array alike.
+  return v * 3.0 + 1.0
+
+
+class _UnhashableDouble:
+  """A callable that defines __eq__ without __hash__, so it is unhashable."""
+
+  def __eq__(self, other: object) -> bool:
+    return isinstance(other, _UnhashableDouble)
+
+  def __call__(self, v):
+    return 2.0 * v
+
+
+def _jax_sequence(values: np.ndarray, mask: np.ndarray) -> jax_types.Sequence:
+  return jax_types.Sequence(jnp.asarray(values), jnp.asarray(mask))
+
+
+def _jax_apply(layer, variables, x: jax_types.Sequence) -> jax_types.Sequence:
+  # Annotates the Sequence that apply returns for this layer.
+  return layer.apply(variables, x, training=False)
+
+
+def _assert_parameters_visible(
+    mlx_layer: mlx_nn.Module, jax_params: Mapping[str, Any]
+) -> None:
+  """Checks that MLX `parameters()` has each Linen leaf, up to transpose."""
+  jax_leaves = jax.tree_util.tree_leaves(nn.unbox(jax_params))
+  flat_mlx = cast(
+      list[tuple[str, mx.array]], mlx.utils.tree_flatten(mlx_layer.parameters())
+  )
+  mlx_leaves = [v for _, v in flat_mlx]
+  if len(mlx_leaves) != len(jax_leaves):
+    raise AssertionError(
+        f'MLX parameters() exposed {len(mlx_leaves)} leaves vs'
+        f' {len(jax_leaves)} JAX Linen parameter leaves.'
+    )
+  mlx_shapes = sorted(tuple(sorted(a.shape)) for a in mlx_leaves)
+  jax_shapes = sorted(tuple(sorted(a.shape)) for a in jax_leaves)
+  if mlx_shapes != jax_shapes:
+    raise AssertionError(
+        f'MLX parameter sorted-dim shapes {mlx_shapes} != JAX {jax_shapes}.'
+    )
+
+
+# For each simple layer: a JAX config with non-default fields where possible,
+# and the MLX config that convert_config should return, written out by hand.
+_CONVERSION_CASES = {
+    'Abs': (
+        jax_simple.Abs.Config(name='abs'),
+        mlx_simple.Abs.Config(name='abs'),
+    ),
+    'Add': (
+        jax_simple.Add.Config(shift=np.array([1.0, -2.0]), name='add'),
+        mlx_simple.Add.Config(shift=np.array([1.0, -2.0]), name='add'),
+    ),
+    'Cast': (
+        jax_simple.Cast.Config(jnp.bfloat16, name='cast'),
+        mlx_simple.Cast.Config(mx.bfloat16, name='cast'),
+    ),
+    'CheckpointName': (
+        jax_simple.CheckpointName.Config('ckpt', name='cn'),
+        mlx_simple.CheckpointName.Config('ckpt', name='cn'),
+    ),
+    'Downsample1D': (
+        jax_simple.Downsample1D.Config(rate=3, name='down'),
+        mlx_simple.Downsample1D.Config(rate=3, name='down'),
+    ),
+    'Dropout': (
+        # rng_collection is JAX-only and is dropped.
+        jax_simple.Dropout.Config(
+            rate=0.25, broadcast_dims=(1,), rng_collection='noise', name='do'
+        ),
+        mlx_simple.Dropout.Config(rate=0.25, broadcast_dims=(1,), name='do'),
+    ),
+    'Elu': (
+        jax_simple.Elu.Config(alpha=0.5, name='elu'),
+        mlx_simple.Elu.Config(alpha=0.5, name='elu'),
+    ),
+    'Embedding': (
+        # embedding_sharding, embedding_param_name, and projectable are
+        # JAX-only and are dropped.
+        jax_simple.Embedding.Config(
+            dimension=8,
+            num_embeddings=16,
+            compute_dtype=jnp.bfloat16,
+            param_dtype=jnp.float16,
+            embedding_init=nn.initializers.zeros_init(),
+            embedding_sharding=(None, 'model'),
+            embedding_param_name='table',
+            projectable=False,
+            name='emb',
+        ),
+        mlx_simple.Embedding.Config(
+            dimension=8,
+            num_embeddings=16,
+            compute_dtype=mx.bfloat16,
+            param_dtype=mx.float16,
+            embedding_init=mlx_initializers.zeros,
+            name='emb',
+        ),
+    ),
+    'Exp': (
+        jax_simple.Exp.Config(name='exp'),
+        mlx_simple.Exp.Config(name='exp'),
+    ),
+    'ExpandDims': (
+        jax_simple.ExpandDims.Config(axis=(0, -1), name='ed'),
+        mlx_simple.ExpandDims.Config(axis=(0, -1), name='ed'),
+    ),
+    'Flatten': (
+        jax_simple.Flatten.Config(name='flat'),
+        mlx_simple.Flatten.Config(name='flat'),
+    ),
+    'GatedLinearUnit': (
+        jax_simple.GatedLinearUnit.Config(name='glu'),
+        mlx_simple.GatedLinearUnit.Config(name='glu'),
+    ),
+    'GatedTanhUnit': (
+        jax_simple.GatedTanhUnit.Config(name='gtu'),
+        mlx_simple.GatedTanhUnit.Config(name='gtu'),
+    ),
+    'GatedUnit': (
+        jax_simple.GatedUnit.Config(
+            jax.nn.swish, None, name='gu', interleave=True
+        ),
+        mlx_simple.GatedUnit.Config(
+            mlx_nn.silu, None, name='gu', interleave=True
+        ),
+    ),
+    'Gelu': (
+        jax_simple.Gelu.Config(approximate=False, name='gelu'),
+        mlx_simple.Gelu.Config(approximate=False, name='gelu'),
+    ),
+    'Identity': (
+        jax_simple.Identity.Config(name='id'),
+        mlx_simple.Identity.Config(name='id'),
+    ),
+    'Lambda': (
+        jax_simple.Lambda.Config(
+            jnp.tanh,
+            mask_required=False,
+            expected_input_spec=jax.ShapeDtypeStruct((3,), jnp.int32),
+            name='lambda',
+        ),
+        mlx_simple.Lambda.Config(
+            mx.tanh,
+            mask_required=False,
+            expected_input_spec=mlx_types.ShapeDType((3,), mx.int32),
+            name='lambda',
+        ),
+    ),
+    'LeakyRelu': (
+        jax_simple.LeakyRelu.Config(negative_slope=0.2, name='lrelu'),
+        mlx_simple.LeakyRelu.Config(negative_slope=0.2, name='lrelu'),
+    ),
+    'Log': (
+        jax_simple.Log.Config(name='log'),
+        mlx_simple.Log.Config(name='log'),
+    ),
+    'Logging': (
+        jax_simple.Logging.Config(
+            prefix='p', dump_tensors=True, layer_format_str='{prefix}'
+        ),
+        mlx_simple.Logging.Config(
+            prefix='p', dump_tensors=True, layer_format_str='{prefix}'
+        ),
+    ),
+    'MaskInvalid': (
+        jax_simple.MaskInvalid.Config(name='mi'),
+        mlx_simple.MaskInvalid.Config(name='mi'),
+    ),
+    'OneHot': (
+        jax_simple.OneHot.Config(depth=7, compute_dtype=jnp.int32, name='oh'),
+        mlx_simple.OneHot.Config(depth=7, compute_dtype=mx.int32, name='oh'),
+    ),
+    'Relu': (
+        jax_simple.Relu.Config(name='relu'),
+        mlx_simple.Relu.Config(name='relu'),
+    ),
+    'Reshape': (
+        jax_simple.Reshape.Config(output_shape=[2, 3], name='rs'),
+        mlx_simple.Reshape.Config(output_shape=[2, 3], name='rs'),
+    ),
+    'Scale': (
+        jax_simple.Scale.Config(scale=2.5, name='scale'),
+        mlx_simple.Scale.Config(scale=2.5, name='scale'),
+    ),
+    'Sigmoid': (
+        jax_simple.Sigmoid.Config(name='sig'),
+        mlx_simple.Sigmoid.Config(name='sig'),
+    ),
+    'Softmax': (
+        jax_simple.Softmax.Config(axis=-2, name='sm'),
+        mlx_simple.Softmax.Config(axis=-2, name='sm'),
+    ),
+    'Softplus': (
+        jax_simple.Softplus.Config(name='sp'),
+        mlx_simple.Softplus.Config(name='sp'),
+    ),
+    'Squeeze': (
+        jax_simple.Squeeze.Config(axis=-1, name='sq'),
+        mlx_simple.Squeeze.Config(axis=-1, name='sq'),
+    ),
+    'Swish': (
+        jax_simple.Swish.Config(name='swish'),
+        mlx_simple.Swish.Config(name='swish'),
+    ),
+    'Tanh': (
+        jax_simple.Tanh.Config(name='tanh'),
+        mlx_simple.Tanh.Config(name='tanh'),
+    ),
+    'Transpose': (
+        jax_simple.Transpose.Config(axes=(3, 2), name='tr'),
+        mlx_simple.Transpose.Config(axes=(3, 2), name='tr'),
+    ),
+    'Upsample1D': (
+        jax_simple.Upsample1D.Config(rate=2, name='up1'),
+        mlx_simple.Upsample1D.Config(rate=2, name='up1'),
+    ),
+    'Upsample2D': (
+        jax_simple.Upsample2D.Config(rate=(2, 3), name='up2'),
+        mlx_simple.Upsample2D.Config(rate=(2, 3), name='up2'),
+    ),
+}
+
+
+class ConvertConfigTest(parameterized.TestCase):
+
+  def test_cases_cover_every_simple_layer(self):
+    self.assertSameElements(_CONVERSION_CASES, mlx_simple.__all__)
+
+  @parameterized.named_parameters(
+      (name, jax_config, expected)
+      for name, (jax_config, expected) in sorted(_CONVERSION_CASES.items())
+  )
+  def test_convert_config(self, jax_config, expected):
+    mlx_config = jax_to_mlx.convert_config(jax_config)
+    self.assertIs(type(mlx_config), type(expected))
+    self.assertEqual(mlx_config, expected)
+
+  def test_dtype_cases_cover_every_simple_dtype_field(self):
+    # The fields test_converted_dtypes_are_mlx_dtypes sets.
+    dtype_fields = set()
+    for name in mlx_simple.__all__:
+      for field in dataclasses.fields(getattr(mlx_simple, name).Config):
+        if field.name.endswith(('dtype', 'expected_input_spec')):
+          dtype_fields.add(f'{name}.{field.name}')
+    self.assertEqual(
+        dtype_fields,
+        {
+            'Cast.dtype',
+            'Embedding.compute_dtype',
+            'Embedding.param_dtype',
+            'Lambda.expected_input_spec',
+            'OneHot.compute_dtype',
+        },
+    )
+
+  @parameterized.named_parameters(
+      ('jnp_type', jnp.bfloat16, mx.bfloat16),
+      ('np_dtype', np.dtype('float16'), mx.float16),
+      ('np_type', np.int32, mx.int32),
+      ('name', 'uint8', mx.uint8),
+      # Canonicalized: tests run without jax_enable_x64.
+      ('canonicalized', jnp.float64, mx.float32),
+  )
+  def test_converted_dtypes_are_mlx_dtypes(self, jax_dtype, expected):
+    mlx_configs = {
+        'Cast.dtype': jax_to_mlx.convert_config(
+            jax_simple.Cast.Config(jax_dtype)
+        ),
+        'OneHot.compute_dtype': jax_to_mlx.convert_config(
+            jax_simple.OneHot.Config(3, compute_dtype=jax_dtype)
+        ),
+        'Embedding.compute_dtype': jax_to_mlx.convert_config(
+            jax_simple.Embedding.Config(
+                dimension=2, num_embeddings=3, compute_dtype=jax_dtype
+            )
+        ),
+        'Embedding.param_dtype': jax_to_mlx.convert_config(
+            jax_simple.Embedding.Config(
+                dimension=2, num_embeddings=3, param_dtype=jax_dtype
+            )
+        ),
+        'Lambda.expected_input_spec': jax_to_mlx.convert_config(
+            jax_simple.Lambda.Config(
+                jnp.abs,
+                expected_input_spec=jax.ShapeDtypeStruct((2,), jax_dtype),
+            )
+        ),
+    }
+    for path, mlx_config in mlx_configs.items():
+      with self.subTest(path):
+        value = getattr(mlx_config, path.split('.')[1])
+        if isinstance(value, mlx_types.ShapeDType):
+          value = value.dtype
+        # The type itself, so that an __eq__ across dtype kinds cannot pass.
+        self.assertIs(type(value), mx.Dtype)
+        self.assertEqual(value, expected)
+
+  def test_converted_none_dtype_stays_none(self):
+    # Embedding's compute_dtype=None means "use param_dtype" on both backends.
+    mlx_config = jax_to_mlx.convert_config(
+        jax_simple.Embedding.Config(
+            dimension=2, num_embeddings=3, compute_dtype=None
+        )
+    )
+    self.assertIsNone(mlx_config.compute_dtype)
+    self.assertIs(type(mlx_config.param_dtype), mx.Dtype)
+
+  def test_mlx_config_is_returned_unchanged(self):
+    mlx_config = mlx_simple.Scale.Config(scale=2.0)
+    self.assertIs(jax_to_mlx.convert_config(mlx_config), mlx_config)
+
+  def test_mlx_src_config_resolves_to_jax_registered_converter(self):
+    # Registering only a JAX config class still serves its mlx._src.* peer.
+    saved = jax_to_mlx._MLX_CONVERTERS.pop(mlx_simple.Embedding.Config)  # pylint: disable=protected-access
+    try:
+      mlx_config = mlx_simple.Embedding.Config(dimension=4, num_embeddings=6)
+      table = np.arange(24, dtype=np.float32).reshape(6, 4)
+      mlx_layer = mlx_config.make()
+      jax_to_mlx.load_linen_params(mlx_layer, {'embedding': table}, mlx_config)
+      np.testing.assert_array_equal(np.array(mlx_layer.embedding), table)
+    finally:
+      jax_to_mlx.register_converter(mlx_simple.Embedding.Config, saved)
+
+  def test_parameter_visibility_rejects_private_attribute(self):
+    # MLX nn.Module.parameters() omits _-prefixed attributes; the shared
+    # parity harness catches any converter or layer that stores weights there.
+    class PrivateParamModule(mlx_nn.Module):
+
+      def __init__(self):
+        super().__init__()
+        self._hidden = mx.zeros((4, 3))
+
+    with self.assertRaises(AssertionError):
+      _assert_parameters_visible(
+          PrivateParamModule(), {'hidden': np.zeros((4, 3), dtype=np.float32)}
+      )
+
+  def test_unregistered_config_raises(self):
+    # Affine is JAX-only.
+    with self.assertRaisesRegex(ValueError, 'No MLX config converter'):
+      jax_to_mlx.convert_config(jax_simple.Affine.Config())
+
+  def test_registered_config_converter_is_used(self):
+    class FakeJaxConfig:
+      pass
+
+    expected = mlx_simple.Identity.Config(name='registered')
+    jax_to_mlx.register_config_converter(FakeJaxConfig, lambda c: expected)
+    self.addCleanup(jax_to_mlx._CONFIG_CONVERTERS.pop, FakeJaxConfig)  # pylint: disable=protected-access
+    self.assertIs(jax_to_mlx.convert_config(FakeJaxConfig()), expected)
+
+  @parameterized.named_parameters(
+      ('gelu', jax_simple.Gelu.Config(in_at_least_fp32=True), 'Gelu'),
+      ('softmax', jax_simple.Softmax.Config(in_at_least_fp32=True), 'Softmax'),
+      (
+          'gated_linear_unit',
+          jax_simple.GatedLinearUnit.Config(in_at_least_fp32=True),
+          'GatedLinearUnit',
+      ),
+  )
+  def test_non_default_jax_only_field_raises(self, jax_config, layer_name):
+    with self.assertRaisesRegex(
+        ValueError, rf'{layer_name}\.Config\.in_at_least_fp32=True'
+    ):
+      jax_to_mlx.convert_config(jax_config)
+
+  def test_default_jax_only_field_converts(self):
+    # Negative control for test_non_default_jax_only_field_raises. The Dropout
+    # and Embedding cases in _CONVERSION_CASES cover fields that conversion
+    # drops whatever their value.
+    self.assertEqual(
+        jax_to_mlx.convert_config(
+            jax_simple.Gelu.Config(in_at_least_fp32=False, name='g')
+        ),
+        mlx_simple.Gelu.Config(name='g'),
+    )
+
+  def test_ignored_fields_argument_drops_jax_only_field(self):
+    convert = jax_to_mlx._dataclass_converter(  # pylint: disable=protected-access
+        mlx_simple.Gelu.Config, ignored_fields=('in_at_least_fp32',)
+    )
+    self.assertEqual(
+        convert(jax_simple.Gelu.Config(in_at_least_fp32=True)),
+        mlx_simple.Gelu.Config(),
+    )
+
+  def test_embedding_default_init_has_unit_norm_rows(self):
+    # flax.linen.linear.default_embed_init draws N(0, 1 / dimension) entries, so
+    # each embedding has an expected squared norm of 1. For dimension 64 the
+    # entry stddev is 1/8; LeCun normal (fan_in = num_embeddings) would give
+    # 1/sqrt(2048) ~ 0.022.
+    jax_config = jax_simple.Embedding.Config(dimension=64, num_embeddings=2048)
+    mlx_config = jax_to_mlx.convert_config(jax_config)
+    table = np.array(mlx_config.embedding_init(None, (2048, 64), mx.float32))
+    self.assertEqual(table.shape, (2048, 64))
+    self.assertAlmostEqual(float(table.std()), 0.125, delta=0.005)
+    self.assertAlmostEqual(float(table.mean()), 0.0, delta=0.005)
+
+  def test_convert_value_containers(self):
+    pair_cls = collections.namedtuple('Pair', ('config', 'dtype'))
+    arr = np.array([1.0, 2.0], dtype=np.float32)
+    converted = jax_to_mlx._convert_value({  # pylint: disable=protected-access
+        'nested': jax_simple.Relu.Config(name='r'),
+        'pair': pair_cls(jax_simple.Identity.Config(), jnp.bfloat16),
+        'dtype': jnp.float16,
+        'arr': arr,
+        'items': [jnp.int8],
+    })
+    self.assertEqual(converted['nested'], mlx_simple.Relu.Config(name='r'))
+    self.assertEqual(
+        converted['pair'], pair_cls(mlx_simple.Identity.Config(), mx.bfloat16)
+    )
+    self.assertIsInstance(converted['pair'], pair_cls)
+    self.assertEqual(converted['dtype'], mx.float16)
+    self.assertIs(converted['arr'], arr)
+    self.assertEqual(converted['items'], [mx.int8])
+
+
+class MapInitializerTest(parameterized.TestCase):
+
+  @parameterized.named_parameters(
+      ('normal', nn.initializers.normal(0.5), 0.5),
+      # Uniform on [0, 0.3) has stddev 0.3 / sqrt(12).
+      ('uniform', nn.initializers.uniform(0.3), 0.3 / np.sqrt(12.0)),
+      # variance_scaling(2.0, 'fan_out', 'normal') on [1000, 50]: 2 / 50.
+      (
+          'variance_scaling',
+          nn.initializers.variance_scaling(2.0, 'fan_out', 'normal'),
+          0.2,
+      ),
+  )
+  def test_mapped_initializer_stddev(self, jax_init, expected_stddev):
+    mlx_init = jax_to_mlx.map_initializer(jax_init)
+    sample = np.array(mlx_init(mx.random.key(0), (1000, 50), mx.float32))
+    self.assertEqual(sample.dtype, np.float32)
+    self.assertAlmostEqual(
+        float(sample.std()), expected_stddev, delta=0.03 * expected_stddev
+    )
+
+  @parameterized.named_parameters(
+      ('zeros', nn.initializers.zeros, 0.0),
+      ('zeros_init', nn.initializers.zeros_init(), 0.0),
+      ('ones', nn.initializers.ones, 1.0),
+      ('ones_init', nn.initializers.ones_init(), 1.0),
+  )
+  def test_constant_initializers(self, jax_init, value):
+    mlx_init = jax_to_mlx.map_initializer(jax_init)
+    np.testing.assert_array_equal(
+        np.array(mlx_init(None, (2, 3), mx.float16)),
+        np.full((2, 3), value, np.float16),
+    )
+
+  @parameterized.named_parameters(
+      ('normal', nn.initializers.normal(0.5), mlx_initializers.normal(0.5)),
+      (
+          'uniform',
+          nn.initializers.uniform(0.3),
+          mlx_initializers.uniform(0.3),
+      ),
+      (
+          'truncated_normal',
+          nn.initializers.truncated_normal(0.2, lower=-1.0, upper=3.0),
+          mlx_initializers.truncated_normal(0.2, lower=-1.0, upper=3.0),
+      ),
+      (
+          # flax.linen.linear.default_embed_init is
+          # variance_scaling(1.0, 'fan_in', 'normal', out_axis=0).
+          'default_embed_init',
+          nn.linear.default_embed_init,
+          mlx_initializers.variance_scaling(
+              1.0, 'fan_in', 'normal', out_axis=0
+          ),
+      ),
+      (
+          'lecun_normal',
+          nn.initializers.lecun_normal(),
+          mlx_initializers.variance_scaling(1.0, 'fan_in', 'truncated_normal'),
+      ),
+      (
+          'glorot_uniform_custom_axes',
+          nn.initializers.glorot_uniform(in_axis=0, out_axis=(1, 2)),
+          mlx_initializers.variance_scaling(
+              1.0, 'fan_avg', 'uniform', in_axis=0, out_axis=(1, 2)
+          ),
+      ),
+      (
+          'he_normal',
+          nn.initializers.he_normal(),
+          mlx_initializers.variance_scaling(2.0, 'fan_in', 'truncated_normal'),
+      ),
+  )
+  def test_mapped_initializer_matches_mlx_factory(self, jax_init, expected):
+    # Equal samples from the same key show that the JAX initializer's
+    # arguments were read and passed to the right MLX factory.
+    mlx_init = jax_to_mlx.map_initializer(jax_init)
+    key = mx.random.key(0)
+    np.testing.assert_array_equal(
+        np.array(mlx_init(key, (4, 6, 8), mx.float32)),
+        np.array(expected(key, (4, 6, 8), mx.float32)),
+    )
+
+  def test_zero_d_jax_array_args(self):
+    key = mx.random.key(0)
+    cases = [
+        (
+            nn.initializers.normal(jnp.asarray(0.5)),
+            mlx_initializers.normal(0.5),
+        ),
+        (
+            nn.initializers.uniform(jnp.asarray(0.3)),
+            mlx_initializers.uniform(0.3),
+        ),
+        (
+            nn.initializers.variance_scaling(
+                jnp.asarray(2.0), 'fan_in', 'normal'
+            ),
+            mlx_initializers.variance_scaling(2.0, 'fan_in', 'normal'),
+        ),
+    ]
+    for jax_init, expected in cases:
+      mlx_init = jax_to_mlx.map_initializer(jax_init)
+      np.testing.assert_array_equal(
+          np.array(mlx_init(key, (4, 6), mx.float32)),
+          np.array(expected(key, (4, 6), mx.float32)),
+      )
+
+  @parameterized.named_parameters(
+      ('normal', nn.initializers.normal(0.5, dtype=jnp.bfloat16), mx.bfloat16),
+      (
+          'variance_scaling',
+          nn.initializers.lecun_normal(dtype=jnp.float16),
+          mx.float16,
+      ),
+      # Canonicalized: tests run without jax_enable_x64.
+      ('canonicalized', nn.initializers.uniform(dtype=jnp.float64), mx.float32),
+      # No dtype given: the MLX factory default.
+      ('default', nn.initializers.normal(0.5), mx.float32),
+  )
+  def test_mapped_initializer_default_dtype(self, jax_init, expected):
+    # Called without a dtype, the MLX initializer uses the JAX one's default.
+    mlx_init = jax_to_mlx.map_initializer(jax_init)
+    self.assertEqual(mlx_init(mx.random.key(0), (4, 8)).dtype, expected)
+    # A dtype passed at call time overrides it.
+    self.assertEqual(
+        mlx_init(mx.random.key(0), (4, 8), mx.float32).dtype, mx.float32
+    )
+
+  def test_mlx_initializer_is_returned_unchanged(self):
+    mlx_init = mlx_initializers.lecun_normal()
+    self.assertIs(jax_to_mlx.map_initializer(mlx_init), mlx_init)
+    self.assertIs(
+        jax_to_mlx.map_initializer(mlx_initializers.ones),
+        mlx_initializers.ones,
+    )
+
+  @parameterized.named_parameters(
+      ('constant', nn.initializers.constant(3.0)),
+      ('lambda', lambda key, shape, dtype=None: jnp.zeros(shape, dtype)),
+      ('orthogonal', nn.initializers.orthogonal()),
+  )
+  def test_unsupported_initializer_raises(self, init):
+    with self.assertRaisesRegex(ValueError, 'Unsupported initializer'):
+      jax_to_mlx.map_initializer(init)
+
+
+class MapActivationTest(parameterized.TestCase):
+
+  @parameterized.named_parameters(
+      ('abs', jnp.abs),
+      ('elu', jax.nn.elu),
+      ('exp', jnp.exp),
+      ('gelu', jax.nn.gelu),
+      ('leaky_relu', jax.nn.leaky_relu),
+      ('log', jnp.log),
+      ('log_sigmoid', jax.nn.log_sigmoid),
+      ('log_softmax', jax.nn.log_softmax),
+      ('relu', jax.nn.relu),
+      ('relu6', jax.nn.relu6),
+      ('sigmoid', jax.nn.sigmoid),
+      ('softmax', jax.nn.softmax),
+      ('softplus', jax.nn.softplus),
+      ('swish', jax.nn.swish),
+      ('tanh', jnp.tanh),
+  )
+  def test_mapped_activation_matches_jax(self, jax_fn):
+    x = np.random.default_rng(0).normal(scale=4.0, size=(3, 7))
+    x = x.astype(np.float32)
+    if jax_fn is jnp.log:
+      x = np.abs(x) + 0.1
+    mlx_fn = jax_to_mlx.map_activation(jax_fn)
+    assert mlx_fn is not None
+    self.assertIsNot(mlx_fn, jax_fn)
+    np.testing.assert_allclose(
+        np.array(mlx_fn(mx.array(x))),
+        np.asarray(jax_fn(jnp.asarray(x))),
+        rtol=1e-5,
+        atol=1e-6,
+    )
+
+  def test_gelu_uses_tanh_approximation(self):
+    # At x = 1.0, tanh-approximated GELU is 0.84119199, whereas exact erf GELU
+    # is 0.84134475 (differing by 1.53e-4).
+    mlx_fn = jax_to_mlx.map_activation(jax.nn.gelu)
+    assert mlx_fn is not None
+    y = mlx_fn(mx.array(1.0, dtype=mx.float32))
+    self.assertEqual(y.dtype, mx.float32)
+    np.testing.assert_allclose(
+        np.array(y), np.float32(0.84119199), rtol=0.0, atol=1e-6
+    )
+    self.assertFalse(
+        np.allclose(np.array(y), np.float32(0.84134475), rtol=0.0, atol=1e-6)
+    )
+
+  @parameterized.named_parameters(
+      ('jax_silu', jax.nn.silu, mlx_nn.silu),
+      ('jax_swish', jax.nn.swish, mlx_nn.silu),
+      ('jax_tanh', jax.nn.tanh, mx.tanh),
+      ('flax_relu', nn.relu, mlx_nn.relu),
+      ('flax_gelu', nn.gelu, mlx_nn.gelu_approx),
+      ('flax_swish', nn.swish, mlx_nn.silu),
+      ('flax_tanh', nn.tanh, mx.tanh),
+  )
+  def test_alias_maps_to_mlx_function(self, alias, expected):
+    self.assertIs(jax_to_mlx.map_activation(alias), expected)
+
+  def test_non_jax_callable_is_returned_unchanged(self):
+    scale_two = lambda x: 2.0 * x
+    partial_py = functools.partial(_times_three_plus_one)
+    for fn in (
+        _times_three_plus_one,
+        scale_two,
+        partial_py,
+        _UnhashableDouble(),
+        mlx_nn.silu,
+        mx.tanh,
+    ):
+      with self.subTest(fn=fn):
+        self.assertIs(jax_to_mlx.map_activation(fn), fn)
+    self.assertIsNone(jax_to_mlx.map_activation(None))
+    self.assertIs(
+        jax_to_mlx.convert_config(jax_simple.Lambda.Config(scale_two)).fn,
+        scale_two,
+    )
+
+  @parameterized.named_parameters(
+      ('jnp_sin', jnp.sin),
+      ('jax_hard_swish', jax.nn.hard_swish),
+      ('flax_prelu', nn.PReLU()),
+      (
+          'functools_partial_gelu',
+          functools.partial(jax.nn.gelu, approximate=False),
+      ),
+      (
+          'jax_partial_gelu',
+          jax.tree_util.Partial(jax.nn.gelu, approximate=False),
+      ),
+      ('jax_partial_gelu_no_args', jax.tree_util.Partial(jax.nn.gelu)),
+      ('sl_jax_callable', jax_simple.Identity.Config),
+  )
+  def test_unsupported_jax_or_flax_callable_raises(self, fn):
+    with self.assertRaisesRegex(ValueError, 'Unsupported JAX/Flax activation'):
+      jax_to_mlx.map_activation(fn)
+    with self.assertRaisesRegex(ValueError, 'Unsupported JAX/Flax activation'):
+      jax_to_mlx.convert_config(jax_simple.GatedUnit.Config(fn, jax.nn.sigmoid))
+
+
+class ToMxDtypeTest(parameterized.TestCase):
+
+  @parameterized.parameters(
+      (jnp.float32, mx.float32),
+      (jnp.bfloat16, mx.bfloat16),
+      (jnp.float16, mx.float16),
+      (jnp.int32, mx.int32),
+      (jnp.uint8, mx.uint8),
+      (jnp.bool_, mx.bool_),
+      (np.dtype('int8'), mx.int8),
+      (np.complex64, mx.complex64),
+      ('float32', mx.float32),
+      (mx.int16, mx.int16),
+  )
+  def test_to_mx_dtype(self, dtype, expected):
+    self.assertEqual(jax_to_mlx.to_mx_dtype(dtype), expected)
+
+  @parameterized.parameters(
+      (jnp.float64, 'float32', mx.float32),
+      (np.float64, 'float32', mx.float32),
+      (jnp.int64, 'int32', mx.int32),
+      (jnp.uint64, 'uint32', mx.uint32),
+      (jnp.complex128, 'complex64', mx.complex64),
+  )
+  def test_to_mx_dtype_applies_jax_canonicalization(
+      self, dtype, jax_name, expected
+  ):
+    # Tests run without jax_enable_x64, so JAX creates 32-bit arrays for
+    # 64-bit dtypes, and the MLX dtype matches them. Ignoring the JAX setting
+    # would give the 64-bit MLX dtype (MLX has float64, int64, and uint64).
+    self.assertEqual(jnp.zeros(1, dtype).dtype.name, jax_name)
+    self.assertEqual(jax_to_mlx.to_mx_dtype(dtype), expected)
+
+  def test_unsupported_dtype_raises(self):
+    with self.assertRaisesRegex(ValueError, 'MLX does not support'):
+      jax_to_mlx.to_mx_dtype(np.dtype('U3'))
+
+  def test_to_mx_dtype_with_x64_enabled(self):
+    with jax.enable_x64(True):
+      self.assertEqual(jax_to_mlx.to_mx_dtype(jnp.float64), mx.float64)
+      with self.assertRaisesRegex(ValueError, 'MLX does not support'):
+        jax_to_mlx.to_mx_dtype(jnp.complex128)
+
+
+class LoadLinenParamsTest(parameterized.TestCase):
+
+  def _init_jax(self, jax_config, x):
+    jax_layer = jax_config.make()
+    variables = jax_layer.init(jax.random.PRNGKey(0), x, training=False)
+    return jax_layer, variables
+
+  def test_embedding_table_is_loaded(self):
+    jax_config = jax_simple.Embedding.Config(dimension=4, num_embeddings=10)
+    table = np.arange(40, dtype=np.float32).reshape(10, 4)
+    mlx_layer = jax_to_mlx.convert_config(jax_config).make()
+    jax_to_mlx.load_linen_params(mlx_layer, {'embedding': table}, jax_config)
+    np.testing.assert_array_equal(np.array(mlx_layer.embedding), table)
+
+  def test_embedding_custom_param_name_uses_jax_config(self):
+    jax_config = jax_simple.Embedding.Config(
+        dimension=4, num_embeddings=10, embedding_param_name='table'
+    )
+    table = np.arange(40, dtype=np.float32).reshape(10, 4)
+    mlx_layer = jax_to_mlx.convert_config(jax_config).make()
+    jax_to_mlx.load_linen_params(mlx_layer, {'table': table}, jax_config)
+    np.testing.assert_array_equal(np.array(mlx_layer.embedding), table)
+
+  def test_embedding_loads_with_mlx_config(self):
+    mlx_config = mlx_simple.Embedding.Config(dimension=4, num_embeddings=10)
+    table = np.arange(40, dtype=np.float32).reshape(10, 4)
+    mlx_layer = mlx_config.make()
+    jax_to_mlx.load_linen_params(mlx_layer, {'embedding': table}, mlx_config)
+    np.testing.assert_array_equal(np.array(mlx_layer.embedding), table)
+
+  def test_embedding_missing_param_raises(self):
+    jax_config = jax_simple.Embedding.Config(
+        dimension=4, num_embeddings=10, embedding_param_name='table'
+    )
+    mlx_layer = jax_to_mlx.convert_config(jax_config).make()
+    with self.assertRaisesRegex(ValueError, "parameter 'table'"):
+      jax_to_mlx.load_linen_params(
+          mlx_layer, {'embedding': np.zeros((10, 4), np.float32)}, jax_config
+      )
+
+  def test_embedding_wrong_shape_raises(self):
+    jax_config = jax_simple.Embedding.Config(dimension=4, num_embeddings=10)
+    mlx_layer = jax_to_mlx.convert_config(jax_config).make()
+    with self.assertRaisesRegex(ValueError, r'shape \(10, 4\)'):
+      jax_to_mlx.load_linen_params(
+          mlx_layer, {'embedding': np.zeros((4, 10), np.float32)}, jax_config
+      )
+
+  def test_embedding_from_flax_partitioned_params(self):
+    jax_config = jax_simple.Embedding.Config(
+        dimension=4, num_embeddings=10, embedding_sharding=(None, 'model')
+    )
+    x = _jax_sequence(np.zeros((1, 3), np.int32), np.ones((1, 3), bool))
+    _, variables = self._init_jax(jax_config, x)
+    params = variables['params']
+    self.assertIsInstance(params['embedding'], flax.core.meta.AxisMetadata)
+    self.assertNotIsInstance(
+        nn.unbox(params['embedding']), flax.core.meta.AxisMetadata
+    )
+    mlx_layer = jax_to_mlx.convert_config(jax_config).make()
+    params_before = jax_to_mlx.collect_all_params(mlx_layer)
+    jax_to_mlx.load_linen_params(mlx_layer, params, jax_config)
+    self.assertEmpty(
+        jax_to_mlx.check_unupdated_params(mlx_layer, params_before)
+    )
+    np.testing.assert_array_equal(
+        np.array(mlx_layer.embedding), np.asarray(nn.unbox(params['embedding']))
+    )
+
+  def test_check_unupdated_params_flags_untouched_parameter(self):
+    # Negative control: an untouched parameter is reported as unupdated.
+    mlx_layer = jax_to_mlx.convert_config(
+        jax_simple.Embedding.Config(dimension=4, num_embeddings=10)
+    ).make()
+    params_before = jax_to_mlx.collect_all_params(mlx_layer)
+    self.assertEqual(
+        jax_to_mlx.check_unupdated_params(mlx_layer, params_before),
+        [('embedding',)],
+    )
+
+  @parameterized.named_parameters(
+      (name, jax_config)
+      for name, (jax_config, _) in sorted(_CONVERSION_CASES.items())
+      if name != 'Embedding'
+  )
+  def test_parameterless_layers_load_empty_params(self, jax_config):
+    for config in (jax_config, jax_to_mlx.convert_config(jax_config)):
+      mlx_layer = jax_to_mlx.convert_config(config).make()
+      jax_to_mlx.load_linen_params(
+          mlx_layer, {}, config, skip_materialization=True
+      )
+      self.assertEmpty(jax_to_mlx.collect_all_params(mlx_layer))
+
+  def test_downsample1d_materializes_with_constants(self):
+    jax_config = jax_simple.Downsample1D.Config(rate=3)
+    mlx_layer = jax_to_mlx.convert_config(jax_config).make()
+    src = mlx_types.Sequence(
+        mx.ones((2, 5, 4), dtype=mx.float32),
+        mx.ones((2, 5), dtype=mx.bool_),
+    )
+    jax_to_mlx.load_linen_params(
+        mlx_layer,
+        {},
+        jax_config,
+        input_spec=mlx_types.ShapeDType((4,), mx.float32),
+        constants={'src': src},
+    )
+    self.assertEmpty(jax_to_mlx.collect_all_params(mlx_layer))
+
+  def test_non_steppable_layer_materializes_with_layer(self):
+    # Materialization calls layer() on one block when the layer does not
+    # support step(). Sequence constants are sliced to batch 1 and the block
+    # size, and array constants to batch 1.
+    src = mlx_types.Sequence(
+        mx.ones((2, 5, 4), dtype=mx.float32),
+        mx.ones((2, 5), dtype=mx.bool_),
+    )
+    emb = mx.ones((2, 6), dtype=mx.float32)
+    seen_shapes: list[
+        tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]
+    ] = []
+
+    class NonSteppableLazyLayer(
+        mlx_types.PreservesType, mlx_types.PreservesShape, mlx_types.Stateless
+    ):
+
+      @dataclasses.dataclass(frozen=True)
+      class Config(mlx_types.SequenceLayerConfig):
+
+        @override
+        def make(self) -> 'NonSteppableLazyLayer':
+          return NonSteppableLazyLayer(self)
+
+      weight: mx.array | None
+
+      def __init__(self, config: Config):
+        super().__init__()
+        self.config = config
+        self.weight = None
+
+      @property
+      @override
+      def block_size(self) -> int:
+        return 3
+
+      @property
+      @override
+      def supports_step(self) -> bool:
+        return False
+
+      @override
+      def layer(
+          self,
+          x: mlx_types.Sequence,
+          *,
+          training: bool,
+          constants: mlx_types.Constants | None = None,
+      ) -> mlx_types.Sequence:
+        del training
+        assert constants is not None
+        seen_shapes.append((
+            x.values.shape,
+            constants['src'].values.shape,
+            constants['emb'].shape,
+        ))
+        if self.weight is None:
+          self.weight = mx.zeros(x.channel_spec.shape, dtype=mx.float32)
+        return x
+
+      @override
+      def step(
+          self,
+          x: mlx_types.Sequence,
+          state: mlx_types.State,
+          *,
+          training: bool,
+          constants: mlx_types.Constants | None = None,
+      ) -> tuple[mlx_types.Sequence, mlx_types.State]:
+        raise AssertionError('step must not run when supports_step is False')
+
+    jax_to_mlx.register_converter(
+        NonSteppableLazyLayer.Config, {'weight': ('weight', False)}
+    )
+    self.addCleanup(
+        jax_to_mlx._MLX_CONVERTERS.pop, NonSteppableLazyLayer.Config  # pylint: disable=protected-access
+    )
+    non_step_config = NonSteppableLazyLayer.Config()
+    non_step_layer = non_step_config.make()
+    expected_weight = np.array([1.5, -2.5, 3.5, 0.5], dtype=np.float32)
+    jax_to_mlx.load_linen_params(
+        non_step_layer,
+        {'weight': expected_weight},
+        non_step_config,
+        input_spec=mlx_types.ShapeDType((4,), mx.float32),
+        constants={'src': src, 'emb': emb},
+    )
+    self.assertEqual(seen_shapes, [((1, 3, 4), (1, 3, 4), (1, 6))])
+    assert non_step_layer.weight is not None
+    np.testing.assert_array_equal(
+        np.array(non_step_layer.weight), expected_weight
+    )
+
+  def test_unregistered_config_raises(self):
+    with self.assertRaisesRegex(ValueError, 'No converter registered'):
+      jax_to_mlx.load_linen_params(
+          mlx_simple.Identity.Config().make(),
+          {},
+          jax_simple.Affine.Config(),
+          skip_materialization=True,
+      )
+
+  def test_dict_transpose_dotted_path_and_batch_stats(self):
+    class DummyLayer(mlx_nn.Module):
+
+      def __init__(self):
+        super().__init__()
+        self.sub = mlx_nn.Linear(2, 3, bias=False)
+        self.running_mean = mx.zeros((3,), dtype=mx.float32)
+
+    class DictConfig:
+      pass
+
+    class StatsConfig:
+      pass
+
+    def load_stats(mod, params, cfg, batch_stats=None):
+      del params, cfg
+      assert batch_stats is not None
+      self.assertIsInstance(batch_stats['mean'], np.ndarray)
+      mod.running_mean = mx.array(batch_stats['mean'])
+
+    jax_to_mlx.register_converter(DictConfig, {'kernel': ('sub.weight', True)})
+    jax_to_mlx.register_converter(StatsConfig, load_stats)
+    self.addCleanup(jax_to_mlx._MLX_CONVERTERS.pop, DictConfig)  # pylint: disable=protected-access
+    self.addCleanup(jax_to_mlx._MLX_CONVERTERS.pop, StatsConfig)  # pylint: disable=protected-access
+
+    layer = DummyLayer()
+    kernel = np.arange(6, dtype=np.float32).reshape(2, 3)
+    jax_to_mlx.load_linen_params(
+        layer, {'kernel': kernel}, DictConfig(), skip_materialization=True
+    )
+    np.testing.assert_array_equal(np.array(layer.sub.weight), kernel.T)
+
+    mean = np.array([1.0, -2.0, 3.0], dtype=np.float32)
+    jax_to_mlx.load_linen_params(
+        layer,
+        {},
+        StatsConfig(),
+        batch_stats={'mean': nn.Partitioned(jnp.asarray(mean), names=('c',))},
+        skip_materialization=True,
+    )
+    np.testing.assert_array_equal(np.array(layer.running_mean), mean)
+
+
+class CrossBackendEquivalenceTest(parameterized.TestCase):
+  """Compares a JAX layer with its converted MLX layer and loaded params."""
+
+  def _run(
+      self,
+      jax_config,
+      values: np.ndarray,
+      mask: np.ndarray,
+      *,
+      input_spec=None,
+  ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Returns (jax_values, jax_mask, mlx_values, mlx_mask), invalid zeroed."""
+    jax_x = _jax_sequence(values, mask)
+    jax_layer = jax_config.make()
+    variables = jax_layer.init(jax.random.PRNGKey(0), jax_x, training=False)
+    jax_y = _jax_apply(jax_layer, variables, jax_x).mask_invalid()
+
+    mlx_layer = jax_to_mlx.convert_config(jax_config).make()
+    if input_spec is None:
+      input_spec = mlx_types.ShapeDType(
+          values.shape[2:], mx.array(values).dtype
+      )
+    jax_to_mlx.load_linen_params(
+        mlx_layer,
+        variables.get('params', {}),
+        jax_config,
+        input_spec=input_spec,
+    )
+    _assert_parameters_visible(mlx_layer, variables.get('params', {}))
+    mlx_x = mlx_types.Sequence(mx.array(values), mx.array(mask))
+    mlx_y = mlx_layer.layer(mlx_x, training=False).mask_invalid()
+    return (
+        np.asarray(jax_y.values.astype(jnp.float32)),
+        np.asarray(jax_y.mask),
+        np.array(mlx_y.values.astype(mx.float32)),
+        np.array(mlx_y.mask),
+    )
+
+  def _assert_equivalent(self, jax_config, values, mask, **kwargs):
+    jax_values, jax_mask, mlx_values, mlx_mask = self._run(
+        jax_config, values, mask, **kwargs
+    )
+    np.testing.assert_array_equal(mlx_mask, jax_mask)
+    np.testing.assert_allclose(mlx_values, jax_values, rtol=1e-5, atol=1e-6)
+    return mlx_values
+
+  def _float_input(self, shape=(2, 5, 4)) -> tuple[np.ndarray, np.ndarray]:
+    values = np.random.default_rng(1).normal(size=shape).astype(np.float32)
+    mask = np.array([[True] * 3 + [False] * (shape[1] - 3), [True] * shape[1]])
+    return values, mask
+
+  def _token_input(self) -> tuple[np.ndarray, np.ndarray]:
+    values = np.array([[1, 9, 0, 3, 3], [7, 2, 2, 5, 8]], np.int32)
+    mask = np.array([[True, True, True, False, False], [True] * 5])
+    return values, mask
+
+  @parameterized.named_parameters(
+      ('default_init', {}),
+      (
+          'normal_init_custom_param_name',
+          {
+              'embedding_init': nn.initializers.normal(0.5),
+              'embedding_param_name': 'table',
+          },
+      ),
+      ('bfloat16_compute', {'compute_dtype': jnp.bfloat16}),
+      ('bfloat16_param', {'param_dtype': jnp.bfloat16}),
+  )
+  def test_embedding(self, kwargs):
+    jax_config = jax_simple.Embedding.Config(
+        dimension=6, num_embeddings=10, **kwargs
+    )
+    values, mask = self._token_input()
+    jax_values, _, mlx_values, _ = self._run(
+        jax_config, values, mask, input_spec=mlx_types.ShapeDType((), mx.int32)
+    )
+    np.testing.assert_allclose(mlx_values, jax_values, rtol=1e-5, atol=1e-6)
+
+    # Independent oracle: the output is the JAX table indexed by the tokens.
+    jax_x = _jax_sequence(values, mask)
+    variables = jax_config.make().init(
+        jax.random.PRNGKey(0), jax_x, training=False
+    )
+    table = np.asarray(
+        nn.unbox(variables['params'][jax_config.embedding_param_name]),
+        np.float32,
+    )
+    if jax_config.compute_dtype is not None:
+      table = table.astype(jnp.bfloat16).astype(np.float32)
+    expected = np.where(mask[..., None], table[values], 0.0)
+    np.testing.assert_array_equal(mlx_values, expected)
+
+  def test_embedding_without_loading_differs(self):
+    # Negative control: a fresh MLX table does not match the JAX one.
+    jax_config = jax_simple.Embedding.Config(dimension=6, num_embeddings=10)
+    values, mask = self._token_input()
+    jax_x = _jax_sequence(values, mask)
+    jax_layer = jax_config.make()
+    variables = jax_layer.init(jax.random.PRNGKey(0), jax_x, training=False)
+    jax_y = _jax_apply(jax_layer, variables, jax_x)
+    mlx_layer = jax_to_mlx.convert_config(jax_config).make()
+    mlx_y = mlx_layer.layer(
+        mlx_types.Sequence(mx.array(values), mx.array(mask)), training=False
+    )
+    self.assertFalse(
+        np.allclose(np.array(mlx_y.values), np.asarray(jax_y.values))
+    )
+
+  def test_scale(self):
+    values, mask = self._float_input()
+    scale = np.array([2.5, -1.0, 0.0, 4.0], np.float32)
+    mlx_values = self._assert_equivalent(
+        jax_simple.Scale.Config(scale=scale), values, mask
+    )
+    np.testing.assert_allclose(
+        mlx_values, np.where(mask[..., None], values * scale, 0.0), rtol=1e-6
+    )
+
+  def test_add(self):
+    values, mask = self._float_input()
+    shift = np.array([1.5, -2.0, 0.0, 3.25], np.float32)
+    mlx_values = self._assert_equivalent(
+        jax_simple.Add.Config(shift=shift), values, mask
+    )
+    np.testing.assert_allclose(
+        mlx_values, np.where(mask[..., None], values + shift, 0.0), rtol=1e-6
+    )
+
+  def test_one_hot(self):
+    values, mask = self._token_input()
+    mlx_values = self._assert_equivalent(
+        jax_simple.OneHot.Config(depth=10), values, mask
+    )
+    expected = np.where(
+        mask[..., None], np.eye(10, dtype=np.float32)[values], 0.0
+    )
+    np.testing.assert_array_equal(mlx_values, expected)
+
+  @parameterized.named_parameters(
+      ('flatten_2d', jax_simple.Flatten.Config(), (4, 3), (12,)),
+      ('reshape', jax_simple.Reshape.Config(output_shape=(2, 4)), (8,), (2, 4)),
+      ('expand_dims', jax_simple.ExpandDims.Config(axis=-1), (8,), (8, 1)),
+      (
+          'expand_dims_multi_axis',
+          jax_simple.ExpandDims.Config(axis=(0, -1)),
+          (4, 3),
+          (1, 4, 3, 1),
+      ),
+      ('squeeze_all', jax_simple.Squeeze.Config(), (8, 1), (8,)),
+      (
+          'squeeze_axis',
+          jax_simple.Squeeze.Config(axis=-1),
+          (1, 8, 1),
+          (1, 8),
+      ),
+      ('transpose_default', jax_simple.Transpose.Config(), (4, 3), (3, 4)),
+      (
+          'transpose_axes',
+          jax_simple.Transpose.Config(axes=(4, 2, 3)),
+          (2, 3, 4),
+          (4, 2, 3),
+      ),
+  )
+  def test_shape_ops(self, jax_config, channel_shape, expected_channel_shape):
+    values, mask = self._float_input(shape=(2, 5) + channel_shape)
+    mlx_values = self._assert_equivalent(jax_config, values, mask)
+    self.assertEqual(mlx_values.shape, (2, 5) + expected_channel_shape)
+
+  @parameterized.named_parameters(
+      (
+          'downsample_2',
+          jax_simple.Downsample1D.Config(rate=2),
+          (2, 12, 8),
+          (2, 6, 8),
+      ),
+      (
+          'downsample_3',
+          jax_simple.Downsample1D.Config(rate=3),
+          (2, 12, 8),
+          (2, 4, 8),
+      ),
+      (
+          'downsample_3_ragged',
+          jax_simple.Downsample1D.Config(rate=3),
+          (2, 5, 8),
+          (2, 2, 8),
+      ),
+      (
+          'downsample_4',
+          jax_simple.Downsample1D.Config(rate=4),
+          (2, 12, 16),
+          (2, 3, 16),
+      ),
+      (
+          'upsample_2',
+          jax_simple.Upsample1D.Config(rate=2),
+          (2, 12, 8),
+          (2, 24, 8),
+      ),
+      (
+          'upsample_3',
+          jax_simple.Upsample1D.Config(rate=3),
+          (2, 12, 8),
+          (2, 36, 8),
+      ),
+  )
+  def test_sampling_1d(self, jax_config, shape, expected_shape):
+    values, mask = self._float_input(shape=shape)
+    mlx_values = self._assert_equivalent(jax_config, values, mask)
+    self.assertEqual(mlx_values.shape, expected_shape)
+
+  def test_lambda_backend_agnostic_fn(self):
+    values, mask = self._float_input()
+    mlx_values = self._assert_equivalent(
+        jax_simple.Lambda.Config(_times_three_plus_one), values, mask
+    )
+    np.testing.assert_allclose(
+        mlx_values,
+        np.where(mask[..., None], values * 3.0 + 1.0, 0.0),
+        rtol=1e-6,
+    )
+
+  def test_lambda_jax_activation(self):
+    values, mask = self._float_input()
+    mlx_values = self._assert_equivalent(
+        jax_simple.Lambda.Config(jnp.tanh), values, mask
+    )
+    np.testing.assert_allclose(
+        mlx_values,
+        np.where(mask[..., None], np.tanh(values), 0.0),
+        rtol=1e-5,
+        atol=1e-6,
+    )
+
+  def test_dropout_eval_is_identity(self):
+    values, mask = self._float_input()
+    mlx_values = self._assert_equivalent(
+        jax_simple.Dropout.Config(rate=0.5, broadcast_dims=(1,)), values, mask
+    )
+    np.testing.assert_array_equal(
+        mlx_values, np.where(mask[..., None], values, 0.0)
+    )
+
+  def test_upsample2d(self):
+    values, mask = self._float_input(shape=(2, 5, 3, 2))
+    mlx_values = self._assert_equivalent(
+        jax_simple.Upsample2D.Config(rate=(2, 3)), values, mask
+    )
+    upsampled_mask = np.repeat(mask, 2, axis=1)
+    expected = np.repeat(np.repeat(values, 2, axis=1), 3, axis=2)
+    np.testing.assert_array_equal(
+        mlx_values, np.where(upsampled_mask[..., None, None], expected, 0.0)
+    )
+
+  @parameterized.named_parameters(
+      ('gated_unit', jax_simple.GatedUnit.Config(jax.nn.swish, jax.nn.sigmoid)),
+      (
+          'gated_unit_interleave',
+          jax_simple.GatedUnit.Config(
+              jax.nn.swish, jax.nn.sigmoid, interleave=True
+          ),
+      ),
+      ('gated_unit_no_gate', jax_simple.GatedUnit.Config(jnp.tanh, None)),
+      ('gated_unit_geglu', jax_simple.GatedUnit.Config(None, jax.nn.gelu)),
+      ('gated_linear_unit', jax_simple.GatedLinearUnit.Config()),
+      ('gated_tanh_unit', jax_simple.GatedTanhUnit.Config()),
+  )
+  def test_gated_units(self, jax_config):
+    values, mask = self._float_input()
+    self._assert_equivalent(jax_config, values, mask)
+
+  def test_gated_unit_interleave_oracle(self):
+    values, mask = self._float_input()
+    mlx_values = self._assert_equivalent(
+        jax_simple.GatedUnit.Config(
+            jax.nn.swish, jax.nn.sigmoid, interleave=True
+        ),
+        values,
+        mask,
+    )
+    feature = values[..., 0::2].astype(np.float64)
+    gate = values[..., 1::2].astype(np.float64)
+    expected = (
+        (feature / (1.0 + np.exp(-feature))) / (1.0 + np.exp(-gate))
+    ).astype(np.float32)
+    np.testing.assert_allclose(
+        mlx_values,
+        np.where(mask[..., None], expected, 0.0),
+        rtol=1e-5,
+        atol=1e-6,
+    )
+    half_feature, half_gate = np.split(values.astype(np.float64), 2, axis=-1)
+    non_interleaved = (
+        (half_feature / (1.0 + np.exp(-half_feature)))
+        / (1.0 + np.exp(-half_gate))
+    ).astype(np.float32)
+    self.assertFalse(
+        np.allclose(mlx_values, np.where(mask[..., None], non_interleaved, 0.0))
+    )
+
+  def test_gated_unit_geglu_oracle(self):
+    values, mask = self._float_input()
+    mlx_values = self._assert_equivalent(
+        jax_simple.GatedUnit.Config(None, jax.nn.gelu), values, mask
+    )
+    feature, gate = np.split(values.astype(np.float64), 2, axis=-1)
+    inner = math.sqrt(2.0 / math.pi) * (gate + 0.044715 * gate**3)
+    expected = (feature * 0.5 * gate * (1.0 + np.tanh(inner))).astype(
+        np.float32
+    )
+    np.testing.assert_allclose(
+        mlx_values,
+        np.where(mask[..., None], expected, 0.0),
+        rtol=1e-5,
+        atol=1e-6,
+    )
+
+  def test_gated_tanh_unit_oracle(self):
+    values, mask = self._float_input()
+    mlx_values = self._assert_equivalent(
+        jax_simple.GatedTanhUnit.Config(), values, mask
+    )
+    feature, gate = np.split(values, 2, axis=-1)
+    expected = np.tanh(feature) / (1.0 + np.exp(-gate))
+    np.testing.assert_allclose(
+        mlx_values,
+        np.where(mask[..., None], expected, 0.0),
+        rtol=1e-5,
+        atol=1e-6,
+    )
+
+  @parameterized.named_parameters(
+      (
+          'embedding',
+          jax_simple.Embedding.Config(
+              dimension=6, num_embeddings=10, embedding_param_name='table'
+          ),
+          True,
+          (2, 6),
+      ),
+      (
+          'downsample1d',
+          jax_simple.Downsample1D.Config(rate=2),
+          False,
+          (2, 6, 4),
+      ),
+      (
+          'upsample1d',
+          jax_simple.Upsample1D.Config(rate=2),
+          False,
+          (2, 4, 4),
+      ),
+      (
+          'upsample2d',
+          jax_simple.Upsample2D.Config(rate=(2, 3)),
+          False,
+          (2, 4, 3, 2),
+      ),
+      (
+          'gated_unit_interleave',
+          jax_simple.GatedUnit.Config(
+              jax.nn.swish, jax.nn.sigmoid, interleave=True
+          ),
+          False,
+          (2, 6, 4),
+      ),
+  )
+  def test_step_equivalence(self, jax_config, is_tokens, shape):
+    if is_tokens:
+      values = np.array(
+          [[1, 9, 0, 3, 3, 4], [7, 2, 2, 5, 8, 1]], dtype=np.int32
+      )
+      mask = np.array([[True, True, True, True, False, False], [True] * 6])
+    else:
+      values, mask = self._float_input(shape=shape)
+
+    jax_x = _jax_sequence(values, mask)
+    jax_layer = jax_config.make()
+    variables = jax_layer.init(jax.random.PRNGKey(0), jax_x, training=False)
+    bound_jax = jax_layer.bind(variables)
+
+    mlx_layer = jax_to_mlx.convert_config(jax_config).make()
+    mlx_spec = mlx_types.ShapeDType(values.shape[2:], mx.array(values).dtype)
+    jax_to_mlx.load_linen_params(
+        mlx_layer,
+        variables.get('params', {}),
+        jax_config,
+        input_spec=mlx_spec,
+    )
+
+    batch_size, time_steps = values.shape[:2]
+    block_size = mlx_layer.block_size
+    self.assertEqual(block_size, bound_jax.block_size)
+
+    jax_spec = jax_types.ShapeDType(values.shape[2:], jax_x.values.dtype)
+    jax_state = bound_jax.get_initial_state(
+        batch_size, jax_spec, training=False
+    )
+    mlx_state = mlx_layer.get_initial_state(
+        batch_size, mlx_spec, training=False
+    )
+    mlx_x = mlx_types.Sequence(mx.array(values), mx.array(mask))
+
+    mlx_blocks = []
+    for start in range(0, time_steps, block_size):
+      jax_block, jax_state = bound_jax.step(
+          jax_x[:, start : start + block_size], jax_state, training=False
+      )
+      mlx_block, mlx_state = mlx_layer.step(
+          mlx_x[:, start : start + block_size], mlx_state, training=False
+      )
+      jax_block = jax_block.mask_invalid()
+      mlx_block = mlx_block.mask_invalid()
+      np.testing.assert_array_equal(
+          np.array(mlx_block.mask), np.asarray(jax_block.mask)
+      )
+      np.testing.assert_allclose(
+          np.array(mlx_block.values.astype(mx.float32)),
+          np.asarray(jax_block.values.astype(jnp.float32)),
+          rtol=1e-5,
+          atol=1e-6,
+      )
+      mlx_blocks.append(mlx_block)
+
+    mlx_step_values = np.concatenate(
+        [np.array(b.values.astype(mx.float32)) for b in mlx_blocks], axis=1
+    )
+    mlx_step_mask = np.concatenate(
+        [np.array(b.mask) for b in mlx_blocks], axis=1
+    )
+    mlx_layer_y = mlx_layer.layer(mlx_x, training=False).mask_invalid()
+    np.testing.assert_array_equal(mlx_step_mask, np.array(mlx_layer_y.mask))
+    np.testing.assert_allclose(
+        mlx_step_values,
+        np.array(mlx_layer_y.values.astype(mx.float32)),
+        rtol=1e-5,
+        atol=1e-6,
+    )
+
+  @parameterized.named_parameters(
+      ('relu', jax_simple.Relu.Config()),
+      ('swish', jax_simple.Swish.Config()),
+      ('tanh', jax_simple.Tanh.Config()),
+      ('sigmoid', jax_simple.Sigmoid.Config()),
+      ('gelu_approximate', jax_simple.Gelu.Config(approximate=True)),
+      ('gelu_exact', jax_simple.Gelu.Config(approximate=False)),
+      ('elu', jax_simple.Elu.Config(alpha=0.5)),
+      ('leaky_relu', jax_simple.LeakyRelu.Config(negative_slope=0.2)),
+      ('softplus', jax_simple.Softplus.Config()),
+      ('softmax', jax_simple.Softmax.Config()),
+      ('abs', jax_simple.Abs.Config()),
+      ('cast', jax_simple.Cast.Config(jnp.bfloat16)),
+      ('checkpoint_name', jax_simple.CheckpointName.Config('ckpt')),
+      ('exp', jax_simple.Exp.Config()),
+      ('identity', jax_simple.Identity.Config()),
+      ('logging', jax_simple.Logging.Config(prefix='test')),
+      ('mask_invalid', jax_simple.MaskInvalid.Config()),
+  )
+  def test_pointwise_activation(self, jax_config):
+    values, mask = self._float_input()
+    self._assert_equivalent(jax_config, values, mask)
+
+  def test_log(self):
+    values, mask = self._float_input()
+    self._assert_equivalent(jax_simple.Log.Config(), np.abs(values) + 0.1, mask)
+
+  def test_swish_oracle(self):
+    values, mask = self._float_input()
+    mlx_values = self._assert_equivalent(
+        jax_simple.Swish.Config(), values, mask
+    )
+    expected = values / (1.0 + np.exp(-values))
+    np.testing.assert_allclose(
+        mlx_values,
+        np.where(mask[..., None], expected, 0.0),
+        rtol=1e-5,
+        atol=1e-6,
+    )
+
+
+class LambdaParityTest(parameterized.TestCase):
+  """Compares JAX and MLX Lambdas built from backend-specific functions."""
+
+  def test_expected_input_spec_bitcast_matches_jax(self):
+    """A bitcasting, shape-dependent Lambda matches the JAX spec and values."""
+    fft_bins = 9
+    num_audio_channels = 2
+
+    def mlx_slice_and_bitcast(v: mx.array) -> mx.array:
+      assert v.ndim in (3, 4)
+      if v.ndim == 3:
+        v = v[..., np.newaxis]
+      if v.shape[3] == 1 and num_audio_channels > 1:
+        v = mx.tile(v, [1, 1, 1, num_audio_channels])
+      v = v.view(mx.float32)
+      assert v.shape[2] == fft_bins, v.shape
+      return v[:, :, :-1]
+
+    def jax_slice_and_bitcast(v):
+      assert v.ndim in (3, 4)
+      if v.ndim == 3:
+        v = v[..., jnp.newaxis]
+      if v.shape[3] == 1 and num_audio_channels > 1:
+        v = jnp.tile(v, [1, 1, 1, num_audio_channels])
+      v = v.view(jnp.float32)
+      assert v.shape[2] == fft_bins, v.shape
+      return v[:, :, :-1]
+
+    mlx_layer = mlx_simple.Lambda.Config(
+        mlx_slice_and_bitcast,
+        expected_input_spec=mlx_types.ShapeDType((fft_bins,), mx.complex64),
+        validate_input_spec=False,
+        mask_required=False,
+    ).make()
+    jax_layer = (
+        jax_simple.Lambda.Config(
+            jax_slice_and_bitcast,
+            expected_input_spec=jax_types.ShapeDType(
+                (fft_bins,), jnp.complex64
+            ),
+            validate_input_spec=False,
+            mask_required=False,
+        )
+        .make()
+        .bind({})
+    )
+
+    # 1. Mono channel shape (matches expected_input_spec.shape).
+    self.assertEqual(
+        mlx_layer.get_output_shape((fft_bins,)),
+        jax_layer.get_output_shape((fft_bins,)),
+    )
+    self.assertEqual(mlx_layer.get_output_shape((fft_bins,)), (fft_bins - 1, 4))
+
+    # 2. Stereo channel shape (uses the actual input_shape with
+    # expected_input_spec.dtype).
+    self.assertEqual(
+        mlx_layer.get_output_shape((fft_bins, num_audio_channels)),
+        jax_layer.get_output_shape((fft_bins, num_audio_channels)),
+    )
+    self.assertEqual(
+        mlx_layer.get_output_shape((fft_bins, num_audio_channels)),
+        (fft_bins - 1, 4),
+    )
+
+    # 3. Output dtype (uses expected_input_spec.shape with the actual
+    # input_dtype).
+    self.assertEqual(mlx_layer.get_output_dtype(mx.complex64), mx.float32)
+    self.assertEqual(jax_layer.get_output_dtype(jnp.complex64), jnp.float32)
+
+    # 4. Output spec for stereo input.
+    out_spec = mlx_layer.get_output_spec(
+        mlx_types.ShapeDType((fft_bins, num_audio_channels), mx.complex64)
+    )
+    self.assertEqual(out_spec.shape, (fft_bins - 1, 4))
+    self.assertEqual(out_spec.dtype, mx.float32)
+
+    # 5. Numerical forward parity on complex64 sequence.
+    rng = np.random.default_rng(42)
+    raw = (
+        rng.standard_normal((2, 3, fft_bins, num_audio_channels)).astype(
+            np.float32
+        )
+        + 1j
+        * rng.standard_normal((2, 3, fft_bins, num_audio_channels)).astype(
+            np.float32
+        )
+    ).astype(np.complex64)
+    mask = np.array([[True, True, False], [True, False, True]])
+
+    x_mlx = mlx_types.Sequence(mx.array(raw), mx.array(mask))
+    x_jax = _jax_sequence(raw, mask)
+    y_mlx = mlx_layer.layer(x_mlx, training=False)
+    y_jax = jax_layer.layer(x_jax, training=False)
+
+    np.testing.assert_allclose(
+        np.asarray(y_mlx.values), np.asarray(y_jax.values), rtol=1e-6, atol=1e-6
+    )
+    np.testing.assert_array_equal(
+        np.asarray(y_mlx.mask), np.asarray(y_jax.mask)
+    )
+
+
+if __name__ == '__main__':
+  absltest.main()

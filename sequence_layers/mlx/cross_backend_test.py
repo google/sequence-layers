@@ -125,52 +125,6 @@ def _compare_parametric_float(
   )
 
 
-def _compare_parametric_int(
-    test_case,
-    config,
-    *,
-    batch_size=2,
-    time=8,
-    atol=1e-5,
-    rtol=1e-5,
-    seed=42,
-):
-  """Compare a parametric layer with integer token inputs (Embedding)."""
-  rng = np.random.RandomState(seed)
-  # Infer vocab size from config.
-  vocab = getattr(config, 'num_embeddings', 32)
-  tokens = rng.randint(0, vocab, size=(batch_size, time)).astype(np.int32)
-  mask = np.ones((batch_size, time), dtype=bool)
-
-  # JAX.
-  jax_model = config.make()
-  x_jax = jax_types.Sequence(
-      jnp.array(tokens), jnp.array(mask, dtype=jnp.bool_)
-  )
-  variables = jax_model.init(jax.random.PRNGKey(0), x_jax, training=False)
-  jax_params = variables['params']
-  jax_out = np.array(
-      jax_model.apply({'params': jax_params}, x_jax, training=False).values
-  )
-
-  # MLX.
-  mlx_model = config.make(backend='mlx')
-  weight_converter.load_linen_params(mlx_model, jax_params, config)
-  x_mx = Sequence(
-      mx.array(tokens, dtype=mx.int32),
-      mx.array(mask, dtype=mx.bool_),
-  )
-  mlx_out = np.array(mlx_model.layer(x_mx, training=False).values)
-
-  np.testing.assert_allclose(
-      mlx_out,
-      jax_out,
-      atol=atol,
-      rtol=rtol,
-      err_msg=f'{config.__class__.__qualname__}: outputs differ',
-  )
-
-
 def _compare_with_constants(
     test_case,
     config,
@@ -239,95 +193,6 @@ def _compare_with_constants(
 # ---------------------------------------------------------------------------
 
 
-class StatelessActivationsTest(parameterized.TestCase):
-  """Stateless activations: JAX vs MLX."""
-
-  @parameterized.named_parameters(
-      ('relu', sl.Relu.Config()),
-      ('gelu', sl.Gelu.Config(approximate=False)),
-      ('swish', sl.Swish.Config()),
-      ('tanh', sl.Tanh.Config()),
-      ('sigmoid', sl.Sigmoid.Config()),
-      ('leaky_relu', sl.LeakyRelu.Config()),
-      ('elu', sl.Elu.Config()),
-      ('softmax', sl.Softmax.Config()),
-      ('softplus', sl.Softplus.Config()),
-  )
-  def test_activation(self, config):
-    _compare_stateless_float(self, config, (16,))
-
-
-class StatelessShapeOpsTest(parameterized.TestCase):
-  """Stateless shape operations: JAX vs MLX."""
-
-  @parameterized.named_parameters(
-      ('flatten_2d', sl.Flatten.Config(), (4, 3)),
-      ('reshape', sl.Reshape.Config(output_shape=(2, 4)), (8,)),
-      ('expand_dims', sl.ExpandDims.Config(axis=-1), (8,)),
-      ('squeeze', sl.Squeeze.Config(), (8, 1)),
-      ('transpose', sl.Transpose.Config(), (4, 3)),
-  )
-  def test_shape_op(self, config, input_shape):
-    _compare_stateless_float(self, config, input_shape)
-
-
-class StatelessMiscTest(parameterized.TestCase):
-  """Stateless misc layers: JAX vs MLX."""
-
-  @parameterized.named_parameters(
-      ('scale', sl.Scale.Config(scale=0.5), (8,)),
-      ('add', sl.Add.Config(shift=1.0), (8,)),
-      ('gated_linear_unit', sl.GatedLinearUnit.Config(), (16,)),
-      ('gated_tanh_unit', sl.GatedTanhUnit.Config(), (16,)),
-  )
-  def test_misc(self, config, input_shape):
-    _compare_stateless_float(self, config, input_shape)
-
-  def test_one_hot(self):
-    config = sl.OneHot.Config(depth=8)
-    rng = np.random.RandomState(42)
-    tokens = rng.randint(0, 8, size=(2, 8)).astype(np.int32)
-    mask = np.ones((2, 8), dtype=bool)
-
-    # JAX.
-    jax_model = config.make()
-    x_jax = jax_types.Sequence(
-        jnp.array(tokens), jnp.array(mask, dtype=jnp.bool_)
-    )
-    variables = jax_model.init(jax.random.PRNGKey(0), x_jax, training=False)
-    jax_out = np.array(jax_model.apply(variables, x_jax, training=False).values)
-
-    # MLX.
-    mlx_model = config.make(backend='mlx')
-    x_mx = Sequence(
-        mx.array(tokens, dtype=mx.int32),
-        mx.array(mask, dtype=mx.bool_),
-    )
-    mlx_out = np.array(mlx_model.layer(x_mx, training=False).values)
-
-    np.testing.assert_allclose(
-        mlx_out,
-        jax_out,
-        atol=1e-5,
-        rtol=1e-5,
-        err_msg='OneHot outputs differ',
-    )
-
-
-class SamplingTest(parameterized.TestCase):
-  """Downsample1D / Upsample1D: JAX vs MLX."""
-
-  @parameterized.named_parameters(
-      ('downsample_2', sl.Downsample1D.Config(rate=2), (8,)),
-      ('downsample_3', sl.Downsample1D.Config(rate=3), (8,)),
-      ('upsample_2', sl.Upsample1D.Config(rate=2), (8,)),
-      ('upsample_3', sl.Upsample1D.Config(rate=3), (8,)),
-      ('downsample_4', sl.Downsample1D.Config(rate=4), (16,)),
-  )
-  def test_sampling(self, config, input_shape):
-    _compare_stateless_float(self, config, input_shape, time=12)
-
-
 @unittest.skip('Unconformed module: Pooling')
 class PoolingCrossBackendTest(parameterized.TestCase):
   """Pooling layers: JAX vs MLX."""
@@ -378,14 +243,6 @@ class PoolingCrossBackendTest(parameterized.TestCase):
   )
   def test_pooling(self, config, input_shape):
     _compare_stateless_float(self, config, input_shape)
-
-
-class EmbeddingCrossBackendTest(parameterized.TestCase):
-  """Embedding: JAX vs MLX."""
-
-  def test_embedding(self):
-    config = sl.Embedding.Config(num_embeddings=32, dimension=16)
-    _compare_parametric_int(self, config)
 
 
 class DenseCrossBackendTest(parameterized.TestCase):
