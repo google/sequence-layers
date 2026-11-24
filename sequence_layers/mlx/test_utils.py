@@ -14,6 +14,8 @@
 """Test utilities for MLX sequence layers."""
 
 import dataclasses
+import functools
+import logging
 import sys
 from typing import Any, Callable, Iterable, Mapping, cast, override
 from typing import Sequence as TypingSequence
@@ -175,11 +177,43 @@ def random_sequence(
   return types.Sequence(mx_values, mx.array(mask)).mask_invalid()
 
 
+def _state_tree_spec(tree: Any) -> Any:
+  """Returns a nested `(type, shape, dtype)` specification of `tree`."""
+  if isinstance(tree, types.Sequence):
+    return (
+        type(tree),
+        _state_tree_spec(tree.values),
+        _state_tree_spec(tree.mask),
+    )
+  if isinstance(tree, (mx.array, np.ndarray)):
+    return (type(tree), tuple(tree.shape), tree.dtype)
+  if isinstance(tree, tuple):
+    if hasattr(tree, '_fields'):
+      return (type(tree), tuple(_state_tree_spec(v) for v in tree))
+    return (tuple, tuple(_state_tree_spec(v) for v in tree))
+  if isinstance(tree, list):
+    return (list, [_state_tree_spec(v) for v in tree])
+  if isinstance(tree, Mapping):
+    return (type(tree), {k: _state_tree_spec(v) for k, v in tree.items()})
+  if dataclasses.is_dataclass(tree) and not isinstance(tree, type):
+    return (
+        type(tree),
+        tuple(
+            (f.name, _state_tree_spec(getattr(tree, f.name)))
+            for f in dataclasses.fields(tree)
+        ),
+    )
+  if tree is None:
+    return None
+  return (type(tree),)
+
+
 def _step_by_step(
     layer: types.SequenceLayer,
     x: types.Sequence,
     *,
     block_size: int = 1,
+    training: bool = False,
     constants=None,
     stream_constants=None,
     stream_constants_list: list[Any] | None = None,
@@ -224,8 +258,9 @@ def _step_by_step(
     init_constants.update(stream_constants)
 
   state = layer.get_initial_state(
-      batch, input_spec, constants=init_constants or None, training=False
+      batch, input_spec, constants=init_constants or None, training=training
   )
+  initial_state_spec = _state_tree_spec(state)
   out_spec = layer.get_output_spec(input_spec, constants=init_constants or None)
 
   output_blocks: list[types.Sequence] = [
@@ -245,11 +280,72 @@ def _step_by_step(
         step_constants.update(stream_constants_list[step_idx])
 
     y_block, state = layer.step(
-        x_block, state, constants=step_constants or None, training=False
+        x_block, state, constants=step_constants or None, training=training
     )
+    new_state_spec = _state_tree_spec(state)
+    if new_state_spec != initial_state_spec:
+      raise AssertionError(
+          'State structure, shape, or dtype changed across step(): '
+          f'got {new_state_spec}, expected {initial_state_spec}.'
+      )
     output_blocks.append(y_block)
 
   return types.Sequence.concatenate_sequences(output_blocks), state
+
+
+def _coerce_pad_value(
+    dtype: mx.Dtype, pad_value: complex
+) -> complex | bool | int | float:
+  """Coerces `pad_value` to a Python scalar preserving `dtype` in `mx.full`."""
+  is_nan = bool(np.isnan(pad_value).any())
+  if dtype == mx.bool_:
+    return False if is_nan else bool(pad_value)
+  if mx.issubdtype(dtype, mx.integer):
+    return 0 if is_nan else int(np.real(pad_value))
+  if mx.issubdtype(dtype, mx.complexfloating):
+    return complex(pad_value)
+  return float(np.real(pad_value))
+
+
+def pad_batch_axis_with_garbage(tree: Any) -> Any:
+  """Pads the batch dimension of all sequences and arrays in `tree`."""
+
+  def _pad_array(arr: Any) -> Any:
+    paddings = [(1, 1)] + [(0, 0)] * (arr.ndim - 1)
+    mod: Any = mx if isinstance(arr, mx.array) else np
+    if mod.issubdtype(arr.dtype, mod.inexact):
+      val = float('nan')
+    else:
+      # Unlike XLA gather, mx.take does not clamp out-of-bounds indices on CPU,
+      # so integer and boolean batch padding use 0 / False instead of iinfo.max.
+      val = False if arr.dtype == mod.bool_ else 0
+    pad_val = mx.array(val, dtype=arr.dtype) if mod is mx else val
+    return mod.pad(arr, paddings, constant_values=pad_val)
+
+  def _pad_leaf(leaf: Any) -> Any:
+    if isinstance(leaf, types.Sequence):
+      return type(leaf)(
+          _pad_array(leaf.values),
+          mx.pad(leaf.mask, [(1, 1), (0, 0)], constant_values=True),
+      )
+    if isinstance(leaf, (mx.array, np.ndarray)) and leaf.ndim >= 1:
+      return _pad_array(leaf)
+    return leaf
+
+  return mlx.utils.tree_map(_pad_leaf, tree)
+
+
+def strip_batch_axis_of_garbage(tree: Any) -> Any:
+  """Strips garbage values from the batch dimension of all arrays in `tree`."""
+
+  def _strip_leaf(leaf: Any) -> Any:
+    if isinstance(leaf, types.Sequence):
+      return leaf[1:-1]
+    if isinstance(leaf, (mx.array, np.ndarray)) and leaf.ndim >= 1:
+      return leaf[1:-1]
+    return leaf
+
+  return mlx.utils.tree_map(_strip_leaf, tree)
 
 
 def named_product(
@@ -286,6 +382,171 @@ def _to_numpy(v: Any) -> np.ndarray:
       v = v.astype(mx.float32)
     return np.array(v)
   return np.asarray(v)
+
+
+def _prep_input_for_receptive_field(
+    l: types.SequenceLayer,
+    x: types.Sequence,
+    constants: types.Constants | None,
+    pad_constants: bool,
+    pad_constants_ratio: int,
+) -> tuple[types.Sequence, types.Constants | None]:
+  """Pads the input to twice the layer's finite receptive field."""
+  values = x.values
+  mask = mx.ones_like(x.mask)
+  x_len = values.shape[1]
+  if l.receptive_field is not None:
+    start, end = l.receptive_field
+    if start == -np.inf and end == np.inf:
+      rf_len = 1
+    elif start == -np.inf:
+      rf_len = int(abs(end)) + 1
+    elif end == np.inf:
+      rf_len = int(abs(start)) + 1
+    else:
+      rf_len = int(end - start) + 1
+    assert rf_len > 0
+    required_len = rf_len * 2
+  else:
+    required_len = x_len
+  if x_len < required_len:
+    pad_amount = required_len - x_len
+    pad_shape = (values.shape[0], pad_amount) + values.shape[2:]
+    if mx.issubdtype(values.dtype, mx.complexfloating):
+      pad_np = np.random.normal(size=pad_shape) + 1j * np.random.normal(
+          size=pad_shape
+      )
+      pad_vals = mx.array(pad_np.astype(np.complex64)).astype(values.dtype)
+    else:
+      pad_vals = mx.array(
+          np.random.normal(size=pad_shape).astype(np.float32)
+      ).astype(values.dtype)
+    values = mx.concatenate([pad_vals, values], axis=1)
+    mask = mx.ones((values.shape[0], x_len + pad_amount), dtype=mx.bool_)
+    if constants is not None and pad_constants:
+      constant_pad_amount = pad_amount * pad_constants_ratio
+      padded_constants: types.Constants = {}
+      for k, v in constants.items():
+        if isinstance(v, types.Sequence):
+          v = v.pad_time(0, constant_pad_amount, valid=False)
+          # Mark all as valid to avoid blocking grads in receptive field
+          # calculations.
+          v = types.Sequence(v.values, mx.ones_like(v.mask))
+        padded_constants[k] = v
+      constants = padded_constants
+  return types.Sequence(values, mask), constants
+
+
+def _jacrev(fn: Callable[[mx.array], mx.array], x: mx.array) -> np.ndarray:
+  """Computes reverse-mode Jacobian `[By, Ty, Bx, Tx, *I]` of `[By, Ty]` `fn`."""
+  y0 = fn(x)
+  mx.eval(y0)
+  by, ty = y0.shape
+  if by * ty == 0 or x.size == 0:
+    return np.zeros((by, ty, *x.shape), dtype=np.float32)
+  eye = mx.eye(by * ty, dtype=y0.dtype).reshape(by * ty, by, ty)
+  try:
+    grads = mx.vmap(lambda cot: mx.vjp(fn, [x], [cot])[1][0])(eye)
+    mx.eval(grads)
+  except (NotImplementedError, ValueError, RuntimeError):
+    grads = mx.stack(
+        [mx.vjp(fn, [x], [eye[i]])[1][0] for i in range(by * ty)], axis=0
+    )
+    mx.eval(grads)
+  return _to_numpy(grads.reshape(by, ty, *x.shape))
+
+
+def _has_nonzero_finite_grad(grads: np.ndarray) -> np.ndarray:
+  """Returns boolean mask of finite non-zero entries in `grads`."""
+  return np.isfinite(grads) & (grads != 0)
+
+
+def _gradient_receptive_field(
+    l: types.SequenceLayer,
+    layer_fn: Callable[
+        [types.SequenceLayer, types.Sequence, types.Constants | None],
+        types.Sequence,
+    ],
+    x: types.Sequence,
+    constants: types.Constants | None = None,
+) -> types.ReceptiveField:
+  """Computes the gradient receptive field of a layer."""
+
+  def fn(
+      x_part: mx.array,
+      *,
+      x_fn: Callable[[mx.array], types.Sequence],
+      y_fn: Callable[[mx.array], mx.array],
+  ) -> mx.array:
+    y = y_fn(layer_fn(l, x_fn(x_part), constants).mask_invalid().values)
+    # Match JAX's d/dy jnp.abs(y) = +1 at y == 0 (mx.abs has derivative 0 at 0).
+    y_abs = mx.where(y >= 0, y, -y)
+    if y_abs.ndim > 2:
+      return mx.sum(y_abs, axis=tuple(range(2, y_abs.ndim)))
+    return y_abs
+
+  x_dtype = x.values.dtype
+  y_dtype = l.get_output_dtype(x_dtype, constants=constants)
+  x_is_complex = mx.issubdtype(x_dtype, mx.complexfloating)
+  y_is_complex = mx.issubdtype(y_dtype, mx.complexfloating)
+  if not (
+      (x_is_complex or mx.issubdtype(x_dtype, mx.floating))
+      and (y_is_complex or mx.issubdtype(y_dtype, mx.floating))
+  ):
+    raise ValueError(f'Unsupported dtypes: {x_dtype=}, {y_dtype=}.')
+
+  if x_is_complex:
+    x_parts = [
+        (
+            mx.real(x.values),
+            lambda x_: types.Sequence(x_ + 1j * mx.imag(x.values), x.mask),
+        ),
+        (
+            mx.imag(x.values),
+            lambda x_: types.Sequence(mx.real(x.values) + 1j * x_, x.mask),
+        ),
+    ]
+  else:
+    x_parts = [(x.values, lambda x_: types.Sequence(x_, x.mask))]
+  y_fns = (mx.real, mx.imag) if y_is_complex else (mx.real,)
+
+  has_grad = None
+  for x_val, x_fn in x_parts:
+    for y_fn in y_fns:
+      part = _has_nonzero_finite_grad(
+          _jacrev(functools.partial(fn, x_fn=x_fn, y_fn=y_fn), x_val)
+      )
+      has_grad = part if has_grad is None else (has_grad | part)
+  assert has_grad is not None
+
+  # From [By, Ty, Bx, Tx, *I] reduce over batch and channel axes to [Ty, Tx].
+  y_batch_channel_axes = (0,)
+  x_batch_channel_axes = (2,) + tuple(range(4, 4 + x.ndim - 2))
+  has_grad = has_grad.any(axis=x_batch_channel_axes + y_batch_channel_axes)
+  ty, tx = has_grad.shape
+  if ty == 0 or tx == 0:
+    return None
+
+  if l.output_ratio.denominator != 1:
+    zeros = np.zeros(
+        (ty, l.output_ratio.denominator - 1, tx), dtype=has_grad.dtype
+    )
+    has_grad = np.concatenate([has_grad[:, None, :], zeros], axis=1)
+    has_grad = has_grad.reshape(-1, tx)
+  if l.output_ratio.numerator != 1:
+    n = l.output_ratio.numerator
+    if has_grad.shape[0] % n != 0:
+      pad_width = ((0, n - has_grad.shape[0] % n), (0, 0))
+      has_grad = np.pad(has_grad, pad_width)
+    has_grad = np.reshape(has_grad, [-1, n, tx]).any(axis=1)
+
+  has_grad_sheared = spec._shear_2d(has_grad)  # pylint: disable=protected-access
+  has_grad_sheared_any = has_grad_sheared.any(axis=0)
+  shift = -has_grad.shape[0] + 1
+  receptive_field_indices = np.where(has_grad_sheared_any)[0] + shift
+  if receptive_field_indices.shape[0] == 0:
+    return None
+  return int(receptive_field_indices[0]), int(receptive_field_indices[-1])
 
 
 class SequenceLayerTest(
@@ -447,6 +708,36 @@ class SequenceLayerTest(
     self.assertAllEqual(x.mask, y.mask)
 
   @override
+  def verify_masked(self, x: types.Sequence) -> None:
+    """Asserts all invalid timesteps in `x` have values masked to zero."""
+    # Manually mask even if x is a MaskedSequence.
+    expected = types.Sequence(x.values, x.mask).mask_invalid()
+    self.assertAllEqual(x.values, expected.values)
+
+  def _verify_receptive_field(
+      self,
+      receptive_field: types.ReceptiveField,
+      expected_receptive_field: types.ReceptiveField,
+      *,
+      relaxed: bool,
+  ) -> None:
+    """Checks `expected_receptive_field` against declared `receptive_field`."""
+    if receptive_field is None:
+      self.assertIsNone(expected_receptive_field)
+      return
+    self.assertIsNotNone(expected_receptive_field)
+    assert expected_receptive_field is not None
+    start, end = receptive_field
+    exp_start, exp_end = expected_receptive_field
+    if not relaxed and start != -np.inf and end != np.inf:
+      self.assertEqual(receptive_field, expected_receptive_field)
+      return
+    if start != -np.inf:
+      (self.assertLessEqual if relaxed else self.assertEqual)(start, exp_start)
+    if end != np.inf:
+      (self.assertGreaterEqual if relaxed else self.assertEqual)(end, exp_end)
+
+  @override
   def verify_contract(
       self,
       l: types.SequenceLayer,
@@ -454,67 +745,294 @@ class SequenceLayerTest(
       *,
       training: bool = False,
       constants: types.Constants | None = None,
-      stream_constants: bool = False,
+      stream_constants: bool | types.Constants = False,
       stream_constants_list: list[types.Constants] | None = None,
       atol: float = 1e-5,
       rtol: float = 1e-5,
-      **kwargs,
+      test_gradients: bool = True,
+      grad_rtol: float | None = None,
+      grad_atol: float | None = None,
+      padding_invariance_pad_value: float = float('nan'),
+      pad_constants: bool = False,
+      pad_constants_ratio: int = 1,
+      test_2x_step: bool = True,
+      test_batching: bool = True,
+      test_padding_invariance: bool = True,
+      test_receptive_field: bool = True,
+      test_receptive_field_relaxed: bool = False,
+      **kwargs: Any,
   ) -> types.Sequence:
+    """Verifies that `l` obeys the SequenceLayer contract on `x`."""
     if isinstance(x, tuple):
       x = self.random_sequence(2, 5, *x)
 
-    if hasattr(x, 'channel_shape'):
-      input_shape = x.channel_shape
-    elif hasattr(x, 'shape'):
-      input_shape = x.shape[2:]
-    else:
-      raise ValueError(f'Cannot determine input shape from {x}')
-    dtype = x.dtype if hasattr(x, 'dtype') else self.xp.float32
+    if grad_rtol is None:
+      grad_rtol = rtol
+    if grad_atol is None:
+      grad_atol = atol
+    if stream_constants_list is not None and not stream_constants:
+      raise ValueError(
+          'stream_constants must be True when stream_constants_list is'
+          ' provided.'
+      )
 
-    y_layer = l.layer(x, training=training, constants=constants)
+    self.verify_masked(x)
 
-    expected_shape = l.get_output_shape(input_shape, constants=constants)
+    def layer_fn(
+        layer: types.SequenceLayer,
+        seq: types.Sequence,
+        consts: types.Constants | None,
+    ) -> types.Sequence:
+      return layer.layer(
+          seq, training=training, constants=consts
+      ).mask_invalid()
+
+    y_layer = layer_fn(l, x, constants)
+
+    expected_shape = l.get_output_shape(x.channel_shape, constants=constants)
     self.assertEqual(y_layer.channel_shape, expected_shape)
 
-    expected_dtype = l.get_output_dtype(dtype, constants=constants)
+    expected_dtype = l.get_output_dtype(x.dtype, constants=constants)
     self.assertEqual(y_layer.dtype, expected_dtype)
 
-    if not l.supports_step or not kwargs.get('test_step', True):
-      return y_layer
+    if x.values.size and not y_layer.values.size:
+      raise ValueError(
+          f'Layer output is empty, probably unintended: {y_layer=}.'
+      )
 
-    block_size = l.block_size
-    x_padded = x.pad_time(0, l.input_latency, valid=False)
-    y_step, _ = _step_by_step(
-        l,
-        x_padded,
-        block_size=block_size,
-        constants=constants,
-        stream_constants=stream_constants,
-        stream_constants_list=stream_constants_list,
-    )
-    y_step = y_step[:, l.output_latency :]
+    pad_amount = 4 * l.block_size
 
-    self.assertSequencesClose(y_layer, y_step, atol=atol, rtol=rtol)
+    def _pad(seq: types.Sequence, pad_back: int) -> types.Sequence:
+      pad_val = _coerce_pad_value(seq.dtype, padding_invariance_pad_value)
+      return seq.pad_time(0, pad_back, valid=False).mask_invalid(pad_val)
 
-    # layer() ran first above, so a layer that allocates parameters in layer()
-    # but not in step() (or with different shapes/dtypes) would pass. Step one
-    # block of a fresh layer and check it allocates the same parameter shapes
-    # and dtypes.
-    config = getattr(l, 'config', None)
-    if config is not None and x_padded.values.shape[1] > 0:
-      fresh = config.make()
-      _step_by_step(
-          fresh,
-          x_padded[:, :block_size],
+    def _invalidate(seq: types.Sequence) -> types.Sequence:
+      pad_val = _coerce_pad_value(seq.dtype, padding_invariance_pad_value)
+      return types.Sequence(seq.values, mx.zeros_like(seq.mask)).mask_invalid(
+          pad_val
+      )
+
+    def _pad_constants(consts: types.Constants) -> types.Constants:
+      return {
+          k: (
+              _pad(v, pad_amount * pad_constants_ratio)
+              if isinstance(v, types.Sequence)
+              else v
+          )
+          for k, v in consts.items()
+      }
+
+    x_pad_inv = x
+    constants_padded = constants
+    stream_constants_padded = stream_constants
+    stream_constants_padded_list = stream_constants_list
+    if test_padding_invariance:
+      x_pad_inv = _pad(x, pad_amount)
+      if pad_constants and constants is not None:
+        constants_padded = _pad_constants(constants)
+      if pad_constants and isinstance(stream_constants, dict):
+        stream_constants_padded = _pad_constants(stream_constants)
+      if pad_constants and stream_constants_list:
+        padded_step_constants = mlx.utils.tree_map(
+            lambda v: _invalidate(v) if isinstance(v, types.Sequence) else v,
+            stream_constants_list[-1],
+        )
+        stream_constants_padded_list = list(stream_constants_list) + [
+            padded_step_constants
+        ] * (pad_amount // l.block_size)
+      y_layer_padded = layer_fn(l, x_pad_inv, constants_padded)
+      self.assertSequencesClose(y_layer, y_layer_padded, atol=atol, rtol=rtol)
+
+    x_batch = None
+    constants_batch = None
+    stream_constants_batch = stream_constants
+    stream_constants_list_batch = None
+    if test_batching:
+      x_batch, constants_batch, stream_constants_list_batch = (
+          pad_batch_axis_with_garbage((x, constants, stream_constants_list))
+      )
+      if isinstance(stream_constants, dict):
+        stream_constants_batch = pad_batch_axis_with_garbage(stream_constants)
+      y_layer_batch = layer_fn(l, x_batch, constants_batch)
+      y_layer_batch = strip_batch_axis_of_garbage(y_layer_batch)
+      self.assertSequencesClose(y_layer, y_layer_batch, atol=atol, rtol=rtol)
+
+    original_x = x
+    if l.supports_step and kwargs.get('test_step', True):
+      block_size = l.block_size
+      x_padded = x.pad_time(0, l.input_latency, valid=False)
+      y_step, _ = _step_by_step(
+          l,
+          x_padded,
           block_size=block_size,
+          training=training,
           constants=constants,
           stream_constants=stream_constants,
-          stream_constants_list=(stream_constants_list or [])[:1] or None,
+          stream_constants_list=stream_constants_list,
       )
-      self.assertEqual(
-          mlx.utils.tree_map(lambda a: (a.shape, a.dtype), fresh.parameters()),
-          mlx.utils.tree_map(lambda a: (a.shape, a.dtype), l.parameters()),
-      )
+      y_step = y_step[:, l.output_latency :]
+
+      self.assertSequencesClose(y_layer, y_step, atol=atol, rtol=rtol)
+
+      if test_2x_step:
+        y_step_2x, _ = _step_by_step(
+            l,
+            x_padded,
+            block_size=2 * block_size,
+            training=training,
+            constants=constants,
+            stream_constants=stream_constants,
+            stream_constants_list=stream_constants_list,
+        )
+        y_step_2x = y_step_2x[:, l.output_latency :]
+        self.assertSequencesClose(y_layer, y_step_2x, atol=atol, rtol=rtol)
+
+      if test_padding_invariance:
+        x_step_padded = x_pad_inv.pad_time(0, l.input_latency, valid=False)
+        y_step_padded, _ = _step_by_step(
+            l,
+            x_step_padded,
+            block_size=block_size,
+            training=training,
+            constants=constants_padded,
+            stream_constants=stream_constants_padded,
+            stream_constants_list=stream_constants_padded_list,
+        )
+        y_step_padded = y_step_padded[:, l.output_latency :]
+        self.assertSequencesClose(y_step, y_step_padded, atol=atol, rtol=rtol)
+
+      if test_batching:
+        assert x_batch is not None
+        x_step_batch = x_batch.pad_time(0, l.input_latency, valid=False)
+        y_step_batch, _ = _step_by_step(
+            l,
+            x_step_batch,
+            block_size=block_size,
+            training=training,
+            constants=constants_batch,
+            stream_constants=stream_constants_batch,
+            stream_constants_list=stream_constants_list_batch,
+        )
+        y_step_batch = strip_batch_axis_of_garbage(
+            y_step_batch[:, l.output_latency :]
+        )
+        self.assertSequencesClose(y_step, y_step_batch, atol=atol, rtol=rtol)
+
+      if test_gradients and mx.issubdtype(y_layer.dtype, mx.inexact):
+        orig_params = mlx.utils.tree_map(lambda a: a, l.trainable_parameters())
+        x_is_inexact = mx.issubdtype(x.dtype, mx.inexact)
+
+        def _layer_loss(params: Any, x_vals: mx.array) -> mx.array:
+          l.update(params)
+          y = l.layer(
+              type(x)(x_vals, x.mask), training=training, constants=constants
+          )
+          return mx.sum(y.mask_invalid().values)
+
+        def _step_loss(params: Any, x_vals: mx.array) -> mx.array:
+          l.update(params)
+          x_seq = type(x)(x_vals, x.mask).pad_time(
+              0, l.input_latency, valid=False
+          )
+          y, _ = _step_by_step(
+              l,
+              x_seq,
+              block_size=block_size,
+              training=training,
+              constants=constants,
+              stream_constants=stream_constants,
+              stream_constants_list=stream_constants_list,
+          )
+          y = y[:, l.output_latency :]
+          return mx.sum(y.mask_invalid().values)
+
+        try:
+          if x_is_inexact:
+            _, (layer_params_grad, layer_x_grad) = mx.value_and_grad(
+                _layer_loss, argnums=(0, 1)
+            )(orig_params, x.values)
+            _, (step_params_grad, step_x_grad) = mx.value_and_grad(
+                _step_loss, argnums=(0, 1)
+            )(orig_params, x.values)
+            self.assertSequencesClose(
+                types.Sequence(layer_x_grad, x.mask).mask_invalid(),
+                types.Sequence(step_x_grad, x.mask).mask_invalid(),
+                atol=grad_atol,
+                rtol=grad_rtol,
+            )
+          elif mlx.utils.tree_flatten(orig_params):
+            _, layer_params_grad = mx.value_and_grad(_layer_loss, argnums=0)(
+                orig_params, x.values
+            )
+            _, step_params_grad = mx.value_and_grad(_step_loss, argnums=0)(
+                orig_params, x.values
+            )
+          else:
+            layer_params_grad = orig_params
+            step_params_grad = orig_params
+        finally:
+          l.update(orig_params)
+
+        flat_layer_grads = mlx.utils.tree_flatten(layer_params_grad)
+        flat_step_grads = mlx.utils.tree_flatten(step_params_grad)
+        self.assertEqual(
+            [k for k, _ in flat_layer_grads],
+            [k for k, _ in flat_step_grads],
+        )
+        for (_, g_layer), (_, g_step) in zip(
+            flat_layer_grads, flat_step_grads, strict=True
+        ):
+          self.assertAllClose(g_layer, g_step, atol=grad_atol, rtol=grad_rtol)
+
+      # layer() ran first above, so a layer that allocates parameters in layer()
+      # but not in step() (or with different shapes/dtypes) would pass. Step one
+      # block of a fresh layer and check it allocates the same parameter shapes
+      # and dtypes.
+      config = getattr(l, 'config', None)
+      if config is not None and x_padded.values.shape[1] > 0:
+        fresh = config.make()
+        _step_by_step(
+            fresh,
+            x_padded[:, :block_size],
+            block_size=block_size,
+            training=training,
+            constants=constants,
+            stream_constants=stream_constants,
+            stream_constants_list=(stream_constants_list or [])[:1] or None,
+        )
+        self.assertEqual(
+            mlx.utils.tree_map(
+                lambda a: (a.shape, a.dtype), fresh.parameters()
+            ),
+            mlx.utils.tree_map(lambda a: (a.shape, a.dtype), l.parameters()),
+        )
+
+    if test_receptive_field:
+      x_is_inexact = mx.issubdtype(original_x.dtype, mx.inexact)
+      y_is_inexact = mx.issubdtype(y_layer.dtype, mx.inexact)
+      receptive_field = l.receptive_field
+      if receptive_field == (-np.inf, np.inf):
+        logging.warning(
+            'Skipping receptive field test since layer has infinite receptive'
+            ' field.'
+        )
+      elif not x_is_inexact or not y_is_inexact:
+        raise NotImplementedError(
+            'Receptive field test with non-float/complex input/output types is'
+            ' not supported.'
+        )
+      else:
+        rf_x, rf_constants = _prep_input_for_receptive_field(
+            l, original_x, constants, pad_constants, pad_constants_ratio
+        )
+        expected_receptive_field = _gradient_receptive_field(
+            l, layer_fn, rf_x, rf_constants
+        )
+        self._verify_receptive_field(
+            receptive_field,
+            expected_receptive_field,
+            relaxed=test_receptive_field_relaxed,
+        )
 
     return y_layer
 

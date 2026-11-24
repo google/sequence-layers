@@ -340,6 +340,20 @@ def named_product(
   return parameterized.named_parameters(*results)
 
 
+def pad_batch_axis_with_garbage(tree: Any) -> Any:
+  """Pads the batch dimension of all sequences and arrays in `tree`."""
+  raise NotImplementedError(
+      'Use `<backend>.test_utils.pad_batch_axis_with_garbage` instead.'
+  )
+
+
+def strip_batch_axis_of_garbage(tree: Any) -> Any:
+  """Strips garbage values from the batch dimension of all arrays in `tree`."""
+  raise NotImplementedError(
+      'Use `<backend>.test_utils.strip_batch_axis_of_garbage` instead.'
+  )
+
+
 class SequenceLayerTest[
     LayerT: types_spec.SequenceLayer[Any, Any, Any],
     SeqT: types_spec.Sequence[Any, Any],
@@ -458,6 +472,10 @@ class SequenceLayerTest[
     """
 
   @abc.abstractmethod
+  def verify_masked(self, x: SeqT) -> None:
+    """Asserts all invalid timesteps in `x` have values masked to zero."""
+
+  @abc.abstractmethod
   def verify_contract(
       self,
       l: LayerT,
@@ -469,7 +487,18 @@ class SequenceLayerTest[
       stream_constants_list: list[ConstantsT] | None = None,
       atol: float = 1e-5,
       rtol: float = 1e-5,
-      **kwargs,
+      test_gradients: bool = True,
+      grad_rtol: float | None = None,
+      grad_atol: float | None = None,
+      padding_invariance_pad_value: float = float('nan'),
+      pad_constants: bool = False,
+      pad_constants_ratio: int = 1,
+      test_2x_step: bool = True,
+      test_batching: bool = True,
+      test_padding_invariance: bool = True,
+      test_receptive_field: bool = True,
+      test_receptive_field_relaxed: bool = False,
+      **kwargs: Any,
   ) -> SeqT:
     """Verifies that a layer satisfies the contract."""
 
@@ -621,6 +650,37 @@ def _mask_and_pad_to_max_length(
   return a, b
 
 
+def _shear_2d(x: np.ndarray) -> np.ndarray:
+  """Shears a 2D NumPy array to produce a diagonal padding effect.
+
+  Example:
+  x:
+  [[1, 2, 3],
+   [4, 5, 6],
+   [7, 8, 9]]
+
+  output:
+  [[0, 0, 1, 2, 3],
+   [0, 4, 5, 6, 0],
+   [7, 8, 9, 0, 0]]
+
+  Args:
+    x: The input 2D NumPy array of shape `(r, c)`.
+
+  Returns:
+    A 2D NumPy array of shape `(r, max(0, c + r - 1))`.
+  """
+  arr = np.asarray(x)
+  r, c = arr.shape
+  if r == 0 or c == 0:
+    return np.zeros((r, max(0, c + r - 1)), dtype=arr.dtype)
+  arr = arr[:, ::-1]
+  arr = np.pad(arr, [[0, 0], [0, r]], constant_values=0)
+  arr = arr.reshape(-1)[:-r]
+  arr = arr.reshape([r, c + r - 1])
+  return arr[:, ::-1]
+
+
 def _random_sequence_arrays(
     *dims: int,
     dtype: Any = np.float32,
@@ -747,6 +807,12 @@ class ModuleSpec(Protocol):
       second: Iterable[Any],
   ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Creates a named product."""
+
+  def pad_batch_axis_with_garbage(self, tree: Any) -> Any:
+    """Pads the batch dimension of all sequences and arrays in `tree`."""
+
+  def strip_batch_axis_of_garbage(self, tree: Any) -> Any:
+    """Strips garbage values from the batch dimension of all arrays in `tree`."""
 
   @property
   def SequenceLayerTest(self) -> type[Any]:  # pylint: disable=invalid-name,missing-function-docstring

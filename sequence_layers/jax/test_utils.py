@@ -322,7 +322,7 @@ def sl_layer_with_emits(
   return layer_fn(params, *args, **kwargs)
 
 
-def pad_batch_axis_with_garbage(tree):
+def pad_batch_axis_with_garbage(tree: Any) -> Any:
   """Pads the batch dimension of all arrays in tree with garbage values."""
 
   def pad_with_garbage(
@@ -351,48 +351,11 @@ def pad_batch_axis_with_garbage(tree):
   )
 
 
-def strip_batch_axis_of_garbage(tree):
+def strip_batch_axis_of_garbage(tree: Any) -> Any:
   """Strips garbage values from the batch dimension of all arrays in tree."""
   return jax.tree.map(
       lambda a: a[1:-1], tree, is_leaf=lambda x: isinstance(x, types.Sequence)
   )
-
-
-@jax.jit
-def _shear_2d(x: jt.Shaped[jt.ArrayT, 'r c']) -> jt.Shaped[jt.ArrayT, 'r d']:
-  """Shears a 2D JAX array to produce a diagonal padding effect.
-
-  Example:
-  x:
-  [[1, 2, 3],
-   [4, 5, 6],
-   [7, 8, 9]]
-
-  output:
-  [[0, 0, 1, 2, 3],
-   [0, 4, 5, 6, 0],
-   [7, 8, 9, 0, 0]]
-
-  Args:
-      x: The input 2D JAX array of shape (r, c).
-
-  Returns:
-      A 2D JAX array of shape (r, d), where d = c + r - 1.
-  """
-  r, c = x.shape
-  # [r, c].
-  x = x[:, ::-1]
-  # [r, c + r].
-  x = jnp.pad(x, [[0, 0], [0, r]], constant_values=0.0)
-  # [r * (c + r)].
-  x = x.reshape(-1)
-  # [r * (c + r - 1)].
-  x = x[:-r]
-  # [r, c + r - 1].
-  x = x.reshape([r, c + r - 1])
-  # [r, c + r - 1].
-  x = x[:, ::-1]
-  return x
 
 
 def _prep_input_for_receptive_field(
@@ -408,9 +371,14 @@ def _prep_input_for_receptive_field(
   x_len = values.shape[1]
   if l.receptive_field is not None:
     start, end = l.receptive_field
-    rf_len = (
-        (end if end != np.inf else 0) - (start if start != -np.inf else 0) + 1
-    )
+    if start == -np.inf and end == np.inf:
+      rf_len = 1
+    elif start == -np.inf:
+      rf_len = int(abs(end)) + 1
+    elif end == np.inf:
+      rf_len = int(abs(start)) + 1
+    else:
+      rf_len = int(end - start) + 1
     assert rf_len > 0
     required_len = rf_len * 2
   else:
@@ -591,7 +559,7 @@ def _gradient_receptive_field(
   #  [0 0 0 1 1]]        [0 0 0 1 1 0 0 0 0]]                v   v
   #                                         receptive field:[0,  2]
   # ---------------------------------------------------------------------------
-  has_grad_sheared = _shear_2d(has_grad)
+  has_grad_sheared = spec._shear_2d(np.asarray(has_grad))  # pylint: disable=protected-access
   has_grad_sheared_any = has_grad_sheared.any(axis=0)
   shift = -has_grad.shape[0] + 1
 
@@ -755,7 +723,8 @@ class SequenceLayerTest(
     key = jax.random.PRNGKey(1234)
     return self.init_and_bind_layer(key, layer, x, constants=constants)
 
-  def verify_masked(self, x: types.Sequence):
+  @override
+  def verify_masked(self, x: types.Sequence) -> None:
     """Asserts all invalid timesteps in x have values masked to zero."""
     # Manually mask even if x is a MaskedSequence.
     expected = types.Sequence(x.values, x.mask).mask_invalid()
@@ -774,8 +743,8 @@ class SequenceLayerTest(
       rtol: float = 1e-6,
       atol: float = 1e-6,
       test_gradients: bool = True,
-      grad_rtol=None,
-      grad_atol=None,
+      grad_rtol: float | None = None,
+      grad_atol: float | None = None,
       padding_invariance_pad_value: float = jnp.nan,
       pad_constants: bool = False,
       pad_constants_ratio: int = 1,
@@ -785,7 +754,7 @@ class SequenceLayerTest(
       test_padding_invariance: bool = True,
       test_receptive_field: bool = True,
       test_receptive_field_relaxed: bool = False,
-      **kwargs,
+      **kwargs: Any,
   ) -> types.Sequence:
     """Verifies that the provided layer obeys the SequenceLayer contract.
 
@@ -1257,6 +1226,7 @@ class AssertConstantsLayer(types.PreservesType, types.StatelessPointwise):
 
   config: Config
 
+  @override
   def get_initial_state(
       self,
       batch_size: int,
@@ -1271,6 +1241,7 @@ class AssertConstantsLayer(types.PreservesType, types.StatelessPointwise):
         batch_size, input_spec, training=training, constants=constants
     )
 
+  @override
   def get_output_shape(
       self,
       input_shape: types.ShapeLike,
@@ -1307,6 +1278,7 @@ class NonSteppableLayer(types.PreservesType, types.StatelessPointwise):
   config: Config
 
   @property
+  @override
   def supports_step(self):
     return False
 
@@ -1342,6 +1314,7 @@ class MaskTimestepsLayer(
   config: Config
 
   @property
+  @override
   def receptive_field_per_step(self) -> dict[int, types.ReceptiveField]:
     return {0: (0, 0)}
 
