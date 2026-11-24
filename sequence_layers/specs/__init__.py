@@ -18,35 +18,25 @@ https://typing.python.org/en/latest/spec/protocol.html#modules-as-implementation
 
 from typing import Protocol, runtime_checkable
 
-# `backend` and `initializers` below shadow the modules in their annotations.
-from sequence_layers.specs import backend as backend_module
-from sequence_layers.specs import initializers as initializers_module
-from sequence_layers.specs._src import types as types_module
-from sequence_layers.specs._src.types import MaskedSequence
-from sequence_layers.specs._src.types import Sequence
-from sequence_layers.specs._src.types import SequenceLayer
-from sequence_layers.specs._src.types import SequenceLayerConfig
+# backend and initializers below shadow the modules in their annotations.
+from sequence_layers.specs import backend as backend_spec
+from sequence_layers.specs import initializers as initializers_spec
+from sequence_layers.specs._src import types as types_spec
 
 
 @runtime_checkable
-class ModuleSpec(types_module.ModuleSpec, Protocol):
+class ModuleSpec(types_spec.ModuleSpec, Protocol):
   """Protocol for a backend-specific SequenceLayers module (sequence_layers.<backend> as sl)."""
 
   # pylint: disable=missing-function-docstring
 
   @property
-  def backend(self) -> backend_module.ModuleSpec:
+  def backend(self) -> backend_spec.ModuleSpec:
     ...
 
   @property
-  def initializers(self) -> initializers_module.ModuleSpec:
+  def initializers(self) -> initializers_spec.ModuleSpec:
     ...
 
 
-__all__ = [
-    'ModuleSpec',
-    'Sequence',
-    'MaskedSequence',
-    'SequenceLayer',
-    'SequenceLayerConfig',
-]
+__all__ = ['ModuleSpec']

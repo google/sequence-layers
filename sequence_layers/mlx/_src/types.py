@@ -39,7 +39,7 @@ from typing import (
 from mlx import nn
 import mlx.core as mx
 import numpy as np
-from sequence_layers.mlx import typing as jt
+from sequence_layers.mlx import typing
 from sequence_layers.specs._src import types as spec
 
 # Type aliases.
@@ -47,12 +47,12 @@ MASK_DTYPE = mx.bool_
 
 # Bounds for the type parameters below, matching the JAX TypeVars.
 # A rank 2+ tensor of any type.
-_ValuesArray = jt.Shaped[jt.ArrayT, 'B T *C']
+_ValuesArray = typing.Shaped[typing.ArrayT, 'B T *C']
 # A boolean batched mask tensor. True indicates a given timepoint is valid, and
 # False indicates it is invalid.
-_MaskArray = jt.Bool[jt.ArrayT, 'B T']
+_MaskArray = typing.Bool[typing.ArrayT, 'B T']
 # An integer batched lengths tensor.
-_LengthsArray = jt.Int[jt.ArrayT, 'B']
+_LengthsArray = typing.Int[typing.ArrayT, 'B']
 
 # Same as `sequence_layers.jax`, for annotations like
 # `sl.Sequence[..., sl.MaskT]`. Keep the bounds equal to the `Sequence` class
@@ -63,9 +63,9 @@ MaskT = TypeVar('MaskT', bound=_MaskArray)
 Shape = tuple[int, ...]
 ShapeLike = list[int] | tuple[int, ...]
 DType = mx.Dtype
-State = jt.AnyPyTree
-Constants = MutableMapping[str, jt.AnyPyTree]
-Emits = jt.AnyPyTree
+State = typing.AnyPyTree
+Constants = MutableMapping[str, typing.AnyPyTree]
+Emits = typing.AnyPyTree
 
 # Receptive field.
 ReceptiveField = tuple[float | int, float | int] | None
@@ -106,6 +106,7 @@ __all__ = (
     'Emits',
     'Emitting',
     'HashableArray',
+    'Initializer',
     'MASK_DTYPE',
     'MaskT',
     'MaskedSequence',
@@ -159,6 +160,7 @@ class ShapeDType:
 
 ChannelSpec = ShapeDType
 
+Initializer = spec.Initializer
 PaddingMode = spec.PaddingMode
 PaddingModeString = spec.PaddingModeString
 
@@ -399,7 +401,7 @@ class Sequence[ValuesT: _ValuesArray, MaskT: _MaskArray](
       pad_left: int,
       pad_right: int,
       valid: bool,
-      pad_value: complex | jt.Scalar | None = None,
+      pad_value: complex | typing.Scalar | None = None,
   ) -> Self:
     """Pads this sequence with timesteps on the left and right."""
     if not pad_left and not pad_right:
@@ -904,6 +906,13 @@ def _check_output_spec(
         f'{layer.__class__.__name__} produced output'
         f' ({y.channel_spec}) for input ({x.channel_spec}),'
         ' whose shape does not match get_output_spec'
+        f' ({expected_output_spec}).'
+    )
+  if y.dtype != expected_output_spec.dtype:
+    raise ValueError(
+        f'{layer.__class__.__name__} produced output'
+        f' ({y.channel_spec}) for input ({x.channel_spec}),'
+        ' whose dtype does not match get_output_spec'
         f' ({expected_output_spec}).'
     )
 

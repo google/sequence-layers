@@ -24,6 +24,7 @@ from typing import Any, Callable, Sequence as TypingSequence
 
 from absl import logging
 import einops
+import flax.core
 import flax.linen as nn
 import jax
 import jax.ad_checkpoint
@@ -3524,6 +3525,12 @@ class EinopsRearrange(types.PreservesType, types.Stateless):
 
     def __post_init__(self):
       super().__post_init__()
+      if self.axes_lengths is not None and not isinstance(
+          self.axes_lengths, flax.core.FrozenDict
+      ):
+        object.__setattr__(
+            self, 'axes_lengths', flax.core.FrozenDict(self.axes_lengths)
+        )
       if '->' not in self.pattern:
         raise ValueError(
             f'The input pattern is not valid (got {self.pattern}).'
@@ -3598,6 +3605,12 @@ class GlobalEinopsRearrange(types.PreservesType, types.Stateless):
 
     def __post_init__(self):
       super().__post_init__()
+      if self.axes_lengths is not None and not isinstance(
+          self.axes_lengths, flax.core.FrozenDict
+      ):
+        object.__setattr__(
+            self, 'axes_lengths', flax.core.FrozenDict(self.axes_lengths)
+        )
       if '->' not in self.pattern:
         raise ValueError(
             f'The input pattern is not valid (got {self.pattern}).'

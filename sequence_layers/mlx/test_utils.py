@@ -766,6 +766,10 @@ class SequenceLayerTest(
     if isinstance(x, tuple):
       x = self.random_sequence(2, 5, *x)
 
+    config = getattr(l, 'config', None)
+    if isinstance(config, types.SequenceLayerConfig):
+      self.assertConfigCopyEqual(config)
+
     if grad_rtol is None:
       grad_rtol = rtol
     if grad_atol is None:
@@ -988,8 +992,10 @@ class SequenceLayerTest(
       # but not in step() (or with different shapes/dtypes) would pass. Step one
       # block of a fresh layer and check it allocates the same parameter shapes
       # and dtypes.
-      config = getattr(l, 'config', None)
-      if config is not None and x_padded.values.shape[1] > 0:
+      if (
+          isinstance(config, types.SequenceLayerConfig)
+          and x_padded.values.shape[1] > 0
+      ):
         fresh = config.make()
         _step_by_step(
             fresh,
@@ -1039,11 +1045,15 @@ class SequenceLayerTest(
 
 # pylint: disable=abstract-method
 # pylint: disable=abstract-class-instantiated
-class NonSteppableLayer(types.PreservesType, types.StatelessPointwise):
+class NonSteppableLayer(
+    types.PreservesType,
+    types.StatelessPointwise,
+    spec.NonSteppableLayer[types.Sequence, types.ShapeDType],
+):
   """A test layer that does not support stepping."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.NonSteppableLayer.Config):
     """Configuration for NonSteppableLayer."""
 
     name: str | None = None

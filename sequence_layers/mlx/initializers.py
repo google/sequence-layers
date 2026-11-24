@@ -18,6 +18,7 @@ import math
 from typing import Any
 
 import mlx.core as mx
+from sequence_layers.mlx._src import types
 from sequence_layers.specs import initializers as spec
 
 
@@ -66,19 +67,19 @@ def ones(
   return mx.ones(tuple(shape), dtype=dtype)
 
 
-def zeros_init() -> spec.Initializer:
+def zeros_init() -> types.Initializer:
   """Factory that returns the `zeros` initializer."""
   return zeros
 
 
-def ones_init() -> spec.Initializer:
+def ones_init() -> types.Initializer:
   """Factory that returns the `ones` initializer."""
   return ones
 
 
 def normal(
     stddev: float = 1e-2, dtype: mx.Dtype | None = None
-) -> spec.Initializer:
+) -> types.Initializer:
   """Returns an initializer that samples a normal distribution."""
 
   def init(
@@ -91,7 +92,7 @@ def normal(
 
 def uniform(
     scale: float = 1e-2, dtype: mx.Dtype | None = None
-) -> spec.Initializer:
+) -> types.Initializer:
   """Returns an initializer that samples uniformly from `[0, scale)`."""
 
   def init(
@@ -110,7 +111,7 @@ def variance_scaling(
     out_axis: int | Sequence[int] = -1,
     batch_axis: int | Sequence[int] = (),
     dtype: mx.Dtype | None = None,
-) -> spec.Initializer:
+) -> types.Initializer:
   """Returns an initializer that adapts its scale to the weight shape."""
 
   def init(
@@ -153,7 +154,7 @@ def glorot_uniform(
     out_axis: int | Sequence[int] = -1,
     batch_axis: int | Sequence[int] = (),
     dtype: mx.Dtype | None = None,
-) -> spec.Initializer:
+) -> types.Initializer:
   """Returns a Glorot (Xavier) uniform initializer."""
   return variance_scaling(
       1.0, 'fan_avg', 'uniform', in_axis, out_axis, batch_axis, dtype
@@ -165,7 +166,7 @@ def glorot_normal(
     out_axis: int | Sequence[int] = -1,
     batch_axis: int | Sequence[int] = (),
     dtype: mx.Dtype | None = None,
-) -> spec.Initializer:
+) -> types.Initializer:
   """Returns a Glorot (Xavier) truncated-normal initializer."""
   return variance_scaling(
       1.0, 'fan_avg', 'truncated_normal', in_axis, out_axis, batch_axis, dtype
@@ -177,7 +178,7 @@ def lecun_uniform(
     out_axis: int | Sequence[int] = -1,
     batch_axis: int | Sequence[int] = (),
     dtype: mx.Dtype | None = None,
-) -> spec.Initializer:
+) -> types.Initializer:
   """Returns a LeCun uniform initializer."""
   return variance_scaling(
       1.0, 'fan_in', 'uniform', in_axis, out_axis, batch_axis, dtype
@@ -189,7 +190,7 @@ def lecun_normal(
     out_axis: int | Sequence[int] = -1,
     batch_axis: int | Sequence[int] = (),
     dtype: mx.Dtype | None = None,
-) -> spec.Initializer:
+) -> types.Initializer:
   """Returns a LeCun truncated-normal initializer."""
   return variance_scaling(
       1.0, 'fan_in', 'truncated_normal', in_axis, out_axis, batch_axis, dtype
@@ -201,7 +202,7 @@ def he_uniform(
     out_axis: int | Sequence[int] = -1,
     batch_axis: int | Sequence[int] = (),
     dtype: mx.Dtype | None = None,
-) -> spec.Initializer:
+) -> types.Initializer:
   """Returns a He (Kaiming) uniform initializer."""
   return variance_scaling(
       2.0, 'fan_in', 'uniform', in_axis, out_axis, batch_axis, dtype
@@ -213,7 +214,7 @@ def he_normal(
     out_axis: int | Sequence[int] = -1,
     batch_axis: int | Sequence[int] = (),
     dtype: mx.Dtype | None = None,
-) -> spec.Initializer:
+) -> types.Initializer:
   """Returns a He (Kaiming) truncated-normal initializer."""
   return variance_scaling(
       2.0, 'fan_in', 'truncated_normal', in_axis, out_axis, batch_axis, dtype
@@ -225,7 +226,7 @@ def truncated_normal(
     dtype: mx.Dtype | None = None,
     lower: float = -2.0,
     upper: float = 2.0,
-) -> spec.Initializer:
+) -> types.Initializer:
   """Returns an initializer that samples a truncated normal distribution."""
 
   def init(

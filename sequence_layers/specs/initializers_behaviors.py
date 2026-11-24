@@ -22,6 +22,7 @@ import numpy as np
 from sequence_layers import specs
 from sequence_layers.specs import initializers as initializers_spec
 from sequence_layers.specs import test_utils as test_utils_spec
+from sequence_layers.specs._src import types as types_spec
 
 
 class ModuleSpecTest(test_utils_spec.ModuleSpecTest):
@@ -35,7 +36,7 @@ class ModuleSpecTest(test_utils_spec.ModuleSpecTest):
 class InitializersTest(test_utils_spec.SequenceLayerTest):
   """Tests `sequence_layers.<backend>.initializers`."""
 
-  def _sample(self, init: initializers_spec.Initializer, shape) -> np.ndarray:
+  def _sample(self, init: types_spec.Initializer, shape) -> np.ndarray:
     w = np.asarray(init(self.random_key(0), shape, self.xp.float32))
     self.assertEqual(w.shape, shape)
     self.assertEqual(w.dtype, np.float32)
@@ -231,3 +232,25 @@ class InitializersTest(test_utils_spec.SequenceLayerTest):
         float(np.var(w)), expected_var, delta=expected_var * 0.1
     )
     self._assert_max_abs_near(w, max_abs)
+
+  def test_initializer_type(self) -> None:
+    inits = self.sl.initializers
+    for name, init in (
+        ('zeros', inits.zeros),
+        ('ones', inits.ones),
+        ('zeros_init', inits.zeros_init()),
+        ('ones_init', inits.ones_init()),
+        ('normal', inits.normal()),
+        ('uniform', inits.uniform()),
+        ('variance_scaling', inits.variance_scaling(1.0, 'fan_in', 'normal')),
+        ('glorot_uniform', inits.glorot_uniform()),
+        ('glorot_normal', inits.glorot_normal()),
+        ('lecun_uniform', inits.lecun_uniform()),
+        ('lecun_normal', inits.lecun_normal()),
+        ('he_uniform', inits.he_uniform()),
+        ('he_normal', inits.he_normal()),
+        ('truncated_normal', inits.truncated_normal()),
+    ):
+      with self.subTest(name):
+        self.assertIsInstance(init, self.sl.Initializer)
+    self.assertNotIsInstance(None, self.sl.Initializer)

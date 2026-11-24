@@ -16,7 +16,7 @@
 # pylint: disable=abstract-method
 
 import abc
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Mapping
 import dataclasses
 import fractions
 from typing import Any, NamedTuple, override
@@ -25,16 +25,35 @@ from unittest import mock
 from absl.testing import parameterized
 import numpy as np
 from sequence_layers import specs
+from sequence_layers.specs import backend as backend_spec
+from sequence_layers.specs import initializers as initializers_spec
 from sequence_layers.specs import test_utils as test_utils_spec
 from sequence_layers.specs._src import types as types_spec
 
 
 class ModuleSpecTest(test_utils_spec.ModuleSpecTest):
+  """Tests `specs.test_utils` protocol compliance and `specs` `__all__`."""
 
   @override
   def module_spec_pairs(self, backend_sl: specs.ModuleSpec):
     del backend_sl  # Unused: test_utils is not part of the sl package.
     return {self.test_utils: test_utils_spec.ModuleSpec}
+
+  def test_specs_all_exports_exist(self) -> None:
+    for mod in (
+        specs,
+        types_spec,
+        backend_spec,
+        initializers_spec,
+        test_utils_spec,
+    ):
+      with self.subTest(module=mod.__name__):
+        self.assertNotEmpty(mod.__all__)
+        for name in mod.__all__:
+          self.assertTrue(
+              hasattr(mod, name),
+              f'{mod.__name__}.__all__ lists missing attribute {name!r}.',
+          )
 
 
 class StandardDtypeConfigsTest(test_utils_spec.SequenceLayerTest):
@@ -389,6 +408,33 @@ class GenericMismatchedDummyLayer(GenericDummyLayer):
     return x.apply_values(lambda v: v * 0.0)
 
 
+class _FrozenMapping(Mapping[str, Any]):
+  """Hashable `Mapping` not subclassing `dict` (like `flax.core.FrozenDict`)."""
+
+  def __init__(self, values: Mapping[str, Any]):
+    # Adding 0.0 allocates fresh float instances so container equality cannot
+    # short-circuit on object identity when comparing NaNs.
+    self._values = {
+        k: v + 0.0 if isinstance(v, float) else v for k, v in values.items()
+    }
+
+  @override
+  def __getitem__(self, key: str) -> Any:
+    return self._values[key]
+
+  @override
+  def __iter__(self) -> Iterator[str]:
+    return iter(self._values)
+
+  @override
+  def __len__(self) -> int:
+    return len(self._values)
+
+  @override
+  def __hash__(self) -> int:
+    return hash(tuple((k, self._values[k]) for k in sorted(self._values)))
+
+
 class _StatePair(NamedTuple):
   buf: Any
 
@@ -631,6 +677,86 @@ class VerifyContractTest(test_utils_spec.SequenceLayerTest):
     y = self.verify_contract(layer, x, training=False)
     self.assertAllClose(y.values, np.array(expected_values, dtype=np.float32))
     self.assertAllEqual(y.mask, mask_np)
+
+  def test_verify_contract_checks_config_copy(self):
+    x = self.sl.Sequence(
+        self.xp.zeros((2, 3, 4), dtype=self.xp.float32),
+        self.xp.array(np.ones((2, 3), dtype=bool)),
+    )
+    valid_layer = self.init_layer(
+        self.test_utils.NonSteppableLayer.Config().make(), x, bind_only=True
+    )
+    self.verify_contract(valid_layer, x, training=False)
+
+    non_steppable_config_cls: Any = self.test_utils.NonSteppableLayer.Config
+
+    @dataclasses.dataclass(frozen=True)
+    class NonIdempotentConfig(non_steppable_config_cls):
+      """Mock config whose __post_init__ wraps `tag` again on each copy."""
+
+      tag: Any = 1
+
+      def __post_init__(self) -> None:
+        super().__post_init__()
+        object.__setattr__(self, 'tag', (self.tag,))
+
+    broken_layer = self.init_layer(
+        NonIdempotentConfig().make(), x, bind_only=True
+    )
+    with self.assertRaises(AssertionError):
+      self.verify_contract(broken_layer, x, training=False)
+
+  def test_assert_config_copy_equal_nan(self) -> None:
+    non_steppable_config_cls: Any = self.test_utils.NonSteppableLayer.Config
+
+    @dataclasses.dataclass(frozen=True)
+    class NanConfig(non_steppable_config_cls):
+      """Mock config holding NaN values across scalar, tuple, and Mapping."""
+
+      float_value: float = float('nan')
+      complex_value: complex = complex(float('nan'), 1.0)
+      tuple_value: tuple[float, float] = (float('nan'), 1.0)
+      mapping_value: Mapping[str, float] = dataclasses.field(
+          default_factory=lambda: _FrozenMapping({'a': float('nan')})
+      )
+      override_on_copy: tuple[str, Any] | None = None
+
+      def __post_init__(self) -> None:
+        super().__post_init__()
+        object.__setattr__(
+            self,
+            'tuple_value',
+            tuple(v + 0.0 for v in self.tuple_value),
+        )
+        object.__setattr__(
+            self, 'mapping_value', _FrozenMapping(self.mapping_value)
+        )
+
+      def copy(self, **kwargs: Any) -> Any:
+        if self.override_on_copy is not None:
+          field_name, field_value = self.override_on_copy
+          kwargs = {field_name: field_value, **kwargs}
+        return super().copy(**kwargs)
+
+    config = NanConfig(
+        float_value=float('nan'),
+        complex_value=complex(float('nan'), 1.0),
+        tuple_value=(float('nan'), 1.0),
+        mapping_value={'a': float('nan')},
+    )
+    self.assertConfigCopyEqual(config)
+
+    for case_name, field_name, finite_value in (
+        ('float', 'float_value', 0.0),
+        ('complex_real', 'complex_value', complex(0.0, 1.0)),
+        ('complex_imag', 'complex_value', complex(float('nan'), 0.0)),
+        ('tuple', 'tuple_value', (0.0, 1.0)),
+        ('mapping', 'mapping_value', _FrozenMapping({'a': 0.0})),
+    ):
+      with self.subTest(case=case_name):
+        mismatched = NanConfig(override_on_copy=(field_name, finite_value))
+        with self.assertRaises(AssertionError):
+          self.assertConfigCopyEqual(mismatched)
 
   def test_verify_contract_verify_masked(self) -> None:
     layer = self.get_dummy_layer(mismatch=False)

@@ -556,6 +556,13 @@ class DataclassReprMixinTest(test_utils.SequenceLayerTest):
                 "data=0.5, dtype=jnp.dtype('float64')))"
             ),
         ),
+        (
+            sl.EinopsRearrange.Config('(c d) -> c d', {'c': 4}),
+            (
+                "sl.EinopsRearrange.Config(pattern='(c d) -> c d',"
+                " axes_lengths={'c': 4})"
+            ),
+        ),
     ]
 
     for obj, expected_repr in cases:

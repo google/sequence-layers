@@ -843,6 +843,10 @@ class SequenceLayerTest(
 
     self.verify_masked(x)
 
+    config = getattr(l, 'config', None)
+    if isinstance(config, types.SequenceLayerConfig):
+      self.assertConfigCopyEqual(config)
+
     x_spec = x.channel_spec
     y_spec = l.get_output_spec(x_spec, constants=constants)
     output_latency = l.output_latency
@@ -1265,13 +1269,18 @@ class AssertConstantsLayer(types.PreservesType, types.StatelessPointwise):
     return x
 
 
-class NonSteppableLayer(types.PreservesType, types.StatelessPointwise):
+class NonSteppableLayer(
+    types.PreservesType,
+    types.StatelessPointwise,
+    spec.NonSteppableLayer[types.Sequence, types.ShapeDType],
+):
   """A test layer that does not support stepping."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.NonSteppableLayer.Config):
     name: str | None = None
 
+    @override
     def make(self) -> 'NonSteppableLayer':
       return NonSteppableLayer(self, name=self.name)
 
@@ -1282,6 +1291,7 @@ class NonSteppableLayer(types.PreservesType, types.StatelessPointwise):
   def supports_step(self):
     return False
 
+  @override
   def layer(
       self,
       x: types.Sequence,

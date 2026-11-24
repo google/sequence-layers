@@ -47,6 +47,7 @@ __all__ = (
     'Emitting',
     'ExpandedMaskT',
     'HashableArray',
+    'Initializer',
     'JnpEinsumT',
     'MASK_DTYPE',
     'MaskT',
@@ -238,6 +239,7 @@ ARRAY_LIKE_TYPES = (
     jax.core.ShapedArray,
 )
 
+Initializer = spec.Initializer
 PaddingMode = spec.PaddingMode
 PaddingModeString = spec.PaddingModeString
 

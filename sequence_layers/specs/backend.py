@@ -132,7 +132,10 @@ class ModuleSpec(Protocol):
 
 
 __all__ = [
-    name
-    for name, attr in ModuleSpec.__dict__.items()
-    if isinstance(attr, property)
+    *(
+        name
+        for name, attr in ModuleSpec.__dict__.items()
+        if isinstance(attr, property)
+    ),
+    'ModuleSpec',
 ]

@@ -18,49 +18,53 @@ from unittest import mock
 from absl.testing import absltest
 import mlx.core as mx
 import numpy as np
-from sequence_layers.mlx import typing as jt
+from sequence_layers.mlx import typing
 from sequence_layers.mlx._src import types
 
 
 class ArrayTTest(absltest.TestCase):
 
   def test_isinstance(self):
-    self.assertIsInstance(mx.zeros((2,)), jt.ArrayT)
-    self.assertIsInstance(np.zeros((2,)), jt.ArrayT)
-    self.assertNotIsInstance([1.0, 2.0], jt.ArrayT)
+    self.assertIsInstance(mx.zeros((2,)), typing.ArrayT)
+    self.assertIsInstance(np.zeros((2,)), typing.ArrayT)
+    self.assertNotIsInstance([1.0, 2.0], typing.ArrayT)
 
 
 class TypedTest(absltest.TestCase):
 
   def test_disabled_returns_function(self):
-    def f(x: jt.Float[jt.ArrayT, 'B']) -> jt.Float[jt.ArrayT, 'B']:
+    def f(
+        x: typing.Float[typing.ArrayT, 'B'],
+    ) -> typing.Float[typing.ArrayT, 'B']:
       return x
 
-    with mock.patch.object(jt, 'runtime_type_checking_enabled', False):
-      self.assertIs(jt.typed(f), f)
+    with mock.patch.object(typing, 'runtime_type_checking_enabled', False):
+      self.assertIs(typing.typed(f), f)
 
   def test_enabled_checks_rank_and_dtype(self):
-    with mock.patch.object(jt, 'runtime_type_checking_enabled', True):
+    with mock.patch.object(typing, 'runtime_type_checking_enabled', True):
 
-      @jt.typed
-      def f(x: jt.Float[jt.ArrayT, 'B T']) -> jt.Float[jt.ArrayT, 'B T']:
+      @typing.typed
+      def f(
+          x: typing.Float[typing.ArrayT, 'B T'],
+      ) -> typing.Float[typing.ArrayT, 'B T']:
         return x
 
     f(mx.zeros((1, 2)))
-    with self.assertRaises(jt.TypeCheckError):
+    with self.assertRaises(typing.TypeCheckError):
       f(mx.zeros((1, 2, 3)))
-    with self.assertRaises(jt.TypeCheckError):
+    with self.assertRaises(typing.TypeCheckError):
       f(mx.zeros((1, 2), dtype=mx.int32))
 
   def test_enabled_checks_state_leaves(self):
-    with mock.patch.object(jt, 'runtime_type_checking_enabled', True):
+    with mock.patch.object(typing, 'runtime_type_checking_enabled', True):
 
-      @jt.typed
+      @typing.typed
       def f(state: types.State) -> types.State:
         return state
 
     f({'a': mx.zeros((2,)), 'b': (mx.ones((1,)),)})
-    with self.assertRaises(jt.TypeCheckError):
+    with self.assertRaises(typing.TypeCheckError):
       f({'a': 'not an array'})
 
 

@@ -14,11 +14,14 @@
 """Utilities for testing sequence layers."""
 
 import abc
+from collections.abc import Mapping
+import dataclasses
 import inspect
 import itertools
+import math
 import sys
 import types
-from typing import Any, Callable, Iterable, Mapping, Protocol, TypeAlias, runtime_checkable
+from typing import Any, Callable, Iterable, Protocol, TypeAlias, runtime_checkable
 from typing import Sequence as TypingSequence
 from typing import TypeVar
 
@@ -230,6 +233,22 @@ def standard_dtype_configs(
       reduced.append(config)
 
   return reduced
+
+
+def random_sequence(
+    *dims: int,
+    dtype: Any = None,
+    random_mask: bool = False,
+    random_lengths: bool | None = None,
+    low: int | None = 0,
+    high: int | None = 10,
+    low_length: int = 0,
+    high_length: int | None = None,
+) -> types_spec.Sequence[Any, Any]:
+  """Generates a random sequence."""
+  raise NotImplementedError(
+      'Use `<backend>.test_utils.random_sequence` instead.'
+  )
 
 
 def zip_longest(
@@ -587,6 +606,57 @@ class SequenceLayerTest[
         )
     return sorted(configs, key=lambda c: f'{c.__module__}.{c.__qualname__}')
 
+  def assertConfigCopyEqual(self, config: Any) -> None:  # pylint: disable=invalid-name
+    """Asserts `config.copy()` equals `config`, treating matching NaNs equal."""
+    copied = config.copy()
+    if not _configs_equal(copied, config):
+      self.assertEqual(copied, config)
+
+
+def _configs_equal(a: Any, b: Any) -> bool:
+  """Returns whether `a` and `b` are equal, treating matching NaNs as equal."""
+  if isinstance(a, (float, np.floating)) and isinstance(
+      b, (float, np.floating)
+  ):
+    return (math.isnan(a) and math.isnan(b)) or bool(a == b)
+  if isinstance(a, (complex, np.complexfloating)) and isinstance(
+      b, (complex, np.complexfloating)
+  ):
+    return _configs_equal(a.real, b.real) and _configs_equal(a.imag, b.imag)
+  if (
+      dataclasses.is_dataclass(a)
+      and not isinstance(a, type)
+      and type(a) is type(b)
+  ):
+    return all(
+        _configs_equal(getattr(a, f.name), getattr(b, f.name))
+        for f in dataclasses.fields(a)
+        if f.compare
+    )
+  if isinstance(a, tuple) and type(a) is type(b):
+    return len(a) == len(b) and all(
+        _configs_equal(x, y) for x, y in zip(a, b, strict=True)
+    )
+  if isinstance(a, Mapping) and isinstance(b, Mapping):
+    return a.keys() == b.keys() and all(_configs_equal(a[k], b[k]) for k in a)
+  return bool(a == b)
+
+
+class NonSteppableLayer[
+    SequenceT: types_spec.Sequence, ShapeDTypeT: types_spec.ChannelSpec
+](
+    types_spec.PreservesType,
+    types_spec.StatelessPointwise[SequenceT, SequenceT, ShapeDTypeT],
+    metaclass=abc.ABCMeta,
+):
+  """A test layer that does not support stepping."""
+
+  @dataclasses.dataclass(frozen=True)
+  class Config(types_spec.SequenceLayerConfig):
+    """Configuration for NonSteppableLayer."""
+
+    name: str | None = None
+
 
 # ==============================================================================
 # Shared test bases for `specs/*_behaviors.py`, intentionally omitted
@@ -819,8 +889,11 @@ class ModuleSpec(Protocol):
     ...
 
   @property
-  def NonSteppableLayer(self) -> type[Any]:  # pylint: disable=invalid-name,missing-function-docstring
+  def NonSteppableLayer(self) -> type[NonSteppableLayer[Any, Any]]:  # pylint: disable=invalid-name,missing-function-docstring
     ...
 
 
-__all__ = [k for k in ModuleSpec.__dict__ if not k.startswith('_')]
+__all__ = [
+    *(k for k in ModuleSpec.__dict__ if not k.startswith('_')),
+    'ModuleSpec',
+]

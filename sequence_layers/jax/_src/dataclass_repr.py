@@ -13,6 +13,7 @@
 # limitations under the License.
 """Concise, copy-pastable repr support for dataclasses."""
 
+from collections.abc import Mapping
 import contextvars
 import dataclasses
 import enum
@@ -131,12 +132,12 @@ def _format_config_value(value: Any) -> Any:
     return tuple(_format_config_value(v) for v in value)
   if type(value) is list:
     return [_format_config_value(v) for v in value]
-  if type(value) is dict:
+  # pylint: enable=unidiomatic-typecheck
+  if isinstance(value, Mapping):
     return {
         _format_config_value(k): _format_config_value(v)
         for k, v in value.items()
     }
-  # pylint: enable=unidiomatic-typecheck
   return _config_repr_name(value)
 
 

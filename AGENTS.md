@@ -84,8 +84,9 @@ scenarios (or a **Full Port** combining them):
 2.  **Generics and typing**: Spec layer classes are generic (e.g., over
     `SequenceT` and `ShapeDTypeT`); backends specialize them with concrete
     types. `{jax,mlx}/typing.py` share one annotation vocabulary, ports keep
-    JAX's `jt.*` annotations, and backend `_src/types.py` modules alias spec
-    types they reuse unchanged (e.g., `PaddingMode = spec.PaddingMode`).
+    JAX's shape annotations (`jt.*` in JAX, `typing.*` in MLX; see Toolchain
+    rule 4), and backend `_src/types.py` modules alias spec types they reuse
+    unchanged (e.g., `PaddingMode = spec.PaddingMode`).
 3.  **Rigid signatures / LSP**: Match spec parameter names and signatures
     exactly, preserving `ParamSpec` / `**P` annotations. No `**kwargs`. Include
     all protocol parameters (e.g., `training: bool`) even if unused by a
@@ -97,7 +98,12 @@ scenarios (or a **Full Port** combining them):
 5.  **Construction & lazy allocation**: See `DESIGN.md` (§7) for `config.make()`
     / `Layer(config)`, frozen `Config` dataclasses (checked by
     `SequenceLayerConfigTest.test_configs_are_frozen_dataclasses`), and lazy
-    parameter allocation.
+    parameter allocation. The backend `SequenceLayerConfig.__post_init__`
+    converts list fields to tuples so configs stay hashable;
+    `Config.__post_init__` overrides call `super().__post_init__()` first.
+
+    -   Stateful backends (e.g., MLX) create parameters whose shapes come from
+        the `Config` in `__init__`.
 6.  **Config specs nested**: In `specs/` files, `Config` classes are nested
     within the layer classes they configure, paralleling the structure in
     backend implementations.
@@ -190,7 +196,11 @@ scenarios (or a **Full Port** combining them):
     they describe (e.g., `specs/_src/simple.py`, `specs/_src/types.py`), not in
     `specs/__init__.py`.
 2.  **`__all__` from `ModuleSpec`**: Each spec module derives `__all__` from
-    `ModuleSpec` properties and adds `'ModuleSpec'`.
+    `ModuleSpec` properties and adds `'ModuleSpec'` (`specs/__init__.py` exports
+    `__all__ = ['ModuleSpec']`). Method-only protocols without module-level
+    implementations, such as `specs/initializers.py`, list `'ModuleSpec'` and
+    their public type aliases explicitly. Define backend-only `ModuleSpec` names
+    in the spec module too, e.g. `ShapeDType = ChannelSpec`.
 3.  **Protocol alignment**: Keep protocols aligned with usage in shared tests.
     When exposing new modules or utilities via backend implementations, update
     the relevant `ModuleSpec`.
@@ -221,10 +231,11 @@ scenarios (or a **Full Port** combining them):
 3.  **`@override` mandatory**: Implementations of abstract methods in backends
     must be decorated with `@override` (from `typing`).
 4.  **Import naming**:
-    -   Import sibling modules of the same backend package without an alias.
-        Fixed aliases are `sl` (backend package), `jt` (`<backend>.typing`),
-        `spec` / `<module>_spec` (`specs/` modules), and standard third-party
-        aliases (`jnp`, `mx`, `nn`).
+    -   Import sibling modules of the same backend package without an alias
+        (including `from sequence_layers.mlx import typing` in MLX). Fixed
+        aliases are `sl` (backend package), `jt` (`jax.typing`), `spec` /
+        `<module>_spec` (`specs/` modules), and standard third-party aliases
+        (`jnp`, `mx`, `nn`).
     -   Import a module's own spec or behaviors file as `spec`; alias other
         `specs/` imports as `<module>_spec`.
 5.  **Lint disable policy**: Broad-scoped disables are only allowed for these

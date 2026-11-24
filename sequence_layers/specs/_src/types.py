@@ -20,6 +20,7 @@ sure to add it to the ModuleSpec protocol.
 """
 
 import abc
+from collections.abc import Sequence as TypingSequence
 import dataclasses
 import enum
 import fractions
@@ -85,9 +86,25 @@ class ChannelSpec(Protocol):
     ...
 
 
+ShapeDType = ChannelSpec
+
 State = Any
 Constants = MutableMapping[str, jt.PyTree[Array]]
 Emits = jt.PyTree[Array]
+
+
+@runtime_checkable
+class Initializer(Protocol):
+  """Protocol for initializer functions."""
+
+  @abc.abstractmethod
+  def __call__(
+      self,
+      key: Any,
+      shape: TypingSequence[int],
+      dtype: DType = ...,
+  ) -> Array:
+    """Returns an array of the given shape and dtype."""
 
 
 class PaddingMode(enum.Enum):
@@ -1057,9 +1074,22 @@ class ModuleSpec(Protocol):
   def ReceptiveField(self) -> Any:
     ...
 
+  # Initializer is a Protocol class; use Any because type[Proto] requires a
+  # concrete class (PEP 544).
+  @property
+  def Initializer(self) -> Any:
+    ...
+
+  @property
+  def PaddingMode(self) -> type[PaddingMode]:
+    ...
+
 
 __all__ = [
-    name
-    for name, attr in ModuleSpec.__dict__.items()
-    if isinstance(attr, property)
+    *(
+        name
+        for name, attr in ModuleSpec.__dict__.items()
+        if isinstance(attr, property)
+    ),
+    'ModuleSpec',
 ]

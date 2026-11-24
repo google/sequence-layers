@@ -35,20 +35,6 @@ VarianceScalingMode = Literal['fan_in', 'fan_out', 'fan_avg', 'fan_geo_avg']
 VarianceScalingDistribution = Literal['truncated_normal', 'normal', 'uniform']
 
 
-@runtime_checkable
-class Initializer(Protocol):
-  """Protocol for initializer functions."""
-
-  @abc.abstractmethod
-  def __call__(
-      self,
-      key: Any,
-      shape: Sequence[int],
-      dtype: DType = ...,
-  ) -> Array:
-    """Returns an array of the given shape and dtype."""
-
-
 # pylint: disable=missing-function-docstring
 @runtime_checkable
 class ModuleSpec(Protocol):
@@ -63,19 +49,23 @@ class ModuleSpec(Protocol):
     ...
 
   @abc.abstractmethod
-  def zeros_init(self) -> Initializer:
+  def zeros_init(self) -> types_spec.Initializer:
     ...
 
   @abc.abstractmethod
-  def ones_init(self) -> Initializer:
+  def ones_init(self) -> types_spec.Initializer:
     ...
 
   @abc.abstractmethod
-  def normal(self, stddev: float = ..., dtype: DType = ...) -> Initializer:
+  def normal(
+      self, stddev: float = ..., dtype: DType = ...
+  ) -> types_spec.Initializer:
     ...
 
   @abc.abstractmethod
-  def uniform(self, scale: float = ..., dtype: DType = ...) -> Initializer:
+  def uniform(
+      self, scale: float = ..., dtype: DType = ...
+  ) -> types_spec.Initializer:
     ...
 
   @abc.abstractmethod
@@ -88,7 +78,7 @@ class ModuleSpec(Protocol):
       out_axis: int | Sequence[int] = ...,
       batch_axis: int | Sequence[int] = ...,
       dtype: DType = ...,
-  ) -> Initializer:
+  ) -> types_spec.Initializer:
     ...
 
   @abc.abstractmethod
@@ -98,7 +88,7 @@ class ModuleSpec(Protocol):
       out_axis: int | Sequence[int] = ...,
       batch_axis: int | Sequence[int] = ...,
       dtype: DType = ...,
-  ) -> Initializer:
+  ) -> types_spec.Initializer:
     ...
 
   @abc.abstractmethod
@@ -108,7 +98,7 @@ class ModuleSpec(Protocol):
       out_axis: int | Sequence[int] = ...,
       batch_axis: int | Sequence[int] = ...,
       dtype: DType = ...,
-  ) -> Initializer:
+  ) -> types_spec.Initializer:
     ...
 
   @abc.abstractmethod
@@ -118,7 +108,7 @@ class ModuleSpec(Protocol):
       out_axis: int | Sequence[int] = ...,
       batch_axis: int | Sequence[int] = ...,
       dtype: DType = ...,
-  ) -> Initializer:
+  ) -> types_spec.Initializer:
     ...
 
   @abc.abstractmethod
@@ -128,7 +118,7 @@ class ModuleSpec(Protocol):
       out_axis: int | Sequence[int] = ...,
       batch_axis: int | Sequence[int] = ...,
       dtype: DType = ...,
-  ) -> Initializer:
+  ) -> types_spec.Initializer:
     ...
 
   @abc.abstractmethod
@@ -138,7 +128,7 @@ class ModuleSpec(Protocol):
       out_axis: int | Sequence[int] = ...,
       batch_axis: int | Sequence[int] = ...,
       dtype: DType = ...,
-  ) -> Initializer:
+  ) -> types_spec.Initializer:
     ...
 
   @abc.abstractmethod
@@ -148,7 +138,7 @@ class ModuleSpec(Protocol):
       out_axis: int | Sequence[int] = ...,
       batch_axis: int | Sequence[int] = ...,
       dtype: DType = ...,
-  ) -> Initializer:
+  ) -> types_spec.Initializer:
     ...
 
   @abc.abstractmethod
@@ -158,12 +148,11 @@ class ModuleSpec(Protocol):
       dtype: DType = ...,
       lower: float = ...,
       upper: float = ...,
-  ) -> Initializer:
+  ) -> types_spec.Initializer:
     ...
 
 
 __all__ = [
-    'Initializer',
     'ModuleSpec',
     'VarianceScalingDistribution',
     'VarianceScalingMode',
