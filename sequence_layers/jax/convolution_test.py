@@ -461,5 +461,105 @@ class ComputeConvMaskTest(
         ]],
     )
 
+
+class ComputeConvTransposeMaskTest(test_utils.SequenceLayerTest):
+
+  @parameterized.product(
+      params=[
+          (1, 1, 1),
+          (1, 2, 1),
+          (2, 1, 1),
+          (2, 2, 1),
+          (2, 3, 1),
+          (3, 1, 1),
+          (3, 2, 1),
+          (4, 2, 1),
+          (5, 2, 1),
+          (2, 1, 2),
+          (3, 1, 2),
+          (2, 2, 2),
+          (2, 3, 4),
+      ],
+      padding=['valid', 'same', 'causal', 'semicausal_full'],
+  )
+  def test_padding_invariance_all_lengths_and_sparse(self, params, padding):
+    kernel_size, stride, dilation_rate = params
+    key = jax.random.PRNGKey(1234)
+    for maxlen in [1, 2, 7, 16]:
+      lengths = jnp.arange(maxlen + 1, dtype=jnp.int32)[:, jnp.newaxis]
+      dense_mask = jnp.arange(maxlen, dtype=jnp.int32)[jnp.newaxis, :] < lengths
+      key, subkey = jax.random.split(key)
+      sparse_mask = jax.random.uniform(subkey, shape=[8, maxlen]) > 0.5
+      for mask in (dense_mask, sparse_mask):
+        actual = convolution.compute_conv_transpose_mask(
+            mask, kernel_size, stride, dilation_rate, padding
+        )
+        padded_mask = jnp.pad(mask, [(0, 0), (0, 5)], constant_values=False)
+        actual_from_padded = convolution.compute_conv_transpose_mask(
+            padded_mask, kernel_size, stride, dilation_rate, padding
+        )
+        pad_diff = actual_from_padded.shape[1] - actual.shape[1]
+        self.assertGreaterEqual(pad_diff, 0)
+        actual_right_padded = jnp.pad(
+            actual, [(0, 0), (0, pad_diff)], constant_values=False
+        )
+        self.assertAllEqual(actual_right_padded, actual_from_padded)
+
+  def test_valid_padding_golden(self):
+    # Unpadded and right-padded sequences of logical length 3 with K=4, S=2.
+    unpadded = jnp.asarray([[True, True, True]])
+    padded = jnp.asarray([[True, True, True, False, False]])
+    actual_unpadded = convolution.compute_conv_transpose_mask(
+        unpadded, kernel_size=4, stride=2, dilation_rate=1, padding='valid'
+    )
+    actual_padded = convolution.compute_conv_transpose_mask(
+        padded, kernel_size=4, stride=2, dilation_rate=1, padding='valid'
+    )
+    self.assertAllEqual(
+        actual_unpadded,
+        jnp.asarray([[True, True, True, True, True, True, False, False]]),
+    )
+    self.assertAllEqual(
+        actual_padded,
+        jnp.asarray([[
+            True,
+            True,
+            True,
+            True,
+            True,
+            True,
+            False,
+            False,
+            False,
+            False,
+            False,
+            False,
+        ]]),
+    )
+    # Zero-length sequences must produce all-False masks even with dilation.
+    zero_len = jnp.asarray([[False, False, False]])
+    for params in ((2, 1, 1), (4, 2, 1), (2, 2, 2), (2, 3, 4)):
+      kernel_size, stride, dilation_rate = params
+      actual_zero = convolution.compute_conv_transpose_mask(
+          zero_len,
+          kernel_size=kernel_size,
+          stride=stride,
+          dilation_rate=dilation_rate,
+          padding='valid',
+      )
+      self.assertFalse(bool(jnp.any(actual_zero)))
+
+    # Large kernel_size must not suffer bf16/tf32 precision rounding under
+    # Precision.HIGHEST (e.g., -514.0 rounding to -512.0 on TPU).
+    large_mask = jnp.ones((1, 1028), dtype=jnp.bool_).at[:, 513].set(False)
+    actual_large = convolution.compute_conv_transpose_mask(
+        large_mask,
+        kernel_size=514,
+        stride=1,
+        dilation_rate=1,
+        padding='valid',
+    )
+    self.assertFalse(bool(actual_large[0, 513]))
+
 if __name__ == '__main__':
   test_utils.main()

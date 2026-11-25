@@ -484,19 +484,34 @@ def compute_conv_transpose_mask(
       padding,
   )
 
-  # Any non-zero values in mask have been corrupted by invalid timesteps.
+  # Convolve test_signal with an all-ones kernel of size kernel_size and mark
+  # output positions with sum > 0.0 as valid:
+  # - SEMICAUSAL_FULL (OR-mask): valid=1.0, invalid=0.0, so sum > 0.0 holds iff
+  #   at least one valid input tap touches that output position.
+  # - VALID (AND-mask): conv_general_dilated zero-pads past the right tensor
+  #   boundary, so right-pad pad_frames = (effective_kernel_size - 1) // stride
+  #   invalid frames first (and slice off pad_frames * stride trailing outputs)
+  #   so physical array ends match explicit end-padding. Scoring valid taps as
+  #   +1.0 and invalid taps as -kernel_size makes sum > 0.0 hold iff at least
+  #   one valid tap and zero invalid taps touch that output position, ruling out
+  #   both invalid-corrupted positions and 0-tap dilation holes.
   if padding == types.PaddingMode.SEMICAUSAL_FULL.value:
-    # The mask will result in an OR mask.
-    test_signal = mask
-    test_fn = jnp.greater
+    test_signal = mask.astype(jnp.float32)
+    pad_frames = 0
   else:
-    # The invalid mask will give an AND mask.
-    test_signal = jnp.logical_not(mask)
-    test_fn = jnp.equal
+    pad_frames = (effective_kernel_size - 1) // stride
+    padded_mask = jnp.pad(
+        mask, [(0, 0), (0, pad_frames)], constant_values=False
+    )
+    test_signal = jnp.where(
+        padded_mask,
+        jnp.float32(1.0),
+        jnp.float32(-kernel_size),
+    )
 
   mask = jax.lax.conv_general_dilated(
-      test_signal.astype(jnp.float32)[:, :, jnp.newaxis],
-      jnp.ones((kernel_size, 1, 1)),
+      test_signal[:, :, jnp.newaxis],
+      jnp.ones((kernel_size, 1, 1), dtype=jnp.float32),
       window_strides=(1,),
       padding=(explicit_padding,),
       lhs_dilation=(stride,),
@@ -504,8 +519,11 @@ def compute_conv_transpose_mask(
       dimension_numbers=('NHC', 'HIO', 'NHC'),
       feature_group_count=1,
       batch_group_count=1,
+      precision=jax.lax.Precision.HIGHEST,
   )
-  return jnp.squeeze(test_fn(mask, 0.0), -1)
+  if pad_frames:
+    mask = mask[:, : -pad_frames * stride]
+  return jnp.squeeze(jnp.greater(mask, 0.0), -1)
 
 
 def _validate_positive_tuple(

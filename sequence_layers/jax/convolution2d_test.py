@@ -529,6 +529,57 @@ class Conv2DTransposeTest(
     ]
     self.assertFalse(bool(jnp.array_equal(u_init, u_step)))
 
+  @parameterized.product(
+      params=[(1, 1, 1), (2, 1, 1), (3, 2, 1), (4, 2, 1)],
+      time_padding=['causal', 'valid', 'same'],
+      random_lengths=[False, True],
+  )
+  def test_conv2d_transpose_lengths_and_short_sequences(
+      self, params, time_padding, random_lengths
+  ):
+    key = jax.random.PRNGKey(1234)
+    kernel_size, strides, dilation_rate = params
+    l = convolution.Conv2DTranspose.Config(
+        filters=2,
+        kernel_size=kernel_size,
+        dilation_rate=dilation_rate,
+        strides=strides,
+        time_padding=time_padding,
+        spatial_padding='valid',
+        name='transpose_conv2d',
+    ).make()
+
+    batch_size, spatial, channels = 2, 5, 3
+    x_init = test_utils.random_sequence(batch_size, 1, spatial, channels)
+    l = self.init_and_bind_layer(key, l, x_init, randomize_weights=True)
+
+    for time in (1, 2, 8):
+      with self.subTest(f'time{time}'):
+        x = test_utils.random_sequence(
+            batch_size,
+            time,
+            spatial,
+            channels,
+            random_lengths=random_lengths,
+        )
+        self.verify_contract(
+            l, x, training=False, grad_rtol=1e-5, grad_atol=1e-5
+        )
+
+    # Zero-length sequences (all mask entries False).
+    x_zero = test_utils.random_sequence(
+        batch_size,
+        4,
+        spatial,
+        channels,
+        random_lengths=True,
+        low_length=0,
+        high_length=1,
+    )
+    self.verify_contract(
+        l, x_zero, training=False, grad_rtol=1e-5, grad_atol=1e-5
+    )
+
 
 if __name__ == '__main__':
   test_utils.main()

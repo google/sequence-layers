@@ -118,6 +118,7 @@ class OverlapAddTest(test_utils.SequenceLayerTest, parameterized.TestCase):
               (2, 1),
               (2, 2),
               (3, 2),
+              (4, 2),
               # TODO(rryan): Fix frame_length < frame_step tests.
               # (1, 2),
               # (2, 3),
@@ -132,35 +133,72 @@ class OverlapAddTest(test_utils.SequenceLayerTest, parameterized.TestCase):
       )
   )
   def test_overlap_add(self, frame_length_frame_step, inner_shape, padding):
-    if (
-        frame_length_frame_step == (4, 2)
-        and inner_shape == (5, 9)
-        and padding == 'valid'
-    ):
-      self.skipTest('b/423622422')
     key = jax.random.PRNGKey(1234)
     frame_length, frame_step = frame_length_frame_step
 
-    # TODO(rryan): Check why test fails with t = 35.
-    b, t = 2, 34
-    x = test_utils.random_sequence(b, t, frame_length, *inner_shape)
+    for t in (34, 35):
+      b = 2
+      x = test_utils.random_sequence(b, t, frame_length, *inner_shape)
+      l = dsp.OverlapAdd.Config(
+          frame_length=frame_length,
+          frame_step=frame_step,
+          padding=padding,
+          name='overlap_add',
+      ).make()
+      l = self.init_and_bind_layer(key, l, x)
+      self.assertEqual(l.supports_step, padding == 'causal')
+      self.assertEqual(l.block_size, 1)
+      self.assertEqual(l.output_ratio, frame_step)
+      self.assertEqual(l.name, 'overlap_add')
+      self.assertEqual(
+          l.get_output_shape_for_sequence(x),
+          inner_shape,
+      )
+      self.verify_contract(l, x, training=False)
+      self.assertEmpty(l.variables)
+
+  @parameterized.product(
+      frame_length_frame_step=[(1, 1), (2, 1), (3, 2), (4, 2)],
+      inner_shape=[(), (5, 9)],
+      padding=['causal', 'valid', 'semicausal_full'],
+      random_lengths=[False, True],
+  )
+  def test_overlap_add_lengths_and_short_sequences(
+      self, frame_length_frame_step, inner_shape, padding, random_lengths
+  ):
+    key = jax.random.PRNGKey(1234)
+    frame_length, frame_step = frame_length_frame_step
     l = dsp.OverlapAdd.Config(
         frame_length=frame_length,
         frame_step=frame_step,
         padding=padding,
         name='overlap_add',
     ).make()
-    l = self.init_and_bind_layer(key, l, x)
-    self.assertEqual(l.supports_step, padding == 'causal')
-    self.assertEqual(l.block_size, 1)
-    self.assertEqual(l.output_ratio, frame_step)
-    self.assertEqual(l.name, 'overlap_add')
-    self.assertEqual(
-        l.get_output_shape_for_sequence(x),
-        inner_shape,
+    x_init = test_utils.random_sequence(2, 1, frame_length, *inner_shape)
+    l = self.init_and_bind_layer(key, l, x_init)
+
+    for t in (1, 2, 8):
+      with self.subTest(f'time{t}'):
+        x = test_utils.random_sequence(
+            2,
+            t,
+            frame_length,
+            *inner_shape,
+            random_lengths=random_lengths,
+        )
+        self.verify_contract(l, x, training=False)
+
+    # Zero-length sequences (all mask entries False).
+    x_zero = test_utils.random_sequence(
+        2,
+        4,
+        frame_length,
+        *inner_shape,
+        random_lengths=True,
+        low_length=0,
+        high_length=1,
     )
-    self.verify_contract(l, x, training=False)
-    self.assertEmpty(l.variables)
+    self.verify_contract(l, x_zero, training=False)
 
   @parameterized.parameters((1, 1), (2, 1), (2, 2), (3, 2), (5, 4))
   def test_frame_overlap_add_perfect(self, frame_length, frame_step):

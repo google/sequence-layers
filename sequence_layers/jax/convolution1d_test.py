@@ -245,8 +245,6 @@ class LatencyTest(test_utils.SequenceLayerTest):
       conv_transpose_padding,
       conv_padding,
   ):
-    if conv_transpose_padding == 'valid':
-      self.skipTest('b/423621840')
     if conv_padding == 'causal_valid' and conv_transpose_padding == 'causal':
       self.skipTest('b/423604181')
     key = jax.random.PRNGKey(1234)
@@ -329,8 +327,6 @@ class LatencyTest(test_utils.SequenceLayerTest):
       conv_padding,
       conv_transpose_padding,
   ):
-    if conv_transpose_padding == 'valid':
-      self.skipTest('b/423621840')
     if (
         conv_padding in ('causal_valid', 'reverse_causal_valid')
         and conv_transpose_padding == 'causal'
@@ -425,8 +421,6 @@ class LatencyTest(test_utils.SequenceLayerTest):
       conv_transpose_padding,
       conv_padding,
   ):
-    if conv_transpose_padding == 'valid':
-      self.skipTest('b/423621840')
     if conv_padding == 'causal_valid' and conv_transpose_padding == 'causal':
       self.skipTest('b/423604181')
     key = jax.random.PRNGKey(1234)
@@ -500,8 +494,6 @@ class LatencyTest(test_utils.SequenceLayerTest):
       conv_padding,
       conv_transpose_padding,
   ):
-    if conv_transpose_padding == 'valid':
-      self.skipTest('b/423621840')
     if (
         conv_padding in ('causal_valid', 'reverse_causal_valid')
         and conv_transpose_padding == 'causal'
@@ -1616,6 +1608,61 @@ class Conv1DTransposeTest(
     y_tf = types.Sequence(y_tf.numpy(), y.mask).mask_invalid()
 
     self.assertSequencesClose(y, y_tf)
+
+  @parameterized.product(
+      params=[
+          (1, 1, 1),
+          (1, 2, 1),
+          (2, 1, 1),
+          (2, 2, 1),
+          (2, 3, 1),
+          (3, 1, 1),
+          (3, 2, 1),
+          (4, 2, 1),
+          (5, 2, 1),
+      ],
+      padding=['causal', 'valid', 'same'],
+      random_lengths=[False, True],
+  )
+  def test_conv1d_transpose_lengths_and_short_sequences(
+      self, params, padding, random_lengths
+  ):
+    key = jax.random.PRNGKey(1234)
+    kernel_size, stride, dilation_rate = params
+    l = convolution.Conv1DTranspose.Config(
+        filters=2,
+        kernel_size=kernel_size,
+        dilation_rate=dilation_rate,
+        strides=stride,
+        padding=padding,
+        name='transpose_conv1d',
+    ).make()
+
+    batch_size, channels = 2, 3
+    x_init = test_utils.random_sequence(batch_size, 1, channels)
+    l = self.init_and_bind_layer(key, l, x_init, randomize_weights=True)
+
+    for time in (1, 2, 4, 16):
+      with self.subTest(f'time{time}'):
+        x = test_utils.random_sequence(
+            batch_size, time, channels, random_lengths=random_lengths
+        )
+        self.verify_contract(
+            l, x, training=False, grad_rtol=1e-5, grad_atol=1e-5
+        )
+
+    # Zero-length sequences (all mask entries False).
+    x_zero = test_utils.random_sequence(
+        batch_size,
+        4,
+        channels,
+        random_lengths=True,
+        low_length=0,
+        high_length=1,
+    )
+    self.verify_contract(
+        l, x_zero, training=False, grad_rtol=1e-5, grad_atol=1e-5
+    )
 
 
 class SincFilter1DTest(test_utils.SequenceLayerTest):

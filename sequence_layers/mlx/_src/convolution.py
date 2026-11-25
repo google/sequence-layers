@@ -486,17 +486,24 @@ def compute_conv_transpose_mask(
   if mask.shape[1] == 0:
     return mx.zeros((mask.shape[0], 0), dtype=mx.bool_)
 
-  # Any non-zero output frames have been corrupted by invalid timesteps.
   if padding == PaddingMode.SEMICAUSAL_FULL.value:
-    # The mask gives an OR mask.
-    test_signal = mask
-    test_fn = mx.greater
+    test_signal = mask.astype(mx.float32)
+    pad_frames = 0
   else:
-    # The invalid mask gives an AND mask.
-    test_signal = mx.logical_not(mask)
-    test_fn = mx.equal
+    pad_frames = (ek - 1) // stride
+    if pad_frames:
+      padded_mask = mx.pad(
+          mask, [(0, 0), (0, pad_frames)], constant_values=False
+      )
+    else:
+      padded_mask = mask
+    test_signal = mx.where(
+        padded_mask,
+        mx.array(1.0, dtype=mx.float32),
+        mx.array(-float(kernel_size), dtype=mx.float32),
+    )
   out = mx.conv_transpose1d(
-      test_signal[:, :, None].astype(mx.float32),
+      test_signal[:, :, None],
       mx.ones((1, kernel_size, 1), dtype=mx.float32),
       stride=stride,
       dilation=dilation_rate,
@@ -505,7 +512,9 @@ def compute_conv_transpose_mask(
   out = _apply_transpose_conv_padding(
       out, kernel_size, stride, dilation_rate, padding, axis=1
   )
-  return mx.squeeze(test_fn(out, 0.0), axis=-1)
+  if pad_frames:
+    out = out[:, : -pad_frames * stride, :]
+  return mx.squeeze(mx.greater(out, 0.0), axis=-1)
 
 
 def _conv(
