@@ -325,6 +325,14 @@ class OverlapAndAddTest(test_utils.SequenceLayerTest):
     z = signal.overlap_and_add(y, frame_step=3)
     self.assertAllEqual(z, jnp.asarray([0, 1, 2, 6, 4, 5, 0]))
 
+  def test_overlap_and_add_zero_frames(self):
+    # frame_length > frame_step, so (frames - 1) * frame_step + frame_length
+    # would be 2 rather than 0 for zero frames.
+    y = jnp.zeros((2, 3, 0, 4), dtype=jnp.float32)
+    z = signal.overlap_and_add(y, frame_step=2)
+    self.assertEqual(z.shape, (2, 3, 0))
+    self.assertEqual(z.dtype, jnp.float32)
+
 
 class WindowTest(parameterized.TestCase):
 

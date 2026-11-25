@@ -544,6 +544,15 @@ class OverlapAdd(types.PreservesType, types.SequenceLayer):
       training: bool,
       constants: types.Constants | None = None,
   ) -> tuple[types.Sequence, types.State]:
+    if x.shape[1] == 0:
+      # No frames produce no output samples and leave the buffer unchanged.
+      output_shape = self.get_output_shape(x.channel_shape, constants=constants)
+      y = types.Sequence(
+          jnp.zeros((x.shape[0], 0) + output_shape, dtype=x.dtype),
+          jnp.zeros((x.shape[0], 0), dtype=types.MASK_DTYPE),
+      )
+      return y, state
+
     if self.config.frame_length > 1:
       x = x.mask_invalid()
 

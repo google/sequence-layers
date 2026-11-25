@@ -280,6 +280,29 @@ class OverlapAddTest(test_utils.SequenceLayerTest, parameterized.TestCase):
         {0: (0, 0), 1: (0, 0), 2: (0, 0), 3: (0, 1)},
     )
 
+  def test_step_zero_length_preserves_nonzero_state(self):
+    l = (
+        dsp.OverlapAdd.Config(
+            frame_length=4, frame_step=2, padding='causal', name='overlap_add'
+        )
+        .make()
+        .bind({})
+    )
+    x = test_utils.random_sequence(2, 2, 4, 3, low_length=2)
+    s0 = l.get_initial_state(2, x.channel_spec, training=False)
+
+    y1, s1 = l.step(x[:, :1], s0, training=False)
+    self.assertTrue(np.any(np.asarray(s1) != 0))
+
+    y_empty, s_after = l.step(x[:, :0], s1, training=False)
+    self.assertEqual(y_empty.shape, (2, 0, 3))
+    self.assertEqual(y_empty.mask.shape, (2, 0))
+    np.testing.assert_array_equal(s_after, s1)
+
+    y2, _ = l.step(x[:, 1:2], s_after, training=False)
+    y_ref, _ = l.step(x, s0, training=False)
+    self.assertSequencesClose(y1.concatenate(y2), y_ref)
+
 
 class DelayTest(test_utils.SequenceLayerTest, parameterized.TestCase):
 

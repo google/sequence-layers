@@ -477,6 +477,26 @@ def _make_all_layer_cases() -> tuple[_ZeroLengthCase, ...]:
           input_spec=sl.ShapeDType((2, 8, 3), jnp.complex64),
       ),
       _ZeroLengthCase(
+          'InverseSTFT_valid',
+          sl.InverseSTFT.Config(
+              frame_length=4,
+              frame_step=2,
+              fft_length=4,
+              time_padding='valid',
+          ),
+          input_spec=sl.ShapeDType((2, 8, 3), jnp.complex64),
+      ),
+      _ZeroLengthCase(
+          'InverseSTFT_semicausal_full',
+          sl.InverseSTFT.Config(
+              frame_length=4,
+              frame_step=2,
+              fft_length=4,
+              time_padding='semicausal_full',
+          ),
+          input_spec=sl.ShapeDType((2, 8, 3), jnp.complex64),
+      ),
+      _ZeroLengthCase(
           'LinearToMelSpectrogram',
           sl.LinearToMelSpectrogram.Config(
               num_mel_bins=4,
@@ -494,6 +514,18 @@ def _make_all_layer_cases() -> tuple[_ZeroLengthCase, ...]:
       _ZeroLengthCase(
           'OverlapAdd',
           sl.OverlapAdd.Config(frame_length=4, frame_step=2, padding='causal'),
+          input_spec=sl.ShapeDType((2, 8, 4), jnp.float32),
+      ),
+      _ZeroLengthCase(
+          'OverlapAdd_valid',
+          sl.OverlapAdd.Config(frame_length=4, frame_step=2, padding='valid'),
+          input_spec=sl.ShapeDType((2, 8, 4), jnp.float32),
+      ),
+      _ZeroLengthCase(
+          'OverlapAdd_semicausal_full',
+          sl.OverlapAdd.Config(
+              frame_length=4, frame_step=2, padding='semicausal_full'
+          ),
           input_spec=sl.ShapeDType((2, 8, 4), jnp.float32),
       ),
       _ZeroLengthCase('RDFT', sl.RDFT.Config(8)),

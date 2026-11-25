@@ -194,6 +194,8 @@ def overlap_and_add(signal: jax.Array, frame_step: int) -> jax.Array:
 
       output_size = (frames - 1) * frame_step + frame_length
 
+  or `output_size = 0` when `frames == 0`.
+
   Args:
     signal: A [..., frames, frame_length] array.
     frame_step: An integer denoting overlap offsets. Must be less than or equal
@@ -219,6 +221,11 @@ def overlap_and_add(signal: jax.Array, frame_step: int) -> jax.Array:
 
   frame_length = signal_shape[-1]
   frames = signal_shape[-2]
+
+  # With no frames there is nothing to overlap-add, so the output is empty.
+  # The general formula below would give frame_length - frame_step samples.
+  if frames == 0:
+    return jnp.zeros(outer_dimensions + (0,), dtype=signal.dtype)
 
   # Compute output length.
   output_length = frame_length + frame_step * (frames - 1)
