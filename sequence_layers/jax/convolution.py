@@ -371,8 +371,14 @@ def transpose_conv_explicit_padding(
         pad_left = int(np.ceil(pad_amount / 2))
       pad_right = pad_amount - pad_left
     case types.PaddingMode.SEMICAUSAL_FULL.value:
-      pad_left = effective_kernel_size - stride
-      pad_right = effective_kernel_size - 1
+      # Forward `semicausal_full` framing prepends `trim = max(K - S, 0)` zeros
+      # on the left so `x[0]` sits at offset `K - S` of frame 0. An uncropped
+      # transpose conv (`pad_left = K - 1`) starts `trim` samples earlier, so
+      # subtracting `trim` from `K - 1` crops those front-padded samples while
+      # `pad_amount = K + S - 2` produces `T * S` output timesteps.
+      pad_amount = effective_kernel_size + stride - 2
+      pad_left = min(stride - 1, effective_kernel_size - 1)
+      pad_right = pad_amount - pad_left
     case _:
       raise ValueError(f'Unsupported padding: {padding}')
 
@@ -455,6 +461,9 @@ def compute_conv_transpose_mask(
       types.PaddingMode.CAUSAL_VALID.value,
   ):
     raise ValueError(f'Unsupported padding mode: {padding}')
+
+  if mask.shape[1] == 0:
+    return mask
 
   effective_kernel_size = utils.convolution_effective_kernel_size(
       kernel_size, dilation_rate

@@ -432,13 +432,6 @@ class OverlapAdd(types.PreservesType, types.SequenceLayer):
 
   @property
   def receptive_field_per_step(self) -> dict[int, types.ReceptiveField]:
-    if self.config.padding == types.PaddingMode.SEMICAUSAL_FULL.value:
-      start = 0
-      end = (
-          math.ceil(float(self.config.frame_length) / self.config.frame_step)
-          - 1
-      )
-      return {0: (start, end)}
     return convolution.transpose_conv_receptive_field_per_step(
         self.config.frame_length,
         self.config.frame_step,
@@ -526,13 +519,12 @@ class OverlapAdd(types.PreservesType, types.SequenceLayer):
           values = values[:, :-trim]
 
       case types.PaddingMode.SEMICAUSAL_FULL.value:
-        # Remove the front padding that should be zero and invalid.
+        # `signal.overlap_and_add` produces an uncropped `(T - 1) * S + K`
+        # output, so drop the `trim = K - S` front-padded samples to align with
+        # `x[0]`. `compute_conv_transpose_mask` already accounts for this crop
+        # via `transpose_conv_explicit_padding` (just as in `CAUSAL` above).
         if trim:
           values = values[:, trim:]
-          mask = mask[:, trim:]
-
-        size = min(values.shape[1], mask.shape[1])
-        return types.Sequence(values[:, :size], mask[:, :size])
 
       case _:
         pass

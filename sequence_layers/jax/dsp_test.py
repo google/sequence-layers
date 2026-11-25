@@ -162,7 +162,7 @@ class OverlapAddTest(test_utils.SequenceLayerTest, parameterized.TestCase):
     self.verify_contract(l, x, training=False)
     self.assertEmpty(l.variables)
 
-  @parameterized.parameters((1, 1), (2, 1), (2, 2), (3, 2))
+  @parameterized.parameters((1, 1), (2, 1), (2, 2), (3, 2), (5, 4))
   def test_frame_overlap_add_perfect(self, frame_length, frame_step):
 
     b, t = 2, 35
@@ -205,6 +205,42 @@ class OverlapAddTest(test_utils.SequenceLayerTest, parameterized.TestCase):
     z_mask = z.mask[:, : x.shape[1]]
     difference_mask = jnp.logical_xor(x.mask, z_mask)
     self.assertTrue(jnp.all(z_values[difference_mask] == 0))
+
+  def test_overlap_add_semicausal_full_length_mask_and_rf(self):
+    ola = (
+        dsp.OverlapAdd.Config(
+            frame_length=5, frame_step=4, padding='semicausal_full'
+        )
+        .make()
+        .bind({})
+    )
+    self.assertEqual(
+        ola.receptive_field_per_step,
+        {0: (0, 0), 1: (0, 0), 2: (0, 0), 3: (0, 1)},
+    )
+    x = types.Sequence(
+        jnp.ones((1, 3, 5), dtype=jnp.float32),
+        jnp.array([[True, True, False]]),
+    )
+    y = ola.layer(x, training=False)
+    self.assertEqual(y.shape, (1, 12))
+    self.assertAllEqual(y.mask, jnp.array([[True] * 8 + [False] * 4]))
+    self.verify_contract(ola, x.mask_invalid(), training=False)
+    for inner_shape in ((), (3,), (5, 9)):
+      x_rand = test_utils.random_sequence(2, 35, 5, *inner_shape)
+      self.verify_contract(ola, x_rand, training=False)
+
+    istft = dsp.InverseSTFT.Config(
+        frame_length=5,
+        frame_step=4,
+        fft_length=8,
+        window_fn=None,
+        time_padding='semicausal_full',
+    ).make()
+    self.assertEqual(
+        istft.receptive_field_per_step,
+        {0: (0, 0), 1: (0, 0), 2: (0, 0), 3: (0, 1)},
+    )
 
 
 class DelayTest(test_utils.SequenceLayerTest, parameterized.TestCase):

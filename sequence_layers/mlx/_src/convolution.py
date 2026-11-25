@@ -380,7 +380,14 @@ def transpose_conv_explicit_padding(
         pad_left = int(np.ceil(pad_amount / 2))
       return pad_left, pad_amount - pad_left
     case PaddingMode.SEMICAUSAL_FULL.value:
-      return ek - stride, ek - 1
+      # Forward `semicausal_full` framing prepends `trim = max(K - S, 0)` zeros
+      # on the left so `x[0]` sits at offset `K - S` of frame 0. An uncropped
+      # transpose conv (`pad_left = K - 1`) starts `trim` samples earlier, so
+      # subtracting `trim` from `K - 1` crops those front-padded samples while
+      # `pad_amount = K + S - 2` produces `T * S` output timesteps.
+      pad_amount = ek + stride - 2
+      pad_left = min(stride - 1, ek - 1)
+      return pad_left, pad_amount - pad_left
     case _:
       raise ValueError(f'Unsupported padding: {padding}')
 
