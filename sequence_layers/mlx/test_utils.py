@@ -251,6 +251,8 @@ def _step_by_step(
       for name, seq in stream_source.items():
         if isinstance(seq, types.Sequence):
           step_dict[name] = seq[:, t : t + block_size]
+        else:
+          step_dict[name] = seq
       stream_constants_list.append(step_dict)
 
   init_constants = dict(constants) if constants else {}
@@ -372,6 +374,25 @@ def named_product(
     tuples.
   """
   return spec.named_product(first, second)
+
+
+def _clone_params(params: Any) -> Any:
+  """Copies a parameter tree with fresh `mx.array` handles.
+
+  Slice assignment (`arr[i] = v`) mutates an `mx.array` wrapper in place, so
+  cloning leaves via `mx.array(a)` isolates saved snapshots from in-place edits
+  as well as module attribute rebinding.
+
+  Args:
+    params: Nested parameter tree from `Module.parameters()` or
+      `Module.trainable_parameters()`.
+
+  Returns:
+    A matching tree whose `mx.array` leaves are independent copies.
+  """
+  return mlx.utils.tree_map(
+      lambda a: mx.array(a) if isinstance(a, mx.array) else a, params
+  )
 
 
 def _to_numpy(v: Any) -> np.ndarray:
@@ -862,8 +883,9 @@ class SequenceLayerTest(
       self.assertSequencesClose(y_layer, y_layer_batch, atol=atol, rtol=rtol)
 
     original_x = x
-    if l.supports_step and kwargs.get('test_step', True):
-      block_size = l.block_size
+    should_step = l.supports_step and kwargs.get('test_step', True)
+    block_size = l.block_size
+    if should_step:
       x_padded = x.pad_time(0, l.input_latency, valid=False)
       y_step, _ = _step_by_step(
           l,
@@ -922,72 +944,6 @@ class SequenceLayerTest(
         )
         self.assertSequencesClose(y_step, y_step_batch, atol=atol, rtol=rtol)
 
-      if test_gradients and mx.issubdtype(y_layer.dtype, mx.inexact):
-        orig_params = mlx.utils.tree_map(lambda a: a, l.trainable_parameters())
-        x_is_inexact = mx.issubdtype(x.dtype, mx.inexact)
-
-        def _layer_loss(params: Any, x_vals: mx.array) -> mx.array:
-          l.update(params)
-          y = l.layer(
-              type(x)(x_vals, x.mask), training=training, constants=constants
-          )
-          return mx.sum(y.mask_invalid().values)
-
-        def _step_loss(params: Any, x_vals: mx.array) -> mx.array:
-          l.update(params)
-          x_seq = type(x)(x_vals, x.mask).pad_time(
-              0, l.input_latency, valid=False
-          )
-          y, _ = _step_by_step(
-              l,
-              x_seq,
-              block_size=block_size,
-              training=training,
-              constants=constants,
-              stream_constants=stream_constants,
-              stream_constants_list=stream_constants_list,
-          )
-          y = y[:, l.output_latency :]
-          return mx.sum(y.mask_invalid().values)
-
-        try:
-          if x_is_inexact:
-            _, (layer_params_grad, layer_x_grad) = mx.value_and_grad(
-                _layer_loss, argnums=(0, 1)
-            )(orig_params, x.values)
-            _, (step_params_grad, step_x_grad) = mx.value_and_grad(
-                _step_loss, argnums=(0, 1)
-            )(orig_params, x.values)
-            self.assertSequencesClose(
-                types.Sequence(layer_x_grad, x.mask).mask_invalid(),
-                types.Sequence(step_x_grad, x.mask).mask_invalid(),
-                atol=grad_atol,
-                rtol=grad_rtol,
-            )
-          elif mlx.utils.tree_flatten(orig_params):
-            _, layer_params_grad = mx.value_and_grad(_layer_loss, argnums=0)(
-                orig_params, x.values
-            )
-            _, step_params_grad = mx.value_and_grad(_step_loss, argnums=0)(
-                orig_params, x.values
-            )
-          else:
-            layer_params_grad = orig_params
-            step_params_grad = orig_params
-        finally:
-          l.update(orig_params)
-
-        flat_layer_grads = mlx.utils.tree_flatten(layer_params_grad)
-        flat_step_grads = mlx.utils.tree_flatten(step_params_grad)
-        self.assertEqual(
-            [k for k, _ in flat_layer_grads],
-            [k for k, _ in flat_step_grads],
-        )
-        for (_, g_layer), (_, g_step) in zip(
-            flat_layer_grads, flat_step_grads, strict=True
-        ):
-          self.assertAllClose(g_layer, g_step, atol=grad_atol, rtol=grad_rtol)
-
       # layer() ran first above, so a layer that allocates parameters in layer()
       # but not in step() (or with different shapes/dtypes) would pass. Step one
       # block of a fresh layer and check it allocates the same parameter shapes
@@ -1012,6 +968,102 @@ class SequenceLayerTest(
             ),
             mlx.utils.tree_map(lambda a: (a.shape, a.dtype), l.parameters()),
         )
+
+    if test_gradients and mx.issubdtype(y_layer.dtype, mx.inexact):
+      orig_all_params = _clone_params(l.parameters())
+      orig_trainable_params = _clone_params(l.trainable_parameters())
+      has_trainable_params = bool(mlx.utils.tree_flatten(orig_trainable_params))
+      x_is_inexact = mx.issubdtype(x.dtype, mx.inexact)
+
+      def _layer_loss(params: Any, x_vals: mx.array) -> mx.array:
+        l.update(_clone_params(orig_all_params))
+        l.update(params)
+        y = l.layer(
+            type(x)(x_vals, x.mask), training=training, constants=constants
+        )
+        return mx.sum(y.mask_invalid().values)
+
+      def _step_loss(params: Any, x_vals: mx.array) -> mx.array:
+        l.update(_clone_params(orig_all_params))
+        l.update(params)
+        x_seq = type(x)(x_vals, x.mask).pad_time(
+            0, l.input_latency, valid=False
+        )
+        y, _ = _step_by_step(
+            l,
+            x_seq,
+            block_size=block_size,
+            training=training,
+            constants=constants,
+            stream_constants=stream_constants,
+            stream_constants_list=stream_constants_list,
+        )
+        y = y[:, l.output_latency :]
+        return mx.sum(y.mask_invalid().values)
+
+      try:
+        masked_layer_x_grad = None
+        masked_step_x_grad = None
+        step_params_grad = None
+        if x_is_inexact:
+          _, (layer_params_grad, layer_x_grad) = mx.value_and_grad(
+              _layer_loss, argnums=(0, 1)
+          )(orig_trainable_params, x.values)
+          masked_layer_x_grad = types.Sequence(
+              layer_x_grad, x.mask
+          ).mask_invalid()
+          if should_step:
+            _, (step_params_grad, step_x_grad) = mx.value_and_grad(
+                _step_loss, argnums=(0, 1)
+            )(orig_trainable_params, x.values)
+            masked_step_x_grad = types.Sequence(
+                step_x_grad, x.mask
+            ).mask_invalid()
+        elif has_trainable_params:
+          _, layer_params_grad = mx.value_and_grad(_layer_loss, argnums=0)(
+              orig_trainable_params, x.values
+          )
+          if should_step:
+            _, step_params_grad = mx.value_and_grad(_step_loss, argnums=0)(
+                orig_trainable_params, x.values
+            )
+        else:
+          layer_params_grad = orig_trainable_params
+          if should_step:
+            step_params_grad = orig_trainable_params
+
+        if masked_layer_x_grad is not None:
+          self.assertTrue(
+              np.all(np.isfinite(_to_numpy(masked_layer_x_grad.values))),
+              'Non-finite input gradient in layer().',
+          )
+        flat_layer_grads = mlx.utils.tree_flatten(layer_params_grad)
+        for k, g_layer in flat_layer_grads:
+          self.assertTrue(
+              np.all(np.isfinite(_to_numpy(g_layer))),
+              f'Non-finite parameter gradient for {k!r} in layer().',
+          )
+
+        if should_step:
+          if masked_layer_x_grad is not None:
+            assert masked_step_x_grad is not None
+            self.assertSequencesClose(
+                masked_layer_x_grad,
+                masked_step_x_grad,
+                atol=grad_atol,
+                rtol=grad_rtol,
+            )
+          flat_step_grads = mlx.utils.tree_flatten(step_params_grad)
+          self.assertEqual(
+              [k for k, _ in flat_layer_grads],
+              [k for k, _ in flat_step_grads],
+          )
+          for (_, g_layer), (_, g_step) in zip(
+              flat_layer_grads, flat_step_grads, strict=True
+          ):
+            self.assertAllClose(g_layer, g_step, atol=grad_atol, rtol=grad_rtol)
+      finally:
+        l.update(_clone_params(orig_all_params))
 
     if test_receptive_field:
       x_is_inexact = mx.issubdtype(original_x.dtype, mx.inexact)

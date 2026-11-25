@@ -125,6 +125,158 @@ class _MockWrongDtypeInStep(_MockLazyStepLayer):
     return x, state
 
 
+class _TaggedBlock2StreamLayer(types.PreservesType, types.Stateless):
+  """Block-size 2 streaming layer that requires per-batch `'tag'`."""
+
+  @property
+  @override
+  def block_size(self) -> int:
+    return 2
+
+  @override
+  def get_output_shape(self, input_shape, *, constants=None):
+    _ = (constants or {})['tag']
+    return tuple(input_shape)
+
+  @override
+  def get_initial_state(
+      self, batch_size, input_spec, *, training, constants=None
+  ):
+    del batch_size, input_spec, training
+    _ = (constants or {})['tag']
+    return ()
+
+  @override
+  def layer(self, x, *, training, constants=None):
+    del training
+    consts = constants or {}
+    c = consts['c'].mask_invalid()
+    tag_offset = consts['tag'].astype(x.dtype)[:, None, None]
+    vals = x.mask_invalid().values + c.values + tag_offset
+    return types.Sequence(vals, x.mask & c.mask).mask_invalid()
+
+
+def _zero_with_grad(v: mx.array) -> mx.array:
+  return v - mx.stop_gradient(v)
+
+
+def _scale_with_grad_mode(
+    vals: mx.array, weight: mx.array, mode: str
+) -> mx.array:
+  """Computes `vals * weight` with reverse-mode VJP controlled by `mode`."""
+  if mode == 'valid':
+    return vals * weight
+
+  @mx.custom_function
+  def _op(v: mx.array, w: mx.array) -> mx.array:
+    return v * w
+
+  @_op.vjp
+  def _op_vjp(primals, cotangent, output):
+    del output
+    v, w = primals
+    if mode == 'raise':
+      raise RuntimeError('custom vjp executed')
+    gx = mx.full(v.shape, mx.nan, v.dtype) if mode == 'nan_x' else cotangent * w
+    gw = (
+        mx.full(w.shape, mx.inf, w.dtype)
+        if mode == 'inf_param'
+        else mx.sum(cotangent * v, axis=(0, 1))
+    )
+    return gx, gw
+
+  out = _op(vals, weight)
+  assert isinstance(out, mx.array)
+  return out
+
+
+class _GradContractLayer(types.PreservesShape, types.Stateless):
+  """Configurable `(3,)` scale/log layer for gradient and frozen-param tests."""
+
+  weight: mx.array
+  running_stat: mx.array
+
+  def __init__(
+      self,
+      *,
+      step: bool = False,
+      cast_fp32: bool = False,
+      mode: str = 'valid',
+      step_scale: float = 1.0,
+      stat: bool = False,
+      in_place: bool = False,
+  ):
+    super().__init__()
+    self._step = step
+    self._cast_fp32 = cast_fp32
+    self._mode = mode
+    self._step_scale = step_scale
+    self._stat = stat
+    self._in_place = in_place
+    if mode != 'log':
+      self.weight = mx.array([2.0, -1.5, 0.5], dtype=mx.float32)
+    if stat:
+      self.running_stat = mx.array([10.0, 20.0, 30.0], dtype=mx.float32)
+      self.freeze(keys=['running_stat'], strict=False, recurse=False)
+
+  @property
+  @override
+  def supports_step(self) -> bool:
+    return self._step
+
+  @override
+  def get_output_dtype(self, input_dtype, *, constants=None):
+    del constants
+    return mx.float32 if self._cast_fp32 else input_dtype
+
+  def _read_and_bump_stat(self, *, training: bool) -> mx.array | None:
+    if not self._stat:
+      return None
+    used = mx.array(self.running_stat)
+    if training:
+      if self._in_place:
+        self.running_stat[0] = self.running_stat[0] + 1.0
+      else:
+        self.running_stat = self.running_stat + 1.0
+    return used
+
+  @override
+  def get_initial_state(
+      self, batch_size, input_spec, *, training, constants=None
+  ):
+    del constants
+    used = self._read_and_bump_stat(training=training)
+    if used is None:
+      return ()
+    return mx.broadcast_to(
+        used[None, None, :], (batch_size, 1, *input_spec.shape)
+    )
+
+  @override
+  def layer(self, seq, *, training, constants=None):
+    del constants
+    if self._mode == 'log':
+      return types.Sequence(mx.log(seq.values), seq.mask).mask_invalid()
+    vals = seq.values.astype(mx.float32) if self._cast_fp32 else seq.values
+    out = _scale_with_grad_mode(vals, self.weight, self._mode)
+    used = self._read_and_bump_stat(training=training)
+    if used is not None:
+      # Zero in forward pass, `used` in d/dx so state leaks alter step grads.
+      out = out + _zero_with_grad(vals * used)
+    return types.Sequence(out, seq.mask).mask_invalid()
+
+  @override
+  def step(self, seq, state, *, training, constants=None):
+    del training, constants
+    vals = seq.values.astype(mx.float32) if self._cast_fp32 else seq.values
+    s = self._step_scale
+    eff_w = s * self.weight + (1.0 - s) * mx.stop_gradient(self.weight)
+    out = vals * eff_w
+    if isinstance(state, mx.array):
+      out = out + _zero_with_grad(vals * state)
+    return types.Sequence(out, seq.mask).mask_invalid(), state
+
+
 class ModuleSpecTest(test_utils.SequenceLayerTest, spec.ModuleSpecTest):
   pass
 
@@ -285,6 +437,162 @@ class VerifyContractTest(test_utils.SequenceLayerTest, spec.VerifyContractTest):
           },
           pad_constants=True,
       )
+
+  def test_dict_stream_constants_forwards_non_sequence_entries(self) -> None:
+    x4 = types.Sequence.from_values(
+        mx.arange(16, dtype=mx.float32).reshape(2, 4, 2)
+    )
+    c4 = types.Sequence.from_lengths(
+        mx.ones((2, 4, 2), dtype=mx.float32), mx.array([4, 2])
+    ).mask_invalid()
+    consts: types.Constants = {'c': c4, 'tag': mx.array([2, 5], dtype=mx.int32)}
+    layer = _TaggedBlock2StreamLayer()
+
+    # Non-Sequence entries passed only via `stream_constants` reach
+    # `get_initial_state`, `get_output_spec`, and `step()`.
+    y_step, _ = test_utils._step_by_step(  # pylint: disable=protected-access
+        layer, x4, block_size=2, stream_constants=consts
+    )
+    self.assertSequencesClose(
+        y_step, layer.layer(x4, training=False, constants=consts)
+    )
+    kw = dict(training=False, constants=consts, pad_constants=True)
+    self.verify_contract(layer, x4, stream_constants=consts, **kw)
+    bad_consts = {'c': c4, 'tag': mx.array([9, 9], dtype=mx.int32)}
+    with self.assertRaises(AssertionError):
+      self.verify_contract(layer, x4, stream_constants=bad_consts, **kw)
+
+  def test_verify_contract_non_steppable_gradients(self) -> None:
+    x_float = self.random_sequence(2, 4, 3, low_length=2)
+    x_int = self.random_sequence(
+        2, 4, 3, dtype=mx.int32, low=1, high=4, low_length=2
+    )
+    # Masked zero frames yield raw `0 * inf = nan` in `mx.log` VJP that
+    # `verify_contract` masks out on valid layers.
+    x_pos_masked = types.Sequence(
+        mx.array([[[1.0, 2.0], [3.0, 0.0]], [[2.0, 4.0], [0.0, 0.0]]]),
+        mx.array([[True, False], [True, False]]),
+    ).mask_invalid()
+    frozen_int = _GradContractLayer(cast_fp32=True)
+    frozen_int.freeze()
+
+    for name, layer, seq in (
+        ('float', _GradContractLayer(), x_float),
+        ('int_trainable', _GradContractLayer(cast_fp32=True), x_int),
+        ('int_frozen', frozen_int, x_int),
+        ('masked_log', _GradContractLayer(mode='log'), x_pos_masked),
+    ):
+      with self.subTest(valid_case=name):
+        self.verify_contract(
+            layer, seq, training=False, test_receptive_field=False
+        )
+
+    for name, seq, step, test_step, cast_fp32, mode, exc_type in (
+        ('nan_x_float', x_float, False, True, False, 'nan_x', AssertionError),
+        (
+            'nan_x_steppable',
+            x_float,
+            True,
+            True,
+            False,
+            'nan_x',
+            AssertionError,
+        ),
+        (
+            'nan_x_test_step_false',
+            x_float,
+            True,
+            False,
+            False,
+            'nan_x',
+            AssertionError,
+        ),
+        (
+            'inf_param_float',
+            x_float,
+            False,
+            True,
+            False,
+            'inf_param',
+            AssertionError,
+        ),
+        (
+            'inf_param_int',
+            x_int,
+            False,
+            True,
+            True,
+            'inf_param',
+            AssertionError,
+        ),
+        ('raise_in_vjp', x_float, False, True, False, 'raise', RuntimeError),
+    ):
+      with self.subTest(invalid_case=name):
+        broken = _GradContractLayer(step=step, mode=mode, cast_fp32=cast_fp32)
+        with self.assertRaises(exc_type):
+          self.verify_contract(
+              broken,
+              seq,
+              training=False,
+              test_step=test_step,
+              test_receptive_field=False,
+          )
+        self.verify_contract(
+            broken,
+            seq,
+            training=False,
+            test_step=test_step,
+            test_gradients=False,
+            test_receptive_field=False,
+        )
+
+  def test_verify_contract_restores_frozen_parameters(self) -> None:
+    x = types.Sequence.from_lengths(
+        mx.ones((2, 3, 3), dtype=mx.float32), mx.array([2, 1])
+    ).mask_invalid()
+    expected_w = np.array([2.0, -1.5, 0.5], dtype=np.float32)
+
+    def _check(layer: types.SequenceLayer) -> None:
+      self.verify_contract(
+          layer, x, training=True, test_padding_invariance=False,
+          test_batching=False, test_2x_step=False, test_receptive_field=False,
+      )
+
+    # With padding/batching/2x_step/RF disabled, steppable runs execute two
+    # training forward passes (`layer()` + `_step_by_step()`) and non-steppable
+    # runs execute one (`layer()`) before `test_gradients` snapshots params.
+    cases = (
+        (
+            'rebind_steppable',
+            _GradContractLayer(stat=True, step=True),
+            _GradContractLayer(stat=True, step=True, step_scale=0.0),
+            [12.0, 22.0, 32.0],
+        ),
+        (
+            'inplace_steppable',
+            _GradContractLayer(stat=True, step=True, in_place=True),
+            _GradContractLayer(
+                stat=True, step=True, in_place=True, step_scale=0.0
+            ),
+            [12.0, 20.0, 30.0],
+        ),
+        (
+            'non_steppable',
+            _GradContractLayer(stat=True),
+            _GradContractLayer(stat=True, mode='nan_x'),
+            [11.0, 21.0, 31.0],
+        ),
+    )
+    for name, valid, broken, expected_stat in cases:
+      with self.subTest(case=name):
+        expected_s = np.array(expected_stat, dtype=np.float32)
+        _check(valid)
+        self.assertAllEqual(valid.parameters()['weight'], expected_w)
+        self.assertAllEqual(valid.parameters()['running_stat'], expected_s)
+        with self.assertRaises(AssertionError):
+          _check(broken)
+        self.assertAllEqual(broken.parameters()['weight'], expected_w)
+        self.assertAllEqual(broken.parameters()['running_stat'], expected_s)
 
   def test_verify_contract_tuple_shape_shorthand(self) -> None:
     layer = self.get_dummy_layer(mismatch=False)
