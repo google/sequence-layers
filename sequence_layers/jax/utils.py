@@ -581,8 +581,7 @@ def sequence_broadcast_stack(*seqs: types.Sequence) -> types.Sequence:
   )
 
   # Also broadcast batch and time. Callers can impose further constraints.
-  batch_size = max(x.shape[0] for x in seqs)
-  time = max(x.shape[1] for x in seqs)
+  batch_size, time = jnp.broadcast_shapes(*(x.shape[:2] for x in seqs))
 
   def _broadcast_channel_shape(values):
     shape = (batch_size, time) + broadcasted_channel_shape
@@ -621,8 +620,7 @@ def sequence_broadcast_concat(*seqs: types.Sequence) -> types.Sequence:
   )
 
   # Also broadcast batch and time. Callers can impose further constraints.
-  batch_size = max(x.shape[0] for x in seqs)
-  time = max(x.shape[1] for x in seqs)
+  batch_size, time = jnp.broadcast_shapes(*(x.shape[:2] for x in seqs))
 
   def _broadcast_channel_outer_dims(values):
     # Expand dim 2D tensors for concatenation.

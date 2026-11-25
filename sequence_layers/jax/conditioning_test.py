@@ -924,6 +924,35 @@ class ConditioningTest(test_utils.SequenceLayerTest):
 
     self.assertSequencesClose(conditioned_x, expected_conditioned_x)
 
+  @parameterized.parameters(
+      (ADD, (5,), (2, 5)),
+      (CONCAT, (2,), (2, 7)),
+      (CONCAT_BEFORE, (2,), (2, 7)),
+  )
+  def test_condition_tensor_zero_length_sequence(
+      self, combination, c_channel_shape, expected_channel_shape
+  ):
+    """A tensor condition broadcasts over a physically empty time axis."""
+    batch_size = 2
+    x = test_utils.random_sequence(batch_size, 4, 2, 5)
+    constants = {'test': jnp.ones((batch_size,) + c_channel_shape)}
+    l = conditioning.Conditioning.Config(
+        'test', IDENTITY, combination, name='conditioning_layer'
+    ).make()
+    l = self.init_and_bind_layer(
+        jax.random.PRNGKey(1234), l, x, constants=constants
+    )
+
+    x_empty = x[:, :0]
+    y_layer = l.layer(x_empty, training=False, constants=constants)
+    state = l.get_initial_state(
+        batch_size, x_empty.channel_spec, training=False, constants=constants
+    )
+    y_step, _ = l.step(x_empty, state, training=False, constants=constants)
+    for y in (y_layer, y_step):
+      self.assertEqual(y.shape, (batch_size, 0) + expected_channel_shape)
+      self.assertEqual(y.mask.shape, (batch_size, 0))
+
   def test_conditioned_values_add_combination_2d_sequences(self):
     # [2, 3]
     x = types.Sequence(

@@ -630,6 +630,43 @@ class SequenceBroadcastTest(test_utils.SequenceLayerTest):
         expected_channel_shape,
     )
 
+  @parameterized.product(
+      [
+          dict(bt_shapes=((2, 0), (2, 1)), expected_bt_shape=(2, 0)),
+          dict(bt_shapes=((2, 1), (2, 0)), expected_bt_shape=(2, 0)),
+          dict(bt_shapes=((2, 0), (1, 1)), expected_bt_shape=(2, 0)),
+          dict(bt_shapes=((1, 0), (2, 0)), expected_bt_shape=(2, 0)),
+      ],
+      mode=list(utils.CombinationMode),
+  )
+  def test_sequence_broadcast_combine_zero_time(
+      self, bt_shapes, expected_bt_shape, mode
+  ):
+    """A time of 1 broadcasts to a time of 0, as in NumPy."""
+    x = test_utils.random_sequence(*bt_shapes[0], 3)
+    y = test_utils.random_sequence(*bt_shapes[1], 1)
+    output = utils.sequence_broadcast_combine(mode, x, y)
+    self.assertEqual(output.shape[:2], expected_bt_shape)
+    self.assertEqual(output.mask.shape, expected_bt_shape)
+    self.assertEqual(
+        output.channel_shape,
+        utils.sequence_broadcast_combine_output_channel_shape(
+            mode, x.channel_shape, y.channel_shape
+        ),
+    )
+
+  @parameterized.product(
+      bt_shapes=[((2, 2), (2, 3)), ((2, 0), (2, 3)), ((2, 4), (3, 4))],
+      mode=[utils.CombinationMode.STACK, utils.CombinationMode.CONCAT],
+  )
+  def test_sequence_broadcast_combine_incompatible_batch_time_raises(
+      self, bt_shapes, mode
+  ):
+    x = test_utils.random_sequence(*bt_shapes[0], 3)
+    y = test_utils.random_sequence(*bt_shapes[1], 1)
+    with self.assertRaises(ValueError):
+      utils.sequence_broadcast_combine(mode, x, y)
+
 
 class SequenceSplitTest(test_utils.SequenceLayerTest):
 
