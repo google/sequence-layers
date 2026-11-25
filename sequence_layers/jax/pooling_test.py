@@ -57,6 +57,7 @@ class Pooling1DTest(test_utils.SequenceLayerTest):
       padding=[
           'same',
           'valid',
+          'causal_valid',
           'reverse_causal_valid',
           'causal',
           'reverse_causal',
@@ -173,6 +174,53 @@ class Pooling1DTest(test_utils.SequenceLayerTest):
     expected_y = types.Sequence(expected_y_values, expected_y_mask)
     self.assertSequencesClose(y, expected_y)
 
+  @parameterized.product(
+      masked_average=[True, False],
+  )
+  def test_masked_average_causal_valid(self, masked_average):
+    key = jax.random.PRNGKey(1234)
+    l = pooling.AveragePooling1D.Config(
+        pool_size=3,
+        strides=1,
+        dilation_rate=1,
+        padding='causal_valid',
+        name='pool_1d_cv',
+        masked_average=masked_average,
+    ).make()
+
+    x = types.Sequence(
+        jnp.array([
+            [6.0, 9.0, 12.0, 15.0],
+            [6.0, 9.0, 12.0, 0.0],
+            [0.0, 9.0, 12.0, 15.0],
+        ]),
+        jnp.array([
+            [True, True, True, True],
+            [True, True, True, False],
+            [False, True, True, True],
+        ]),
+    )
+    l = self.init_and_bind_layer(key, l, x)
+    y = self.verify_contract(l, x, training=False)
+    if masked_average:
+      expected_values = jnp.array([
+          [6.0, 7.5, 9.0, 12.0],
+          [6.0, 7.5, 9.0, 0.0],
+          [0.0, 0.0, 0.0, 12.0],
+      ])
+    else:
+      expected_values = jnp.array([
+          [2.0, 5.0, 9.0, 12.0],
+          [2.0, 5.0, 9.0, 0.0],
+          [0.0, 0.0, 0.0, 12.0],
+      ])
+    expected_mask = jnp.array([
+        [True, True, True, True],
+        [True, True, True, False],
+        [False, False, False, True],
+    ])
+    self.assertSequencesClose(y, types.Sequence(expected_values, expected_mask))
+
   def _test_pooling1d(
       self, pool_type, params, channel_shape, padding, dtype, **kwargs
   ):
@@ -261,8 +309,8 @@ class Pooling1DTest(test_utils.SequenceLayerTest):
     self.assertEqual(l.name, 'pool_1d')
     self.assertEqual(
         l.supports_step,
-        padding
-        in (
+        padding in (
+            'causal_valid',
             'reverse_causal_valid',
             'causal',
             'reverse_causal',
@@ -367,6 +415,7 @@ class Pooling2DTest(test_utils.SequenceLayerTest):
       time_padding=[
           'same',
           'valid',
+          'causal_valid',
           'reverse_causal_valid',
           'causal',
           'reverse_causal',
@@ -400,6 +449,7 @@ class Pooling2DTest(test_utils.SequenceLayerTest):
       spatial_padding=[
           'same',
           'valid',
+          'causal_valid',
           'reverse_causal_valid',
           'causal',
           'reverse_causal',
@@ -527,6 +577,54 @@ class Pooling2DTest(test_utils.SequenceLayerTest):
     expected_y = types.Sequence(expected_y_values, expected_y_mask)
     self.assertSequencesClose(y, expected_y)
 
+  @parameterized.product(
+      masked_average=[True, False],
+  )
+  def test_masked_average_causal_valid(self, masked_average):
+    key = jax.random.PRNGKey(1234)
+    l = pooling.AveragePooling2D.Config(
+        pool_size=(3, 1),
+        strides=(1, 1),
+        dilation_rate=(1, 1),
+        time_padding='causal_valid',
+        spatial_padding='valid',
+        name='pool_2d_cv',
+        masked_average=masked_average,
+    ).make()
+
+    x = types.Sequence(
+        jnp.array([
+            [[6.0], [9.0], [12.0], [15.0]],
+            [[6.0], [9.0], [12.0], [0.0]],
+            [[0.0], [9.0], [12.0], [15.0]],
+        ]),
+        jnp.array([
+            [True, True, True, True],
+            [True, True, True, False],
+            [False, True, True, True],
+        ]),
+    )
+    l = self.init_and_bind_layer(key, l, x)
+    y = self.verify_contract(l, x, training=False)
+    if masked_average:
+      expected_values = jnp.array([
+          [[6.0], [7.5], [9.0], [12.0]],
+          [[6.0], [7.5], [9.0], [0.0]],
+          [[0.0], [0.0], [0.0], [12.0]],
+      ])
+    else:
+      expected_values = jnp.array([
+          [[2.0], [5.0], [9.0], [12.0]],
+          [[2.0], [5.0], [9.0], [0.0]],
+          [[0.0], [0.0], [0.0], [12.0]],
+      ])
+    expected_mask = jnp.array([
+        [True, True, True, True],
+        [True, True, True, False],
+        [False, False, False, True],
+    ])
+    self.assertSequencesClose(y, types.Sequence(expected_values, expected_mask))
+
   def _test_pooling2d(
       self,
       pool_type,
@@ -631,8 +729,8 @@ class Pooling2DTest(test_utils.SequenceLayerTest):
     self.assertEqual(l.name, 'pool_2d')
     self.assertEqual(
         l.supports_step,
-        time_padding
-        in (
+        time_padding in (
+            'causal_valid',
             'reverse_causal_valid',
             'causal',
             'reverse_causal',
@@ -745,6 +843,7 @@ class Pooling3DTest(test_utils.SequenceLayerTest):
       time_padding=[
           'same',
           'valid',
+          'causal_valid',
           'reverse_causal_valid',
           'causal',
           'reverse_causal',
@@ -778,6 +877,7 @@ class Pooling3DTest(test_utils.SequenceLayerTest):
       spatial_padding=[
           'same',
           'valid',
+          'causal_valid',
           'reverse_causal_valid',
           'causal',
           'reverse_causal',
@@ -914,6 +1014,54 @@ class Pooling3DTest(test_utils.SequenceLayerTest):
     expected_y = types.Sequence(expected_y_values, expected_y_mask)
     self.assertSequencesClose(y, expected_y)
 
+  @parameterized.product(
+      masked_average=[True, False],
+  )
+  def test_masked_average_causal_valid(self, masked_average):
+    key = jax.random.PRNGKey(1234)
+    l = pooling.AveragePooling3D.Config(
+        pool_size=(3, 1, 1),
+        strides=(1, 1, 1),
+        dilation_rate=(1, 1, 1),
+        time_padding='causal_valid',
+        spatial_padding=('valid', 'valid'),
+        name='pool_3d_cv',
+        masked_average=masked_average,
+    ).make()
+
+    x = types.Sequence(
+        jnp.array([
+            [[[6.0]], [[9.0]], [[12.0]], [[15.0]]],
+            [[[6.0]], [[9.0]], [[12.0]], [[0.0]]],
+            [[[0.0]], [[9.0]], [[12.0]], [[15.0]]],
+        ]),
+        jnp.array([
+            [True, True, True, True],
+            [True, True, True, False],
+            [False, True, True, True],
+        ]),
+    )
+    l = self.init_and_bind_layer(key, l, x)
+    y = self.verify_contract(l, x, training=False)
+    if masked_average:
+      expected_values = jnp.array([
+          [[[6.0]], [[7.5]], [[9.0]], [[12.0]]],
+          [[[6.0]], [[7.5]], [[9.0]], [[0.0]]],
+          [[[0.0]], [[0.0]], [[0.0]], [[12.0]]],
+      ])
+    else:
+      expected_values = jnp.array([
+          [[[2.0]], [[5.0]], [[9.0]], [[12.0]]],
+          [[[2.0]], [[5.0]], [[9.0]], [[0.0]]],
+          [[[0.0]], [[0.0]], [[0.0]], [[12.0]]],
+      ])
+    expected_mask = jnp.array([
+        [True, True, True, True],
+        [True, True, True, False],
+        [False, False, False, True],
+    ])
+    self.assertSequencesClose(y, types.Sequence(expected_values, expected_mask))
+
   def _test_pooling3d(
       self,
       pool_type,
@@ -1034,8 +1182,8 @@ class Pooling3DTest(test_utils.SequenceLayerTest):
     self.assertEqual(l.name, 'pool_3d')
     self.assertEqual(
         l.supports_step,
-        time_padding
-        in (
+        time_padding in (
+            'causal_valid',
             'reverse_causal_valid',
             'causal',
             'reverse_causal',

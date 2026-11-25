@@ -186,6 +186,7 @@ class BasePooling(
   @property
   def supports_step(self) -> bool:
     return self._paddings[0] in (
+        types.PaddingMode.CAUSAL_VALID.value,
         types.PaddingMode.REVERSE_CAUSAL_VALID.value,
         types.PaddingMode.CAUSAL.value,
         types.PaddingMode.REVERSE_CAUSAL.value,
@@ -257,6 +258,10 @@ class BasePooling(
       case _:
         return effective_pool_size - 1
 
+  @property
+  def _separate_value_mask(self) -> bool:
+    return False
+
   @override
   def get_initial_state(
       self,
@@ -272,13 +277,19 @@ class BasePooling(
 
     # When executing a pooling step-by-step, we need a buffer for tracking the
     # current pooling window. This matches the padding added by `layer`.
-    return convolution.compute_conv_initial_state(
+    initial_state = convolution.compute_conv_initial_state(
         batch_size,
         input_spec,
         self._buffer_width,
         self._paddings[0],
         self._pad_value(input_spec.dtype),
     ).unmask()
+    if self._separate_value_mask:
+      value_mask = jnp.zeros(
+          (batch_size, self._buffer_width), dtype=types.MASK_DTYPE
+      )
+      return initial_state, value_mask
+    return initial_state
 
   @override
   @types.check_step
@@ -306,18 +317,25 @@ class BasePooling(
     )
 
     # Replace masked timesteps with pad value.
-    x = x.mask_invalid(self._pad_value(x.dtype))
+    x_masked = x.mask_invalid(self._pad_value(x.dtype))
 
     if buffer_width := self._buffer_width:
       # Concatenate the new frames with the previous buffer_width frames.
-      state = state.concatenate(x)
+      if self._separate_value_mask:
+        buf, value_mask = state
+        buf = buf.concatenate(x_masked)
+        value_mask = jnp.concatenate([value_mask, x.mask], axis=1)
+      else:
+        buf = state.concatenate(x_masked)
+        value_mask = buf.mask
     else:
-      state = x
+      buf = x_masked
+      value_mask = buf.mask
 
     # Compute the output for the current timestep.
-    values = self._layer(state.values, state.mask, padding=explicit_paddings)
+    values = self._layer(buf.values, value_mask, padding=explicit_paddings)
     mask = convolution.compute_conv_mask(
-        mask=state.mask,
+        mask=buf.mask,
         kernel_size=self._pool_size[0],
         stride=self._strides[0],
         dilation_rate=self._dilation_rate[0],
@@ -327,7 +345,11 @@ class BasePooling(
 
     # Keep the trailing buffer_width samples for the next step.
     if buffer_width:
-      state = state[:, -buffer_width:]
+      buf = buf[:, -buffer_width:]
+      if self._separate_value_mask:
+        state = (buf, value_mask[:, -buffer_width:])
+      else:
+        state = buf
     else:
       state = ()
 
@@ -428,6 +450,14 @@ class BaseMaxPooling(BasePooling):
 
 class BaseAveragePooling(BasePooling):
   """Base class for average pooling layers."""
+
+  @override
+  @property
+  def _separate_value_mask(self) -> bool:
+    return (
+        self.config.masked_average
+        and self._paddings[0] == types.PaddingMode.CAUSAL_VALID.value
+    )
 
   @override
   @nn.nowrap
