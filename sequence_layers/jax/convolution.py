@@ -16,6 +16,7 @@
 import abc
 import dataclasses
 import fractions
+import math
 import typing
 from typing import Callable, Protocol, Sequence as TypingSequence, override
 
@@ -25,6 +26,7 @@ import jax.numpy as jnp
 import numpy as np
 from sequence_layers.jax import meta
 from sequence_layers.jax import normalization
+from sequence_layers.jax import sharding as sharding_lib
 from sequence_layers.jax import typing as jt
 from sequence_layers.jax import utils
 from sequence_layers.jax._src import dataclass_repr
@@ -40,6 +42,7 @@ __all__ = (
     'Conv3D',
     'ConvArrayConstraintFactory',
     'DepthwiseConv1D',
+    'DynamicDepthwiseConv1D',
     'MakeableArrayConstraintModule',
     'SeparableConv1D',
     'SincFilter1D',
@@ -1293,6 +1296,516 @@ class DepthwiseConv1D(
       y = self.config.activation(y)
 
     return y
+
+
+class DynamicDepthwiseConv1D(types.Emitting):
+  """A 1D depthwise convolution layer with time-varying, input-conditioned kernels.
+
+  Applies a per-timestep depthwise (or grouped depthwise) 1D convolution over
+  an input sequence `x` of shape `[B, T_in, C]` using a time-aligned kernel
+  sequence of shape `[B, T_out, K, G]`, where `C % G == 0` (`G` groups, e.g.
+  `G = num_heads` or `G = C`).
+
+  Kernel taps are ordered chronologically matching `DepthwiseConv1D`: tap `0`
+  corresponds to the oldest input timestep in the receptive field
+  (`t_out * strides - (K - 1) * dilation_rate` for causal padding) and tap
+  `K - 1` corresponds to the newest (`t_out * strides`).
+
+  The kernel sequence is supplied either externally via `constants[kernel_name]`
+  or computed from `x` by `kernel_layer`. Exactly one of `kernel_name` or
+  `kernel_layer` must be set.
+  """
+
+  @dataclasses.dataclass(frozen=True)
+  class Config(types.SequenceLayerConfig):
+    """Config for DynamicDepthwiseConv1D."""
+
+    # The width of the convolution kernel in the time dimension.
+    kernel_size: int
+    # A padding mode string or explicit (pad_left, pad_right) tuple.
+    padding: types.PaddingModeString | tuple[int, int] = (
+        types.PaddingMode.CAUSAL.value
+    )
+    # The stride of the convolution in the time dimension.
+    strides: int = 1
+    # The dilation rate of the convolution in the time dimension.
+    dilation_rate: int = 1
+    # Optional key in `constants` supplying a time-aligned `[B, T_out, K, G]`
+    # kernel `Sequence`.
+    kernel_name: str | None = None
+    # Optional `SequenceLayerConfig` that computes the `[B, T_out, K, G]` kernel
+    # `Sequence` directly from `x`.
+    kernel_layer: types.SequenceLayerConfig | None = None
+    # The dtype of the layer's computations.
+    compute_dtype: types.DType | None = None
+    # Optional sharding for the step state buffer.
+    state_sharding: types.Sharding | None = None
+    # An optional name for the layer.
+    name: str | None = None
+
+    def __post_init__(self):
+      super().__post_init__()
+      _validate_positive_tuple((self.kernel_size,), 'kernel_size')
+      _validate_positive_tuple((self.strides,), 'strides')
+      _validate_positive_tuple((self.dilation_rate,), 'dilation_rate')
+      if isinstance(self.padding, str):
+        object.__setattr__(
+            self, 'padding', types.validate_padding(self.padding)
+        )
+      else:
+        explicit_padding = types.validate_explicit_padding(self.padding)
+        object.__setattr__(self, 'padding', explicit_padding)
+        if self.dilation_rate != 1:
+          raise ValueError('Dilation and explicit padding is not supported.')
+        if sum(explicit_padding) != self.kernel_size - 1:
+          raise ValueError(
+              f'Explicit padding {explicit_padding} must sum to'
+              f' {self.kernel_size - 1}.'
+          )
+      if (self.kernel_name is None) == (self.kernel_layer is None):
+        raise ValueError(
+            'Exactly one of `kernel_name` or `kernel_layer` must be set,'
+            f' got {self.kernel_name=} and {self.kernel_layer=}.'
+        )
+
+    @override
+    def make(self) -> 'DynamicDepthwiseConv1D':
+      return DynamicDepthwiseConv1D(self, name=self.name)
+
+  config: Config
+
+  def setup(self):
+    if (self.config.kernel_name is None) == (self.config.kernel_layer is None):
+      raise ValueError(
+          'Exactly one of `kernel_name` or `kernel_layer` must be set,'
+          f' got {self.config.kernel_name=} and {self.config.kernel_layer=}.'
+      )
+    if self.config.kernel_layer is not None:
+      self.kernel_layer = self.config.kernel_layer.make()
+
+  @property
+  def _conv_supports_step(self) -> bool:
+    return self.config.padding in (
+        types.PaddingMode.CAUSAL_VALID.value,
+        types.PaddingMode.REVERSE_CAUSAL_VALID.value,
+        types.PaddingMode.CAUSAL.value,
+        types.PaddingMode.REVERSE_CAUSAL.value,
+        types.PaddingMode.SEMICAUSAL.value,
+    )
+
+  @property
+  def _conv_input_latency(self) -> int:
+    effective_kernel_size = utils.convolution_effective_kernel_size(
+        self.config.kernel_size, self.config.dilation_rate
+    )
+    match self.config.padding:
+      case (
+          types.PaddingMode.CAUSAL_VALID.value
+          | types.PaddingMode.CAUSAL.value
+          | types.PaddingMode.SEMICAUSAL.value
+      ):
+        return 0
+      case (
+          types.PaddingMode.REVERSE_CAUSAL_VALID.value
+          | types.PaddingMode.REVERSE_CAUSAL.value
+          | types.PaddingMode.SEMICAUSAL_FULL.value
+      ):
+        return effective_kernel_size - 1
+      case _:
+        return 0
+
+  @property
+  @override
+  def supports_step(self) -> bool:
+    if not self._conv_supports_step:
+      return False
+    if self.config.kernel_layer is not None:
+      return (
+          self.kernel_layer.supports_step
+          and self.kernel_layer.input_latency == self._conv_input_latency
+          and self.kernel_layer.output_ratio == self.output_ratio
+      )
+    return True
+
+  @property
+  @override
+  def block_size(self) -> int:
+    if self.config.kernel_layer is not None:
+      return math.lcm(self.config.strides, self.kernel_layer.block_size)
+    return self.config.strides
+
+  @property
+  @override
+  def output_ratio(self) -> fractions.Fraction:
+    return fractions.Fraction(1, self.config.strides)
+
+  @property
+  @override
+  def input_latency(self) -> int:
+    return self._conv_input_latency
+
+  @property
+  @override
+  def output_latency(self) -> int:
+    match self.config.padding:
+      case types.PaddingMode.SEMICAUSAL_FULL.value:
+        return 0
+      case _:
+        return super().output_latency
+
+  @property
+  @override
+  def receptive_field_per_step(self) -> dict[int, types.ReceptiveField]:
+    conv_rf = conv_receptive_field_per_step(
+        self.config.kernel_size,
+        self.config.strides,
+        self.config.dilation_rate,
+        self.config.padding,
+    )
+    if self.config.kernel_layer is None:
+      return conv_rf
+
+    kl_rf = self.kernel_layer.receptive_field_per_step
+    conv_output_ratio = self.output_ratio
+    kl_output_ratio = self.kernel_layer.output_ratio
+    types.validate_receptive_field_per_step(conv_rf)
+    types.validate_receptive_field_per_step(kl_rf)
+    steps = range(math.lcm(len(conv_rf), len(kl_rf)))
+    rf_per_step: dict[int, types.ReceptiveField] = {}
+    for step in steps:
+      rf_abs = utils.receptive_field_union(
+          utils.receptive_field_at(conv_rf, conv_output_ratio, step),
+          utils.receptive_field_at(kl_rf, kl_output_ratio, step),
+      )
+      if rf_abs is not None:
+        offset = step // conv_output_ratio
+        rf_per_step[step] = (rf_abs[0] - offset, rf_abs[1] - offset)
+      else:
+        rf_per_step[step] = None
+    types.validate_receptive_field_per_step(rf_per_step)
+    return rf_per_step
+
+  @property
+  def _buffer_width(self) -> int:
+    effective_kernel_size = utils.convolution_effective_kernel_size(
+        self.config.kernel_size, self.config.dilation_rate
+    )
+    match self.config.padding:
+      case types.PaddingMode.SEMICAUSAL.value:
+        return max(effective_kernel_size - self.config.strides, 0)
+      case (
+          types.PaddingMode.REVERSE_CAUSAL.value
+          | types.PaddingMode.REVERSE_CAUSAL_VALID.value
+      ):
+        return (
+            (effective_kernel_size - 1)
+            // self.config.strides
+            * self.config.strides
+        )
+      case (
+          types.PaddingMode.CAUSAL.value | types.PaddingMode.CAUSAL_VALID.value
+      ):
+        return effective_kernel_size - 1
+      case _:
+        raise NotImplementedError(
+            f'Unsupported padding mode: {self.config.padding}'
+        )
+
+  def _get_kernel_from_constants(
+      self, constants: types.Constants | None
+  ) -> types.Sequence:
+    assert self.config.kernel_name is not None
+    if constants is None:
+      raise ValueError(
+          f'{self} requires kernel {self.config.kernel_name!r} to be provided'
+          ' via `constants`, got `constants=None`.'
+      )
+    kernel_seq = constants.get(self.config.kernel_name)
+    if kernel_seq is None:
+      raise ValueError(
+          f'{self} expected {self.config.kernel_name!r} to be present in'
+          f' `constants`, got keys: {list(constants.keys())}.'
+      )
+    if not isinstance(kernel_seq, types.Sequence):
+      raise ValueError(
+          f'{self} expected `constants[{self.config.kernel_name!r}]` to be a'
+          f' `types.Sequence`, got {type(kernel_seq)}.'
+      )
+    return kernel_seq
+
+  def _validate_kernel_channel_shape(
+      self, input_channels: int, kernel_channel_shape: types.Shape
+  ) -> None:
+    if len(kernel_channel_shape) != 2:
+      raise ValueError(
+          f'{type(self).__name__} requires kernel Sequence with channel shape'
+          ' (K, G) (rank 4 [B, T_out, K, G]), got channel_shape='
+          f'{kernel_channel_shape}.'
+      )
+    k_dim, num_groups = kernel_channel_shape
+    if k_dim != self.config.kernel_size:
+      raise ValueError(
+          f'{type(self).__name__} expected kernel size'
+          f' {self.config.kernel_size}, got {k_dim}.'
+      )
+    if num_groups <= 0 or input_channels % num_groups != 0:
+      raise ValueError(
+          f'{type(self).__name__} requires input channels ({input_channels}) to'
+          f' be divisible by kernel groups ({num_groups}).'
+      )
+
+  @nn.nowrap
+  @override
+  def get_output_shape(
+      self,
+      input_shape: types.ShapeLike,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.Shape:
+    input_shape = tuple(input_shape)
+    if len(input_shape) != 1 or input_shape[0] <= 0:
+      raise ValueError(
+          f'{type(self).__name__} requires rank 3 input [B, T, C], got:'
+          f' {[None, None] + list(input_shape)}.'
+      )
+    if self.config.kernel_layer is not None:
+      kernel_channel_shape = self.kernel_layer.get_output_shape(
+          input_shape, constants=constants
+      )
+      self._validate_kernel_channel_shape(input_shape[0], kernel_channel_shape)
+    elif constants is not None and self.config.kernel_name in constants:
+      kernel_seq = self._get_kernel_from_constants(constants)
+      self._validate_kernel_channel_shape(
+          input_shape[0], kernel_seq.channel_shape
+      )
+    return input_shape
+
+  @nn.nowrap
+  @override
+  def get_output_dtype(
+      self,
+      input_dtype: types.DType,
+      *,
+      constants: types.Constants | None = None,
+  ) -> types.DType:
+    _validate_inexact_dtype(input_dtype, type(self).__name__)
+    if self.config.kernel_layer is not None:
+      kernel_dtype = self.kernel_layer.get_output_dtype(
+          input_dtype, constants=constants
+      )
+    elif constants is not None and self.config.kernel_name in constants:
+      kernel_dtype = self._get_kernel_from_constants(constants).dtype
+    else:
+      kernel_dtype = None
+    if kernel_dtype is not None:
+      _validate_inexact_dtype(kernel_dtype, type(self).__name__)
+    return utils.get_promoted_dtype(
+        input_dtype, kernel_dtype, dtype=self.config.compute_dtype
+    )
+
+  def _shard_conv_state(self, conv_state: types.Sequence) -> types.Sequence:
+    if self.config.state_sharding is None:
+      return conv_state
+    return type(conv_state)(
+        sharding_lib.shard(conv_state.values, self.config.state_sharding),
+        conv_state.mask,
+    )
+
+  @override
+  def get_initial_state(
+      self,
+      batch_size: int,
+      input_spec: types.ChannelSpec,
+      *,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> types.State:
+    if len(input_spec.shape) != 1:
+      raise ValueError(
+          f'{type(self).__name__} requires a rank 1 channel spec, got:'
+          f' {input_spec}.'
+      )
+    if buffer_width := self._buffer_width:
+      conv_state = self._shard_conv_state(
+          compute_conv_initial_state(
+              batch_size,
+              input_spec,
+              buffer_width,
+              self.config.padding,
+          )
+      )
+    else:
+      conv_state = ()
+
+    if self.config.kernel_layer is not None:
+      kl_state = self.kernel_layer.get_initial_state(
+          batch_size, input_spec, training=training, constants=constants
+      )
+      return (conv_state, kl_state)
+    return conv_state
+
+  def _apply_dynamic_conv(
+      self,
+      x_buf: jax.Array,
+      kernel_values: jax.Array,
+      conv_mask: types.MaskT,
+  ) -> jax.Array:
+    """Computes dynamic depthwise conv via unrolled K-slice accumulation."""
+    batch_size, buf_time, channels = x_buf.shape
+    t_out = conv_mask.shape[1]
+    k_size = self.config.kernel_size
+    stride = self.config.strides
+    dilation = self.config.dilation_rate
+
+    if kernel_values.ndim != 4:
+      raise ValueError(
+          f'{type(self).__name__} requires rank 4 kernel [B, T_out, K, G], got'
+          f' shape {kernel_values.shape}.'
+      )
+    if kernel_values.shape[0] != batch_size:
+      raise ValueError(
+          f'{type(self).__name__} kernel batch size ({kernel_values.shape[0]})'
+          f' does not match input batch size ({batch_size}).'
+      )
+    if kernel_values.shape[1] != t_out:
+      raise ValueError(
+          f'{type(self).__name__} kernel time dimension'
+          f' ({kernel_values.shape[1]}) does not match output time dimension'
+          f' ({t_out}).'
+      )
+    self._validate_kernel_channel_shape(channels, kernel_values.shape[2:])
+
+    x_buf, kernel_values = nn.dtypes.promote_dtype(
+        x_buf, kernel_values, dtype=self.config.compute_dtype
+    )
+    if t_out == 0:
+      return jnp.zeros((batch_size, 0, channels), dtype=x_buf.dtype)
+
+    num_groups = kernel_values.shape[3]
+    group_size = channels // num_groups
+    x_grouped = jnp.reshape(
+        x_buf, (batch_size, buf_time, num_groups, group_size)
+    )
+    acc: jax.Array | None = None
+    for k in range(k_size):
+      start = k * dilation
+      stop = start + (t_out - 1) * stride + 1
+      x_slice = x_grouped[:, start:stop:stride, :, :]
+      w_k = kernel_values[:, :, k, :, jnp.newaxis]
+      term = x_slice * w_k
+      acc = term if acc is None else acc + term
+    assert acc is not None
+    return jnp.reshape(acc, (batch_size, t_out, channels))
+
+  @types.check_step_with_emits
+  @override
+  def step_with_emits(
+      self,
+      x: types.Sequence,
+      state: types.State,
+      *,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> tuple[types.Sequence, types.State, types.Emits]:
+    if self.config.kernel_layer is not None:
+      conv_state, kl_state = state
+      kernel_seq, kl_state, emits = self.kernel_layer.step_with_emits(
+          x, kl_state, training=training, constants=constants
+      )
+    else:
+      conv_state = state
+      kl_state = ()
+      kernel_seq = self._get_kernel_from_constants(constants)
+      emits = ()
+
+    effective_kernel_size = utils.convolution_effective_kernel_size(
+        self.config.kernel_size, self.config.dilation_rate
+    )
+    if effective_kernel_size > 1:
+      x = x.mask_invalid()
+
+    if buffer_width := self._buffer_width:
+      buf = conv_state.concatenate(x)
+    else:
+      buf = x
+
+    conv_mask = compute_conv_mask(
+        buf.mask,
+        self.config.kernel_size,
+        self.config.strides,
+        self.config.dilation_rate,
+        self.config.padding,
+        is_step=True,
+    )
+    kernel_seq = kernel_seq.mask_invalid()
+    y_values = self._apply_dynamic_conv(
+        buf.values, kernel_seq.values, conv_mask
+    )
+    y_mask = utils.combine_mask(conv_mask, kernel_seq.mask)
+
+    if buffer_width:
+      new_conv_state = self._shard_conv_state(buf[:, -buffer_width:])
+    else:
+      new_conv_state = ()
+
+    new_state = (
+        (new_conv_state, kl_state)
+        if self.config.kernel_layer is not None
+        else new_conv_state
+    )
+    return types.Sequence(y_values, y_mask), new_state, emits
+
+  @types.check_layer_with_emits
+  @override
+  def layer_with_emits(
+      self,
+      x: types.Sequence,
+      *,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> tuple[types.Sequence, types.Emits]:
+    if self.config.kernel_layer is not None:
+      kernel_seq, emits = self.kernel_layer.layer_with_emits(
+          x, training=training, constants=constants
+      )
+    else:
+      kernel_seq = self._get_kernel_from_constants(constants)
+      emits = ()
+
+    effective_kernel_size = utils.convolution_effective_kernel_size(
+        self.config.kernel_size, self.config.dilation_rate
+    )
+    if effective_kernel_size > 1:
+      x = x.mask_invalid()
+
+    pad_left, pad_right = utils.convolution_explicit_padding(
+        self.config.padding,
+        self.config.kernel_size,
+        self.config.strides,
+        self.config.dilation_rate,
+    )
+    if pad_left or pad_right:
+      x_values = jnp.pad(
+          x.values,
+          ((0, 0), (pad_left, pad_right), (0, 0)),
+          mode='constant',
+          constant_values=0,
+      )
+    else:
+      x_values = x.values
+
+    conv_mask = compute_conv_mask(
+        x.mask,
+        self.config.kernel_size,
+        self.config.strides,
+        self.config.dilation_rate,
+        self.config.padding,
+        is_step=False,
+    )
+    kernel_seq = kernel_seq.mask_invalid()
+    y_values = self._apply_dynamic_conv(x_values, kernel_seq.values, conv_mask)
+    y_mask = utils.combine_mask(conv_mask, kernel_seq.mask)
+    return types.Sequence(y_values, y_mask), emits
 
 
 class SeparableConv1D(BaseConv):

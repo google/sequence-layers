@@ -15,6 +15,7 @@
 
 import dataclasses
 import fractions
+import typing
 from typing import Any
 from typing import override
 
@@ -25,6 +26,7 @@ import flax.linen as nn
 import jax
 import jax.numpy as jnp
 import numpy as np
+import sequence_layers.jax as sl
 from sequence_layers.jax import combinators
 from sequence_layers.jax import convolution
 from sequence_layers.jax import dsp
@@ -2051,6 +2053,561 @@ class SincFilter1DTransposeTest(test_utils.SequenceLayerTest):
       )
     with self.assertRaises(ValueError):
       l.get_output_shape((3, 4))
+
+
+class DynamicDepthwiseConv1DTest(test_utils.SequenceLayerTest):
+
+  @parameterized.product(
+      params=[
+          (1, 1, 1),
+          (2, 1, 1),
+          (3, 1, 1),
+          (4, 1, 1),
+          (3, 2, 1),
+          (3, 1, 2),
+          (3, 2, 2),
+          (5, 3, 2),
+      ],
+      padding=['causal', 'same', 'valid'],
+      num_groups=[1, 2, 6],
+  )
+  def test_equivalence_with_static_depthwise_conv1d(
+      self, params, padding, num_groups
+  ):
+    key = jax.random.PRNGKey(42)
+    kernel_size, stride, dilation_rate = params
+    batch_size, time, channels = 2, 15, 6
+
+    static_layer = convolution.DepthwiseConv1D.Config(
+        kernel_size=kernel_size,
+        strides=stride,
+        dilation_rate=dilation_rate,
+        padding=padding,
+        use_bias=False,
+        name='static_dw',
+    ).make()
+    x = test_utils.random_sequence(batch_size, time, channels)
+    static_layer = self.init_and_bind_layer(key, static_layer, x)
+
+    # static_kernel has shape [K, 1, C]. Build a constant-in-time
+    # [B, T_out, K, G] kernel where each group shares tap weights across
+    # C // G channels.
+    k_grp = jax.random.normal(
+        jax.random.PRNGKey(99), (kernel_size, num_groups), dtype=jnp.float32
+    )
+    group_size = channels // num_groups
+    static_kernel = jnp.repeat(k_grp, group_size, axis=1)[:, jnp.newaxis, :]
+    static_layer = static_layer.bind({'params': {'kernel': static_kernel}})
+
+    y_static = static_layer.layer(x, training=False).mask_invalid()
+    t_out = y_static.shape[1]
+
+    # Broadcast constant kernel across batch and time -> [B, T_out, K, G].
+    dyn_kernel_values = jnp.broadcast_to(
+        k_grp[jnp.newaxis, jnp.newaxis, :, :],
+        (batch_size, t_out, kernel_size, num_groups),
+    )
+    dyn_kernel = types.Sequence(
+        dyn_kernel_values, jnp.ones((batch_size, t_out), dtype=jnp.bool_)
+    )
+
+    dyn_layer = convolution.DynamicDepthwiseConv1D.Config(
+        kernel_size=kernel_size,
+        strides=stride,
+        dilation_rate=dilation_rate,
+        padding=padding,
+        kernel_name='kernel',
+        name='dyn_dw',
+    ).make()
+    dyn_layer = self.init_and_bind_layer(
+        key, dyn_layer, x, constants={'kernel': dyn_kernel}
+    )
+
+    y_dyn = dyn_layer.layer(
+        x, training=False, constants={'kernel': dyn_kernel}
+    ).mask_invalid()
+    self.assertSequencesClose(y_dyn, y_static, rtol=1e-5, atol=1e-5)
+
+  def test_chronological_tap_order_and_explicit_padding(self):
+    batch_size, time, channels = 1, 5, 2
+    x_vals = jnp.arange(1, time + 1, dtype=jnp.float32)[
+        jnp.newaxis, :, jnp.newaxis
+    ]
+    x_vals = jnp.broadcast_to(x_vals, (batch_size, time, channels))
+    x = types.Sequence.from_values(x_vals)
+
+    # Causal K=3, tap 0 selects t-2, tap 1 selects t-1, tap 2 selects t.
+    for tap_idx, expected_shift in [(0, 2), (1, 1), (2, 0)]:
+      kernel_vals = jnp.zeros((batch_size, time, 3, channels))
+      kernel_vals = kernel_vals.at[:, :, tap_idx, :].set(1.0)
+      kernel_seq = types.Sequence.from_values(kernel_vals)
+      layer = convolution.DynamicDepthwiseConv1D.Config(
+          kernel_size=3,
+          padding='causal',
+          kernel_name='kernel',
+      ).make()
+      layer = self.init_and_bind_layer(
+          jax.random.PRNGKey(0), layer, x, constants={'kernel': kernel_seq}
+      )
+      y = layer.layer(
+          x, training=False, constants={'kernel': kernel_seq}
+      ).mask_invalid()
+      expected = jnp.pad(x_vals, ((0, 0), (expected_shift, 0), (0, 0)))[
+          :, :time, :
+      ]
+      chex.assert_trees_all_close(y.values, expected)
+
+    # Explicit padding (1, 1) with K=3 matches 'same'.
+    kernel_vals = jax.random.normal(
+        jax.random.PRNGKey(1), (batch_size, time, 3, channels)
+    )
+    kernel_seq = types.Sequence.from_values(kernel_vals)
+    l_explicit = self.init_and_bind_layer(
+        jax.random.PRNGKey(0),
+        convolution.DynamicDepthwiseConv1D.Config(
+            kernel_size=3, padding=(1, 1), kernel_name='kernel'
+        ).make(),
+        x,
+        constants={'kernel': kernel_seq},
+    )
+    l_same = self.init_and_bind_layer(
+        jax.random.PRNGKey(0),
+        convolution.DynamicDepthwiseConv1D.Config(
+            kernel_size=3, padding='same', kernel_name='kernel'
+        ).make(),
+        x,
+        constants={'kernel': kernel_seq},
+    )
+    self.assertSequencesClose(
+        l_explicit.layer(
+            x, training=False, constants={'kernel': kernel_seq}
+        ).mask_invalid(),
+        l_same.layer(
+            x, training=False, constants={'kernel': kernel_seq}
+        ).mask_invalid(),
+    )
+
+  @parameterized.product(
+      params=[
+          (1, 1, 1),
+          (3, 1, 1),
+          (3, 1, 2),
+          (4, 1, 1),
+      ],
+      padding=[
+          'causal',
+          'causal_valid',
+          'reverse_causal',
+          'reverse_causal_valid',
+          'semicausal',
+          'same',
+          'valid',
+      ],
+      num_groups=[1, 2, 4],
+  )
+  def test_kernel_name_contract(self, params, padding, num_groups):
+    key = jax.random.PRNGKey(1234)
+    kernel_size, stride, dilation_rate = params
+    batch_size, time, channels = 2, 12, 4
+
+    layer = convolution.DynamicDepthwiseConv1D.Config(
+        kernel_size=kernel_size,
+        strides=stride,
+        dilation_rate=dilation_rate,
+        padding=padding,
+        kernel_name='kernel',
+        name='dyn_conv',
+    ).make()
+
+    x = test_utils.random_sequence(batch_size, time, channels)
+    t_out = utils.convolution_padding_output_size(
+        time, padding, kernel_size, stride, dilation_rate
+    )
+    kernel_seq = test_utils.random_sequence(
+        batch_size,
+        t_out,
+        kernel_size,
+        num_groups,
+        low_length=t_out,
+        high_length=t_out + 1,
+    )
+    constants = {'kernel': kernel_seq}
+    layer = self.init_and_bind_layer(key, layer, x, constants=constants)
+
+    is_steppable = padding in (
+        'causal',
+        'causal_valid',
+        'reverse_causal',
+        'reverse_causal_valid',
+        'semicausal',
+    )
+    self.assertEqual(layer.supports_step, is_steppable)
+    self.assertEqual(layer.block_size, stride)
+    self.assertEqual(layer.output_ratio, fractions.Fraction(1, stride))
+
+    # For reverse_causal modes, step() produces `output_latency` leading frames
+    # that are trimmed by verify_contract, so step-mode kernel frames are
+    # shifted right by `output_latency`.
+    if layer.input_latency > 0:
+      kernel_step = kernel_seq.pad_time(layer.output_latency, 0, valid=False)
+      reverse_constants_list: list[types.Constants] = [
+          {'kernel': kernel_step[:, i : i + 1]}
+          for i in range(time + layer.input_latency)
+      ]
+      self.verify_contract(
+          layer,
+          x,
+          training=False,
+          constants={'kernel': kernel_seq},
+          stream_constants=True,
+          stream_constants_list=reverse_constants_list,
+          pad_constants=True,
+          test_2x_step=False,
+          grad_rtol=1e-5,
+          grad_atol=1e-5,
+      )
+    else:
+      self.verify_contract(
+          layer,
+          x,
+          training=False,
+          constants=constants,
+          stream_constants=True,
+          pad_constants=True,
+          grad_rtol=1e-5,
+          grad_atol=1e-5,
+      )
+
+  def test_kernel_name_strided_step(self):
+    key = jax.random.PRNGKey(7)
+    kernel_size, stride, dilation_rate = 3, 2, 1
+    batch_size, time, channels, num_groups = 2, 12, 4, 2
+
+    layer = convolution.DynamicDepthwiseConv1D.Config(
+        kernel_size=kernel_size,
+        strides=stride,
+        dilation_rate=dilation_rate,
+        padding='causal',
+        kernel_name='kernel',
+    ).make()
+    x = test_utils.random_sequence(batch_size, time, channels)
+    t_out = time // stride
+    kernel_seq = test_utils.random_sequence(
+        batch_size, t_out, kernel_size, num_groups
+    )
+    layer = self.init_and_bind_layer(
+        key, layer, x, constants={'kernel': kernel_seq}
+    )
+
+    y_layer = layer.layer(
+        x, training=False, constants={'kernel': kernel_seq}
+    ).mask_invalid()
+
+    step_constants_list: list[types.Constants] = [
+        {'kernel': kernel_seq[:, i : i + 1]} for i in range(t_out)
+    ]
+    y_step, _, _ = utils.step_by_step_static(
+        layer,
+        x,
+        training=False,
+        constants={'kernel': kernel_seq},
+        stream_constants=True,
+        stream_constants_list=step_constants_list,
+    )
+    self.assertSequencesClose(y_layer, y_step.mask_invalid())
+
+  @parameterized.product(
+      padding=['causal', 'causal_valid', 'semicausal', 'same', 'valid'],
+      num_groups=[1, 2, 4],
+      stateful_kernel_layer=[False, True],
+  )
+  def test_kernel_layer_wu_et_al_and_emits(
+      self, padding, num_groups, stateful_kernel_layer
+  ):
+    key = jax.random.PRNGKey(2025)
+    kernel_size = 3
+    batch_size, time, channels = 2, 10, 4
+
+    # Wu et al. DynamicConv style: Dense -> Reshape((K, G)) -> Softmax(axis=-2),
+    # with an optional Conv1D before it to test stateful kernel_layer and Emit
+    # propagation. For 'valid' padding, kernel_layer must also shrink time to
+    # T_out = T_in - K + 1.
+    kl_layers: list[types.SequenceLayerConfig] = []
+    if padding == 'valid':
+      kl_layers.append(
+          convolution.Conv1D.Config(
+              filters=channels, kernel_size=kernel_size, padding='valid'
+          )
+      )
+    elif stateful_kernel_layer:
+      kl_layers.append(
+          convolution.Conv1D.Config(
+              filters=channels, kernel_size=2, padding='causal'
+          )
+      )
+    kl_layers.extend([
+        sl.Dense.Config(kernel_size * num_groups),
+        sl.Reshape.Config((kernel_size, num_groups)),
+        sl.Softmax.Config(axis=-2),
+        sl.NamedEmit.Config('kernel_weights'),
+    ])
+    layer = convolution.DynamicDepthwiseConv1D.Config(
+        kernel_size=kernel_size,
+        padding=padding,
+        kernel_layer=combinators.Serial.Config(kl_layers),
+        name='wu_dynamic_conv',
+    ).make()
+
+    x = test_utils.random_sequence(batch_size, time, channels)
+    layer = self.init_and_bind_layer(key, layer, x)
+
+    self.verify_contract(
+        layer,
+        x,
+        training=False,
+        grad_rtol=1e-5,
+        grad_atol=1e-5,
+    )
+
+    emit_key = f'layers_{len(kl_layers) - 1}'
+    y_layer, emits_layer = layer.layer_with_emits(x, training=False)
+    self.assertIn(emit_key, emits_layer)
+    self.assertIn('kernel_weights', emits_layer[emit_key])
+    self.assertEqual(
+        emits_layer[emit_key]['kernel_weights'].shape,
+        (batch_size, y_layer.shape[1], kernel_size, num_groups),
+    )
+    if layer.supports_step:
+      y_step, _, emits_step = utils.step_by_step_static(
+          layer, x, training=False, with_emits=True
+      )
+      self.assertSequencesClose(
+          y_layer.mask_invalid(), y_step.mask_invalid(), rtol=1e-5, atol=1e-5
+      )
+      self.assertSequencesClose(
+          emits_layer[emit_key]['kernel_weights'].mask_invalid(),
+          emits_step[emit_key]['kernel_weights'].mask_invalid(),
+          rtol=1e-5,
+          atol=1e-5,
+      )
+
+  def test_inkling_style_external_kernel_with_residual(self):
+    key = jax.random.PRNGKey(314)
+    batch_size, time, channels, kernel_size, num_groups = 2, 10, 4, 3, 2
+
+    block = combinators.Residual.Config([
+        convolution.DynamicDepthwiseConv1D.Config(
+            kernel_size=kernel_size,
+            padding='causal',
+            kernel_name='dyn_kernel',
+        )
+    ]).make()
+    x = test_utils.random_sequence(batch_size, time, channels)
+    kernel_seq = test_utils.random_sequence(
+        batch_size, time, kernel_size, num_groups
+    )
+    constants = {'dyn_kernel': kernel_seq}
+    block = self.init_and_bind_layer(key, block, x, constants=constants)
+    self.verify_contract(
+        block,
+        x,
+        training=False,
+        constants=constants,
+        stream_constants=True,
+        pad_constants=True,
+        grad_rtol=1e-5,
+        grad_atol=1e-5,
+    )
+
+  def test_sparse_masks_and_combined_kernel_mask(self):
+    key = jax.random.PRNGKey(55)
+    batch_size, time, channels, kernel_size, num_groups = 2, 8, 4, 3, 2
+    x_vals = jax.random.normal(key, (batch_size, time, channels))
+    x_mask = jnp.array([
+        [True, False, True, True, False, True, False, True],
+        [False, True, True, False, True, True, True, False],
+    ])
+    x = types.Sequence(x_vals, x_mask).mask_invalid()
+    k_vals = jax.random.normal(
+        jax.random.PRNGKey(56), (batch_size, time, kernel_size, num_groups)
+    )
+    k_mask = jnp.array([
+        [True, True, False, True, True, True, True, True],
+        [True, True, True, True, False, True, True, True],
+    ])
+    kernel_seq = types.Sequence(k_vals, k_mask).mask_invalid()
+
+    layer = convolution.DynamicDepthwiseConv1D.Config(
+        kernel_size=kernel_size,
+        padding='causal',
+        kernel_name='kernel',
+    ).make()
+    layer = self.init_and_bind_layer(
+        key, layer, x, constants={'kernel': kernel_seq}
+    )
+    y = self.verify_contract(
+        layer,
+        x,
+        training=False,
+        constants={'kernel': kernel_seq},
+        stream_constants=True,
+        pad_constants=True,
+        grad_rtol=1e-5,
+        grad_atol=1e-5,
+    )
+    chex.assert_trees_all_equal(y.mask, jnp.logical_and(x_mask, k_mask))
+
+  @parameterized.product(
+      input_dtype=[jnp.float32, jnp.bfloat16],
+      compute_dtype=[None, jnp.float32, jnp.bfloat16],
+  )
+  def test_dtypes(self, input_dtype, compute_dtype):
+    key = jax.random.PRNGKey(123)
+    layer = convolution.DynamicDepthwiseConv1D.Config(
+        kernel_size=3,
+        padding='causal',
+        kernel_layer=combinators.Serial.Config([
+            sl.Dense.Config(3 * 2),
+            sl.Reshape.Config((3, 2)),
+        ]),
+        compute_dtype=compute_dtype,
+    ).make()
+    x = test_utils.random_sequence(2, 8, 4, dtype=input_dtype)
+    layer = self.init_and_bind_layer(key, layer, x)
+    self.verify_contract(
+        layer, x, training=False, grad_rtol=1e-2, grad_atol=1e-2
+    )
+
+  def test_validation_errors(self):
+    # Neither or both of kernel_name / kernel_layer.
+    with self.assertRaisesRegex(ValueError, 'Exactly one'):
+      convolution.DynamicDepthwiseConv1D.Config(kernel_size=3)
+    with self.assertRaisesRegex(ValueError, 'Exactly one'):
+      convolution.DynamicDepthwiseConv1D.Config(
+          kernel_size=3,
+          kernel_name='k',
+          kernel_layer=sl.Identity.Config(),
+      )
+
+    # Non-positive kernel_size / strides / dilation_rate.
+    with self.assertRaisesRegex(ValueError, 'kernel_size'):
+      convolution.DynamicDepthwiseConv1D.Config(kernel_size=0, kernel_name='k')
+    with self.assertRaisesRegex(ValueError, 'strides'):
+      convolution.DynamicDepthwiseConv1D.Config(
+          kernel_size=3, strides=0, kernel_name='k'
+      )
+    with self.assertRaisesRegex(ValueError, 'dilation_rate'):
+      convolution.DynamicDepthwiseConv1D.Config(
+          kernel_size=3, dilation_rate=0, kernel_name='k'
+      )
+
+    # Invalid padding or explicit padding with dilation.
+    with self.assertRaisesRegex(ValueError, 'padding'):
+      convolution.DynamicDepthwiseConv1D.Config(
+          kernel_size=3,
+          padding=typing.cast(Any, 'bogus'),
+          kernel_name='k',
+      )
+    with self.assertRaisesRegex(ValueError, 'Dilation'):
+      convolution.DynamicDepthwiseConv1D.Config(
+          kernel_size=3,
+          padding=(1, 1),
+          dilation_rate=2,
+          kernel_name='k',
+      )
+    with self.assertRaisesRegex(ValueError, 'must sum to'):
+      convolution.DynamicDepthwiseConv1D.Config(
+          kernel_size=3,
+          padding=(0, 0),
+          kernel_name='k',
+      )
+    with self.assertRaisesRegex(ValueError, 'must sum to'):
+      convolution.DynamicDepthwiseConv1D.Config(
+          kernel_size=3,
+          padding=(2, 2),
+          kernel_name='k',
+      )
+
+    # Missing constants / missing key / non-Sequence constant.
+    layer = convolution.DynamicDepthwiseConv1D.Config(
+        kernel_size=3, padding='causal', kernel_name='kernel'
+    ).make()
+    x = test_utils.random_sequence(2, 6, 4)
+    k_good = test_utils.random_sequence(2, 6, 3, 2)
+    layer = self.init_and_bind_layer(
+        jax.random.PRNGKey(0), layer, x, constants={'kernel': k_good}
+    )
+
+    with self.assertRaisesRegex(ValueError, 'constants=None'):
+      layer.layer(x, training=False, constants=None)
+    with self.assertRaisesRegex(ValueError, 'expected'):
+      layer.layer(x, training=False, constants={})
+    with self.assertRaisesRegex(ValueError, 'types.Sequence'):
+      layer.layer(x, training=False, constants={'kernel': k_good.values})
+
+    # C % G != 0.
+    k_bad_groups = test_utils.random_sequence(2, 6, 3, 3)
+    with self.assertRaisesRegex(ValueError, 'divisible'):
+      layer.layer(x, training=False, constants={'kernel': k_bad_groups})
+
+    # Wrong kernel K.
+    k_bad_k = test_utils.random_sequence(2, 6, 2, 2)
+    with self.assertRaisesRegex(ValueError, 'kernel size'):
+      layer.layer(x, training=False, constants={'kernel': k_bad_k})
+
+    # Wrong kernel rank.
+    k_bad_rank = test_utils.random_sequence(2, 6, 3)
+    with self.assertRaisesRegex(ValueError, 'channel shape'):
+      layer.layer(x, training=False, constants={'kernel': k_bad_rank})
+
+    # Wrong kernel time length.
+    k_bad_time = test_utils.random_sequence(2, 5, 3, 2)
+    with self.assertRaisesRegex(ValueError, 'time dimension'):
+      layer.layer(x, training=False, constants={'kernel': k_bad_time})
+
+    # Wrong input rank.
+    with self.assertRaisesRegex(ValueError, 'rank 3'):
+      layer.get_output_shape((4, 2))
+
+  def test_receptive_field_per_step_multistep_kernel_layer(self):
+    key = jax.random.PRNGKey(77)
+    kernel_size, num_groups = 3, 2
+    # Downsample1D(2) -> causal Conv1D(K=2) -> Upsample1D(2) has output_ratio 1
+    # and a 2-step periodic receptive field: step 0 sees (-2, 0), step 1 sees
+    # (-3, -1).
+    kl_config = combinators.Serial.Config([
+        sl.Downsample1D.Config(rate=2),
+        convolution.Conv1D.Config(
+            filters=kernel_size * num_groups,
+            kernel_size=2,
+            padding='causal',
+        ),
+        sl.Upsample1D.Config(rate=2),
+        sl.Reshape.Config((kernel_size, num_groups)),
+    ])
+    layer = convolution.DynamicDepthwiseConv1D.Config(
+        kernel_size=kernel_size,
+        padding='causal',
+        kernel_layer=kl_config,
+    ).make()
+
+    x = test_utils.random_sequence(2, 10, 4)
+    layer = self.init_and_bind_layer(key, layer, x)
+
+    # conv_rf is {0: (-2, 0)}. Every periodic step must union conv_rf with
+    # kl_rf[step], giving step 0: (-2, 0) and step 1: (-3, 0) (not (-3, -1)).
+    self.assertEqual(
+        layer.receptive_field_per_step,
+        {0: (-2, 0), 1: (-3, 0)},
+    )
+    self.assertEqual(layer.receptive_field, (-3, 0))
+    self.verify_contract(
+        layer,
+        x,
+        training=False,
+        grad_rtol=1e-5,
+        grad_atol=1e-5,
+    )
 
 
 if __name__ == '__main__':

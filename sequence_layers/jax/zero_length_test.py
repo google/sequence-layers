@@ -282,6 +282,29 @@ def _make_all_layer_cases() -> tuple[_ZeroLengthCase, ...]:
           ),
       ),
       _ZeroLengthCase(
+          'DynamicDepthwiseConv1D_kernel_name',
+          sl.DynamicDepthwiseConv1D.Config(
+              kernel_size=3,
+              strides=1,
+              padding='causal',
+              kernel_name='kernel',
+          ),
+          constants_spec={'kernel': sl.ShapeDType((2, 8, 3, 4), jnp.float32)},
+      ),
+      _ZeroLengthCase(
+          'DynamicDepthwiseConv1D_kernel_layer',
+          sl.DynamicDepthwiseConv1D.Config(
+              kernel_size=3,
+              strides=1,
+              padding='causal',
+              kernel_layer=sl.Serial.Config([
+                  sl.Dense.Config(3 * 4),
+                  sl.Reshape.Config((3, 4)),
+                  sl.Softmax.Config(axis=-2),
+              ]),
+          ),
+      ),
+      _ZeroLengthCase(
           'SeparableConv1D',
           sl.SeparableConv1D.Config(
               filters=6, kernel_size=3, strides=2, padding='causal'
@@ -892,6 +915,7 @@ class ZeroLengthSequenceTest(test_utils.SequenceLayerTest):
         l,
         (
             sl.Conditioning,
+            sl.DynamicDepthwiseConv1D,
             sl.StreamingDotProductAttention,
             sl.StreamingLocalDotProductAttention,
         ),
