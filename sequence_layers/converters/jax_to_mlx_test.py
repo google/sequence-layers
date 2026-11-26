@@ -31,6 +31,7 @@ import mlx.nn as mlx_nn
 import mlx.utils
 import numpy as np
 from sequence_layers.converters import jax_to_mlx
+from sequence_layers.jax import conditioning as jax_conditioning
 from sequence_layers.jax import convolution as jax_convolution
 from sequence_layers.jax import dense as jax_dense
 from sequence_layers.jax import normalization as jax_normalization
@@ -39,6 +40,7 @@ from sequence_layers.jax import simple as jax_simple
 from sequence_layers.jax._src import types as jax_types
 from sequence_layers.mlx import initializers as mlx_initializers
 from sequence_layers.mlx import test_utils as mlx_test_utils
+from sequence_layers.mlx._src import conditioning as mlx_conditioning
 from sequence_layers.mlx._src import convolution as mlx_convolution
 from sequence_layers.mlx._src import dense as mlx_dense
 from sequence_layers.mlx._src import normalization as mlx_normalization
@@ -682,12 +684,46 @@ _POSITION_CONVERSION_CASES = {
     ),
 }
 
+_CONDITIONING_CONVERSION_CASES = {
+    'Conditioning': (
+        jax_conditioning.Conditioning.Config(
+            conditioning_name='cond',
+            projection=jax_conditioning.Conditioning.Projection.LINEAR_AFFINE,
+            combination=jax_conditioning.Conditioning.Combination.AFFINE,
+            projection_channel_shape=[2, 4],
+            streaming=True,
+            compute_dtype=jnp.bfloat16,
+            param_dtype=jnp.float16,
+            kernel_init=nn.initializers.zeros_init(),
+            kernel_sharding=('data', 'model'),
+            bias_init=nn.initializers.ones_init(),
+            bias_sharding=('model',),
+            affine_scale_offset=1.0 + 0.5j,
+            name='cond_layer',
+        ),
+        mlx_conditioning.Conditioning.Config(
+            conditioning_name='cond',
+            projection=mlx_conditioning.Conditioning.Projection.LINEAR_AFFINE,
+            combination=mlx_conditioning.Conditioning.Combination.AFFINE,
+            projection_channel_shape=(2, 4),
+            streaming=True,
+            compute_dtype=mx.bfloat16,
+            param_dtype=mx.float16,
+            kernel_init=mlx_initializers.zeros,
+            bias_init=mlx_initializers.ones,
+            affine_scale_offset=1.0 + 0.5j,
+            name='cond_layer',
+        ),
+    ),
+}
+
 _CONVERSION_CASES = (
     _SIMPLE_CONVERSION_CASES
     | _CONV_CONVERSION_CASES
     | _DENSE_CONVERSION_CASES
     | _NORM_CONVERSION_CASES
     | _POSITION_CONVERSION_CASES
+    | _CONDITIONING_CONVERSION_CASES
 )
 
 
@@ -704,6 +740,11 @@ class ConvertConfigTest(parameterized.TestCase):
 
   def test_cases_cover_every_position_layer(self):
     self.assertSameElements(_POSITION_CONVERSION_CASES, mlx_position.__all__)
+
+  def test_cases_cover_every_conditioning_layer(self):
+    self.assertSameElements(
+        _CONDITIONING_CONVERSION_CASES, mlx_conditioning.__all__
+    )
 
   @parameterized.named_parameters(
       (name, jax_config, expected)
@@ -2245,6 +2286,225 @@ class LoadLinenParamsTest(parameterized.TestCase):
               jax_to_mlx.convert_config(jax_config).make(), params, jax_config
           )
 
+  def test_conditioning_loads_without_input_spec_and_validates(self):
+    jax_config = jax_conditioning.Conditioning.Config(
+        'cond',
+        jax_conditioning.Conditioning.Projection.LINEAR_AFFINE,
+        jax_conditioning.Conditioning.Combination.AFFINE,
+        projection_channel_shape=(3,),
+    )
+    kernel = np.arange(30, dtype=np.float32).reshape(5, 2, 3)
+    bias = np.arange(6, dtype=np.float32).reshape(2, 3)
+    for config in (jax_config, jax_to_mlx.convert_config(jax_config)):
+      mlx_layer = jax_to_mlx.convert_config(config).make()
+      jax_to_mlx.load_linen_params(
+          mlx_layer, {'dense': {'kernel': kernel, 'bias': bias}}, config
+      )
+      assert mlx_layer.kernel is not None and mlx_layer.bias is not None
+      np.testing.assert_array_equal(np.array(mlx_layer.kernel), kernel)
+      np.testing.assert_array_equal(np.array(mlx_layer.bias), bias)
+
+    with self.assertRaisesRegex(
+        ValueError, r"Missing Conditioning parameters \['dense'\]"
+    ):
+      mlx_layer = jax_to_mlx.convert_config(jax_config).make()
+      jax_to_mlx.load_linen_params(mlx_layer, {}, jax_config)
+
+    identity_config = jax_conditioning.Conditioning.Config(
+        'cond',
+        jax_conditioning.Conditioning.Projection.IDENTITY,
+        jax_conditioning.Conditioning.Combination.ADD,
+    )
+    with self.assertRaisesRegex(ValueError, 'IDENTITY'):
+      mlx_identity = jax_to_mlx.convert_config(identity_config).make()
+      jax_to_mlx.load_linen_params(
+          mlx_identity,
+          {'dense': {'kernel': kernel, 'bias': bias}},
+          identity_config,
+      )
+
+  def test_conditioning_load_errors(self):
+    projection = jax_conditioning.Conditioning.Projection
+    combination = jax_conditioning.Conditioning.Combination
+    affine_c3 = jax_conditioning.Conditioning.Config(
+        'cond',
+        projection.LINEAR_AFFINE,
+        combination.AFFINE,
+        projection_channel_shape=(3,),
+    )
+    affine = jax_conditioning.Conditioning.Config(
+        'cond', projection.LINEAR_AFFINE, combination.AFFINE
+    )
+    linear = jax_conditioning.Conditioning.Config(
+        'cond', projection.LINEAR, combination.ADD
+    )
+    identity = jax_conditioning.Conditioning.Config(
+        'cond', projection.IDENTITY, combination.ADD
+    )
+
+    def zeros(*shape: int) -> np.ndarray:
+      return np.zeros(shape, np.float32)
+
+    def dense(kernel: np.ndarray, bias: np.ndarray) -> dict[str, Any]:
+      return {'dense': {'kernel': kernel, 'bias': bias}}
+
+    k523, b23 = zeros(5, 2, 3), zeros(2, 3)
+    # Each case is (name, config, params, preloaded (kernel, bias), regex).
+    cases = (
+        (
+            'not_mapping',
+            affine_c3,
+            [k523],
+            (None, None),
+            'Expected Conditioning parameters to be a Mapping, got list',
+        ),
+        (
+            'identity_not_mapping',
+            identity,
+            [k523],
+            (None, None),
+            'Expected IDENTITY Conditioning parameters to be a Mapping',
+        ),
+        (
+            'unexpected_top_level',
+            affine_c3,
+            dense(k523, b23) | {'extra': b23},
+            (None, None),
+            r"Unexpected Conditioning parameters \['extra'\]",
+        ),
+        (
+            'dense_not_mapping',
+            affine_c3,
+            {'dense': [k523, b23]},
+            (None, None),
+            'Expected Conditioning dense parameters to be a Mapping, got list',
+        ),
+        (
+            'unexpected_nested',
+            affine_c3,
+            {'dense': {'kernel': k523, 'bias': b23, 'scale': b23}},
+            (None, None),
+            r"Unexpected Conditioning dense parameters \['scale'\]",
+        ),
+        (
+            'missing_kernel',
+            affine_c3,
+            {'dense': {'bias': b23}},
+            (None, None),
+            r"Missing Conditioning dense parameters \['kernel'\]",
+        ),
+        (
+            'missing_bias',
+            affine_c3,
+            {'dense': {'kernel': k523}},
+            (None, None),
+            r"Missing Conditioning dense parameters \['bias'\]",
+        ),
+        (
+            'zero_sized_kernel',
+            affine_c3,
+            dense(zeros(0, 2, 3), b23),
+            (None, None),
+            'Expected nonempty Conditioning dense kernel/bias',
+        ),
+        (
+            'zero_sized_bias',
+            linear,
+            dense(zeros(5, 0), zeros(0)),
+            (None, None),
+            'Expected nonempty Conditioning dense kernel/bias',
+        ),
+        (
+            'incompatible_kernel_bias',
+            affine_c3,
+            dense(zeros(5, 2, 4), b23),
+            (None, None),
+            'Incompatible Conditioning dense kernel/bias shapes',
+        ),
+        (
+            'affine_leading_dim',
+            affine,
+            dense(zeros(5, 3, 3), zeros(3, 3)),
+            (None, None),
+            'Expected LINEAR_AFFINE Conditioning bias leading dim 2',
+        ),
+        (
+            'projection_channel_shape',
+            affine_c3,
+            dense(zeros(5, 2, 4), zeros(2, 4)),
+            (None, None),
+            r'Expected Conditioning bias shape \(2, 3\), got \(2, 4\)',
+        ),
+        (
+            'materialized_kernel',
+            linear,
+            dense(zeros(5, 4), zeros(4)),
+            (zeros(6, 4), None),
+            r'Expected Conditioning kernel shape \(6, 4\), got \(5, 4\)',
+        ),
+        (
+            'materialized_bias',
+            linear,
+            dense(zeros(5, 4), zeros(4)),
+            (None, zeros(3)),
+            r'Expected Conditioning bias shape \(3,\), got \(4,\)',
+        ),
+    )
+    for name, jax_config, params, (kernel, bias), regex in cases:
+      with self.subTest(name):
+        mlx_layer = jax_to_mlx.convert_config(jax_config).make()
+        if kernel is not None:
+          mlx_layer.kernel = mx.array(kernel)
+        if bias is not None:
+          mlx_layer.bias = mx.array(bias)
+        with self.assertRaisesRegex(ValueError, regex):
+          jax_to_mlx.load_linen_params(mlx_layer, params, jax_config)
+
+  def test_conditioning_loads_with_batched_constants(self):
+    jax_config = jax_conditioning.Conditioning.Config(
+        'cond',
+        jax_conditioning.Conditioning.Projection.LINEAR,
+        jax_conditioning.Conditioning.Combination.ADD,
+    )
+    rng = np.random.default_rng(0)
+    kernel = rng.standard_normal((5, 4)).astype(np.float32)
+    bias = rng.standard_normal((4,)).astype(np.float32)
+    cond = rng.standard_normal((3, 5)).astype(np.float32)
+    x = rng.standard_normal((3, 2, 4)).astype(np.float32)
+    # The tensor constant broadcasts over time.
+    expected = x + (cond @ kernel + bias)[:, None, :]
+    cond_seq = mlx_types.Sequence(
+        mx.array(np.repeat(cond[:, None, :], 2, axis=1)),
+        mx.ones((3, 2), dtype=mx.bool_),
+    )
+    for cond_value in (mx.array(cond), cond_seq):
+      for input_spec in (None, mlx_types.ShapeDType((4,), mx.float32)):
+        with self.subTest(
+            sequence=isinstance(cond_value, mlx_types.Sequence),
+            input_spec=input_spec,
+        ):
+          constants = {'cond': cond_value}
+          mlx_layer = jax_to_mlx.convert_config(jax_config).make()
+          # Materialization uses a batch-1 dummy input, so it must slice the
+          # batch-3 constants.
+          jax_to_mlx.load_linen_params(
+              mlx_layer,
+              {'dense': {'kernel': kernel, 'bias': bias}},
+              jax_config,
+              input_spec=input_spec,
+              constants=constants,
+          )
+          np.testing.assert_array_equal(np.array(mlx_layer.kernel), kernel)
+          np.testing.assert_array_equal(np.array(mlx_layer.bias), bias)
+          y = mlx_layer.layer(
+              mlx_types.Sequence(mx.array(x), mx.ones((3, 2), dtype=mx.bool_)),
+              training=False,
+              constants=constants,
+          )
+          np.testing.assert_allclose(
+              np.array(y.values), expected, rtol=1e-5, atol=1e-5
+          )
+
 
 class CrossBackendEquivalenceTest(parameterized.TestCase):
   """Compares a JAX layer with its converted MLX layer and loaded params."""
@@ -3445,6 +3705,252 @@ class CrossBackendEquivalenceTest(parameterized.TestCase):
         np.allclose(
             np.array(unloaded_y.values), np.asarray(jax_y.values), atol=1e-2
         )
+    )
+
+  @parameterized.named_parameters(
+      (
+          'identity_add_nonstreaming',
+          jax_conditioning.Conditioning.Config(
+              'cond',
+              jax_conditioning.Conditioning.Projection.IDENTITY,
+              jax_conditioning.Conditioning.Combination.ADD,
+              streaming=False,
+          ),
+          (2, 6, 8),
+          (2, 6, 8),
+          False,
+          jnp.float32,
+          mx.float32,
+          1e-5,
+      ),
+      (
+          'linear_affine_scale_nonstreaming',
+          jax_conditioning.Conditioning.Config(
+              'cond',
+              jax_conditioning.Conditioning.Projection.LINEAR,
+              jax_conditioning.Conditioning.Combination.AFFINE_SCALE,
+              streaming=False,
+              bias_init=nn.initializers.normal(0.2),
+              affine_scale_offset=0.5,
+          ),
+          (2, 6, 4),
+          (2, 6, 6),
+          False,
+          jnp.float32,
+          mx.float32,
+          1e-5,
+      ),
+      (
+          'linear_add_streaming',
+          jax_conditioning.Conditioning.Config(
+              'cond',
+              jax_conditioning.Conditioning.Projection.LINEAR,
+              jax_conditioning.Conditioning.Combination.ADD,
+              streaming=True,
+              bias_init=nn.initializers.normal(0.2),
+          ),
+          (2, 6, 4),
+          (2, 6, 5),
+          False,
+          jnp.float32,
+          mx.float32,
+          1e-5,
+      ),
+      (
+          'linear_affine_rank4_input_streaming',
+          jax_conditioning.Conditioning.Config(
+              'cond',
+              jax_conditioning.Conditioning.Projection.LINEAR_AFFINE,
+              jax_conditioning.Conditioning.Combination.AFFINE,
+              streaming=True,
+              bias_init=nn.initializers.normal(0.2),
+          ),
+          (2, 6, 2, 4),
+          (2, 6, 5),
+          False,
+          jnp.float32,
+          mx.float32,
+          1e-5,
+      ),
+      (
+          'linear_proj_channel_shape_nonstreaming',
+          jax_conditioning.Conditioning.Config(
+              'cond',
+              jax_conditioning.Conditioning.Projection.LINEAR,
+              jax_conditioning.Conditioning.Combination.CONCAT_BEFORE,
+              projection_channel_shape=(2, 1),
+              streaming=False,
+              bias_init=nn.initializers.normal(0.2),
+          ),
+          (2, 6, 2, 3),
+          (2, 6, 4),
+          False,
+          jnp.float32,
+          mx.float32,
+          1e-5,
+      ),
+      (
+          'linear_affine_tensor_constant',
+          jax_conditioning.Conditioning.Config(
+              'cond',
+              jax_conditioning.Conditioning.Projection.LINEAR_AFFINE,
+              jax_conditioning.Conditioning.Combination.AFFINE,
+              bias_init=nn.initializers.normal(0.2),
+          ),
+          (2, 6, 4),
+          (2, 5),
+          True,
+          jnp.float32,
+          mx.float32,
+          1e-5,
+      ),
+      (
+          'linear_scalar_cond_channel',
+          jax_conditioning.Conditioning.Config(
+              'cond',
+              jax_conditioning.Conditioning.Projection.LINEAR,
+              jax_conditioning.Conditioning.Combination.MUL,
+              bias_init=nn.initializers.normal(0.2),
+          ),
+          (2, 6, 4),
+          (2, 6),
+          False,
+          jnp.float32,
+          mx.float32,
+          1e-5,
+      ),
+      (
+          'linear_bf16_in_f32_param',
+          jax_conditioning.Conditioning.Config(
+              'cond',
+              jax_conditioning.Conditioning.Projection.LINEAR_AFFINE,
+              jax_conditioning.Conditioning.Combination.AFFINE,
+              param_dtype=jnp.float32,
+              bias_init=nn.initializers.normal(0.2),
+          ),
+          (2, 6, 4),
+          (2, 6, 3),
+          False,
+          jnp.bfloat16,
+          mx.bfloat16,
+          2e-2,
+      ),
+  )
+  def test_conditioning_layer_and_step_equivalence(
+      self, jax_config, x_shape, c_shape, tensor_cond, jax_dtype, mlx_dtype, tol
+  ):
+    rng = np.random.default_rng(17)
+    x_vals = rng.standard_normal(x_shape).astype(np.float32)
+    c_vals = rng.standard_normal(c_shape).astype(np.float32)
+    x_mask = np.array(
+        [
+            [True, True, False, True, True, False],
+            [False, True, True, True, False, True],
+        ],
+        dtype=bool,
+    )
+    jax_x = jax_types.Sequence(
+        jnp.asarray(x_vals, dtype=jax_dtype),
+        jnp.asarray(x_mask),
+    )
+    mlx_x = mlx_types.Sequence(
+        mx.array(x_vals).astype(mlx_dtype),
+        mx.array(x_mask),
+    )
+    if tensor_cond:
+      jax_c: Any = jnp.asarray(c_vals, dtype=jax_dtype)
+      mlx_c: Any = mx.array(c_vals).astype(mlx_dtype)
+    else:
+      c_mask = np.array(
+          [
+              [True, False, True, True, True, False],
+              [True, True, False, True, True, True],
+          ],
+          dtype=bool,
+      )
+      jax_c = jax_types.Sequence(
+          jnp.asarray(c_vals, dtype=jax_dtype),
+          jnp.asarray(c_mask),
+      )
+      mlx_c = mlx_types.Sequence(
+          mx.array(c_vals).astype(mlx_dtype),
+          mx.array(c_mask),
+      )
+
+    jax_layer = jax_config.make()
+    variables = jax_layer.init(
+        jax.random.PRNGKey(0), jax_x, training=False, constants={'cond': jax_c}
+    )
+    jax_out: Any = jax_layer.apply(
+        variables, jax_x, training=False, constants={'cond': jax_c}
+    )
+    jax_y = jax_out.mask_invalid()
+
+    mlx_layer = jax_to_mlx.convert_config(jax_config).make()
+    jax_to_mlx.load_linen_params(
+        mlx_layer, variables.get('params', {}), jax_config
+    )
+    _assert_parameters_visible(mlx_layer, variables.get('params', {}))
+
+    mlx_constants = {'cond': mlx_c}
+    mlx_y = mlx_layer.layer(
+        mlx_x, training=False, constants=mlx_constants
+    ).mask_invalid()
+    mlx_y_step, _ = mlx_test_utils._step_by_step(  # pylint: disable=protected-access
+        mlx_layer,
+        mlx_x,
+        constants=mlx_constants,
+        stream_constants=jax_config.streaming and not tensor_cond,
+    )
+    mlx_y_step = mlx_y_step.mask_invalid()
+
+    np.testing.assert_array_equal(np.array(mlx_y.mask), np.asarray(jax_y.mask))
+    np.testing.assert_array_equal(
+        np.array(mlx_y_step.mask), np.asarray(jax_y.mask)
+    )
+    np.testing.assert_allclose(
+        np.array(mlx_y.values.astype(mx.float32)),
+        np.asarray(jax_y.values.astype(jnp.float32)),
+        rtol=tol,
+        atol=tol,
+    )
+    np.testing.assert_allclose(
+        np.array(mlx_y_step.values.astype(mx.float32)),
+        np.asarray(jax_y.values.astype(jnp.float32)),
+        rtol=tol,
+        atol=tol,
+    )
+
+  def test_conditioning_without_loading_differs(self):
+    jax_config = jax_conditioning.Conditioning.Config(
+        'cond',
+        jax_conditioning.Conditioning.Projection.LINEAR_AFFINE,
+        jax_conditioning.Conditioning.Combination.AFFINE,
+        bias_init=nn.initializers.normal(0.5),
+    )
+    values, mask = self._float_input(shape=(2, 5, 4))
+    c_vals, c_mask = self._float_input(shape=(2, 5, 3))
+    jax_x = _jax_sequence(values, mask)
+    jax_c = _jax_sequence(c_vals, c_mask)
+    jax_layer = jax_config.make()
+    variables = jax_layer.init(
+        jax.random.PRNGKey(0), jax_x, training=False, constants={'cond': jax_c}
+    )
+    jax_out: Any = jax_layer.apply(
+        variables, jax_x, training=False, constants={'cond': jax_c}
+    )
+    jax_y = jax_out.mask_invalid()
+
+    unloaded_mlx = jax_to_mlx.convert_config(jax_config).make()
+    mlx_y = unloaded_mlx.layer(
+        mlx_types.Sequence(mx.array(values), mx.array(mask)),
+        training=False,
+        constants={
+            'cond': mlx_types.Sequence(mx.array(c_vals), mx.array(c_mask))
+        },
+    ).mask_invalid()
+    self.assertFalse(
+        np.allclose(np.array(mlx_y.values), np.asarray(jax_y.values), atol=1e-2)
     )
 
 

@@ -19,7 +19,7 @@
 
 Each ported module registers its config converters (`register_config_converter`)
 and parameter loaders (`register_converter`) here. Covered modules:
-`convolution`, `dense`, `normalization`, `position`, `simple`.
+`conditioning`, `convolution`, `dense`, `normalization`, `position`, `simple`.
 
 Handles the structural differences between Linen (JAX/Flax) and MLX:
   - Flax `Partitioned` boxes -> unboxed NumPy arrays.
@@ -43,12 +43,14 @@ import jax.numpy as jnp
 import mlx.core as mx
 import mlx.nn as mlx_nn
 import numpy as np
+from sequence_layers.jax import conditioning as jax_conditioning
 from sequence_layers.jax import convolution as jax_convolution
 from sequence_layers.jax import dense as jax_dense
 from sequence_layers.jax import normalization as jax_normalization
 from sequence_layers.jax import position as jax_position
 from sequence_layers.jax import simple as jax_simple
 from sequence_layers.mlx import initializers as mlx_initializers
+from sequence_layers.mlx._src import conditioning as mlx_conditioning
 from sequence_layers.mlx._src import convolution as mlx_convolution
 from sequence_layers.mlx._src import dense as mlx_dense
 from sequence_layers.mlx._src import normalization as mlx_normalization
@@ -480,11 +482,27 @@ def _materialize(
     input_spec: Any,
     constants: mlx_types.Constants | None,
 ) -> None:
-  """Creates lazily-initialized parameters with a dummy call."""
+  """Creates lazily-initialized parameters with a dummy batch-1 call.
+
+  Args:
+    model: The MLX layer to materialize.
+    input_spec: The channel spec of the dummy input.
+    constants: Constants for the call. Sequences are sliced to batch 1 and
+      `block_size` timesteps, and other arrays to batch 1.
+  """
   spec = mlx_types.ShapeDType(
       tuple(input_spec.shape), to_mx_dtype(input_spec.dtype)
   )
   block_size = model.block_size
+  if constants is not None:
+    constants = dict(constants)
+    for k, v in constants.items():
+      if isinstance(v, mlx_types.Sequence):
+        constants[k] = mlx_types.Sequence(
+            v.values[:1, :block_size], v.mask[:1, :block_size]
+        )
+      elif isinstance(v, mx.array) and v.ndim >= 1:
+        constants[k] = v[:1]
   x = mlx_types.Sequence(
       mx.zeros((1, block_size) + spec.shape, dtype=spec.dtype),
       mx.ones((1, block_size), dtype=mx.bool_),
@@ -518,8 +536,9 @@ def load_linen_params(
     linen_params: A Linen param dict from model.init(...)['params'].
     config: The JAX config of the Linen model, or the MLX config of `mlx_model`.
     input_spec: Optional ShapeDType for the input. Defaults to scalar int32 (for
-      token models). Standalone convolution, dense, and normalization models
-      skip materialization, since their loaders assign parameters directly.
+      token models). Standalone convolution, dense, normalization, position, and
+      conditioning models skip materialization, since their loaders assign
+      parameters directly.
     batch_stats: Optional batch_stats dict from model.init(...)['batch_stats'].
     constants: Optional constants dict for layers that need a source sequence
       during materialization (e.g. cross-attention). Sequences and arrays are
@@ -544,6 +563,7 @@ def load_linen_params(
               mlx_normalization.GroupNormalization,
               mlx_position.AddTimingSignal,
               mlx_position.ApplyRotaryPositionalEncoding,
+              mlx_conditioning.Conditioning,
           ),
       ):
         # These loaders validate parameters against `config` and assign them
@@ -552,20 +572,7 @@ def load_linen_params(
       else:
         input_spec = mlx_types.ShapeDType((), mx.int32)
     if input_spec is not None:
-      init_constants = None
-      if constants is not None:
-        block_size = mlx_model.block_size
-        init_constants = {}
-        for k, v in constants.items():
-          if isinstance(v, mlx_types.Sequence):
-            init_constants[k] = mlx_types.Sequence(
-                v.values[:1, :block_size], v.mask[:1, :block_size]
-            )
-          elif isinstance(v, mx.array) and v.ndim >= 1:
-            init_constants[k] = v[:1]
-          else:
-            init_constants[k] = v
-      _materialize(mlx_model, input_spec, init_constants)
+      _materialize(mlx_model, input_spec, constants)
 
   params = _unbox_params(linen_params)
   bs = _unbox_params(batch_stats) if batch_stats is not None else None
@@ -1337,3 +1344,99 @@ def _register_position() -> None:
 
 
 _register_position()
+
+
+# ---------------------------------------------------------------------------
+# conditioning
+# ---------------------------------------------------------------------------
+
+
+def _load_conditioning(
+    mlx_layer: mlx_conditioning.Conditioning,
+    linen_params: Mapping[str, Any],
+    config: Any,
+    batch_stats: Any = None,
+) -> None:
+  """Loads Linen `Conditioning` `dense` `kernel` and `bias` into MLX."""
+  del batch_stats
+  if config.projection == mlx_conditioning.Conditioning.Projection.IDENTITY:
+    _validate_linen_keys(
+        linen_params, required=(), layer_name='IDENTITY Conditioning'
+    )
+    return
+
+  _validate_linen_keys(
+      linen_params, required=('dense',), layer_name='Conditioning'
+  )
+  dense_params = linen_params['dense']
+  _validate_linen_keys(
+      dense_params, required=('kernel', 'bias'), layer_name='Conditioning dense'
+  )
+
+  kernel = np.asarray(dense_params['kernel'])
+  bias = np.asarray(dense_params['bias'])
+  if 0 in kernel.shape or 0 in bias.shape:
+    raise ValueError(
+        'Expected nonempty Conditioning dense kernel/bias, got shapes'
+        f' {kernel.shape} and {bias.shape}.'
+    )
+  if (
+      bias.ndim < 1
+      or kernel.ndim < bias.ndim + 1
+      or kernel.shape[-bias.ndim :] != bias.shape
+  ):
+    raise ValueError(
+        'Incompatible Conditioning dense kernel/bias shapes:'
+        f' {kernel.shape} vs {bias.shape}.'
+    )
+  if (
+      config.projection
+      == mlx_conditioning.Conditioning.Projection.LINEAR_AFFINE
+      and bias.shape[0] != 2
+  ):
+    raise ValueError(
+        'Expected LINEAR_AFFINE Conditioning bias leading dim 2, got'
+        f' {bias.shape}.'
+    )
+  if config.projection_channel_shape is not None:
+    pcs = tuple(config.projection_channel_shape)
+    if (
+        config.projection
+        == mlx_conditioning.Conditioning.Projection.LINEAR_AFFINE
+    ):
+      expected_b = (2,) + pcs
+    else:
+      expected_b = pcs if pcs else (1,)
+    if bias.shape != expected_b:
+      raise ValueError(
+          f'Expected Conditioning bias shape {expected_b}, got {bias.shape}.'
+      )
+  if (
+      mlx_layer.kernel is not None
+      and tuple(mlx_layer.kernel.shape) != kernel.shape
+  ):
+    raise ValueError(
+        f'Expected Conditioning kernel shape {tuple(mlx_layer.kernel.shape)},'
+        f' got {kernel.shape}.'
+    )
+  if mlx_layer.bias is not None and tuple(mlx_layer.bias.shape) != bias.shape:
+    raise ValueError(
+        f'Expected Conditioning bias shape {tuple(mlx_layer.bias.shape)},'
+        f' got {bias.shape}.'
+    )
+  param_dtype = mlx_layer.config.param_dtype
+  mlx_layer.kernel = mx.array(kernel).astype(param_dtype)
+  mlx_layer.bias = mx.array(bias).astype(param_dtype)
+
+
+def _register_conditioning() -> None:
+  """Registers converters for `Conditioning`."""
+  register_config_converter(
+      jax_conditioning.Conditioning.Config,
+      _dataclass_converter(mlx_conditioning.Conditioning.Config),
+  )
+  register_converter(jax_conditioning.Conditioning.Config, _load_conditioning)
+  register_converter(mlx_conditioning.Conditioning.Config, _load_conditioning)
+
+
+_register_conditioning()

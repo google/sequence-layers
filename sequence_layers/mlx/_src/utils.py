@@ -14,9 +14,12 @@
 """Internal utilities shared across MLX sequence layer modules."""
 
 from collections.abc import Callable, Sequence as TypingSequence
+import functools
+import operator
 from typing import cast
 
 import mlx.core as mx
+from sequence_layers.mlx import typing
 from sequence_layers.mlx._src import types
 
 PaddingMode = types.PaddingMode
@@ -256,3 +259,90 @@ def einsum_project(
   if activation is not None:
     y = activation(y)
   return y
+
+
+def assert_is_compatible_with(
+    a: TypingSequence[int | None],
+    b: TypingSequence[int | None],
+) -> None:
+  """Raises `ValueError` unless `a` matches `b` in rank and non-1/None dims."""
+  a_t, b_t = tuple(a), tuple(b)
+  if len(a_t) != len(b_t):
+    raise ValueError(f'Shapes differ in rank: {a_t=} vs. {b_t=}')
+  for i, (d1, d2) in enumerate(zip(a_t, b_t, strict=True)):
+    if d2 is None or d2 == 1:
+      continue
+    if d1 != d2:
+      raise ValueError(f'Incompatible dimension {i} {a_t=} {b_t=}.')
+
+
+def combine_mask(
+    *masks: typing.Bool[typing.ArrayT, '#B #T'],
+) -> typing.Bool[typing.ArrayT, '#B #T']:
+  """Logical-ANDs sequence masks with broadcasting."""
+  result = masks[0]
+  for m in masks[1:]:
+    if m is not result:
+      result = mx.logical_and(result, m)
+  return result
+
+
+def _reshape_for_broadcast(
+    *seqs: types.Sequence,
+) -> tuple[types.Sequence, ...]:
+  """Right-aligns channel dimensions of sequences by inserting size-1 axes."""
+  max_dims = max(x.ndim for x in seqs)
+
+  def _maybe_reshape(values: mx.array) -> mx.array:
+    extra_dims = max_dims - values.ndim
+    if extra_dims == 0:
+      return values
+    batch_size, time = values.shape[:2]
+    shape = (batch_size, time) + (1,) * extra_dims + values.shape[2:]
+    return mx.reshape(values, shape)
+
+  return tuple(x.apply_values(_maybe_reshape) for x in seqs)
+
+
+def sequence_broadcast_add(*seqs: types.Sequence) -> types.Sequence:
+  """Broadcast-adds sequences with right-aligned channel dimensions."""
+  reshaped = _reshape_for_broadcast(*seqs)
+  values = functools.reduce(operator.add, (x.values for x in reshaped))
+  return types.Sequence(values, combine_mask(*(x.mask for x in reshaped)))
+
+
+def sequence_broadcast_product(*seqs: types.Sequence) -> types.Sequence:
+  """Broadcast-multiplies sequences with right-aligned channel dimensions."""
+  reshaped = _reshape_for_broadcast(*seqs)
+  values = functools.reduce(operator.mul, (x.values for x in reshaped))
+  return types.Sequence(values, combine_mask(*(x.mask for x in reshaped)))
+
+
+def sequence_broadcast_concat(*seqs: types.Sequence) -> types.Sequence:
+  """Broadcasts outer channel axes and concatenates on `axis=-1`."""
+  reshaped = _reshape_for_broadcast(*seqs)
+  channel_outer_bcast = tuple(
+      mx.broadcast_shapes(*(x.channel_shape[:-1] for x in reshaped))
+  )
+  batch_time = tuple(mx.broadcast_shapes(*(x.shape[:2] for x in reshaped)))
+
+  def _broadcast_outer(values: mx.array) -> mx.array:
+    if values.ndim == 2 and not channel_outer_bcast:
+      values = values[..., None]
+    shape = batch_time + channel_outer_bcast + values.shape[-1:]
+    return mx.broadcast_to(values, shape)
+
+  return types.Sequence(
+      mx.concatenate([_broadcast_outer(x.values) for x in reshaped], axis=-1),
+      combine_mask(*(x.mask for x in reshaped)),
+  )
+
+
+def sequence_broadcast_affine(
+    x: types.Sequence, scale: types.Sequence, shift: types.Sequence
+) -> types.Sequence:
+  """Computes `x * scale + shift` with right-aligned channel broadcasting."""
+  x_s, scale_s, shift_s = _reshape_for_broadcast(x, scale, shift)
+  values = x_s.values * scale_s.values + shift_s.values
+  mask = combine_mask(x.mask, scale.mask, shift.mask)
+  return types.Sequence(values, mask)

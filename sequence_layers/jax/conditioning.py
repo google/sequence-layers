@@ -15,8 +15,7 @@
 
 import abc
 import dataclasses
-import enum
-import typing
+from typing import cast, override
 
 import flax.linen as nn
 import jax
@@ -25,6 +24,7 @@ from sequence_layers.jax import dense
 from sequence_layers.jax import simple
 from sequence_layers.jax import utils
 from sequence_layers.jax._src import types
+from sequence_layers.specs._src import conditioning as spec
 
 __all__ = (
     # go/keep-sorted start
@@ -67,47 +67,17 @@ def _get_conditioning(
         f' dimension, got scalar {conditioning=}.'
     )
 
-  return typing.cast(jax.Array | types.Sequence, conditioning)
+  return cast(jax.Array | types.Sequence, conditioning)
 
 
 class BaseConditioning(types.SequenceLayer, metaclass=abc.ABCMeta):
   """Base class for conditioning types."""
 
-  @enum.unique
-  class Projection(enum.Enum):
-    """The type of projection to perform."""
-
-    # No projection.
-    IDENTITY = 1
-    # Dense projection from every element of c at a given time step, to a tensor
-    # of the same shape as x at given time step (c.channel_shape.num_elements()
-    # to x.channel_shape.num_elements()).
-    LINEAR = 2
-    # Dense projection from every element of c at a given time step, to a tensor
-    # of shape [2, x.shape...] at given time step (
-    # c.channel_shape.num_elements() to 2 * x.channel_shape.num_elements()).
-    LINEAR_AFFINE = 3
-
-  @enum.unique
-  class Combination(enum.Enum):
-    """The type of combination to perform."""
-
-    # Broadcast-add conditioning.
-    ADD = 1
-    # Broadcast-concat conditioning.
-    CONCAT = 2
-    # Affine conditioning. Requires LINEAR_AFFINE projection.
-    AFFINE = 3
-    # Affine shift conditioning. Requires LINEAR projection.
-    AFFINE_SHIFT = 4
-    # Affine scale conditioning. Requires LINEAR projection.
-    AFFINE_SCALE = 5
-    # Broadcast-multiply conditioning. Requires LINEAR or IDENTITY projection.
-    MUL = 6
-    # Broadcast-concat conditioning via prepending.
-    CONCAT_BEFORE = 7
+  Projection = spec.Conditioning.Projection  # pylint: disable=invalid-name
+  Combination = spec.Conditioning.Combination  # pylint: disable=invalid-name
 
   @property
+  @override
   def receptive_field_per_step(self) -> dict[int, types.ReceptiveField]:
     return {0: (0, 0)}
 
@@ -215,6 +185,7 @@ class BaseConditioning(types.SequenceLayer, metaclass=abc.ABCMeta):
     ):
       raise ValueError('LINEAR_AFFINE projection requires AFFINE combination.')
 
+  @override
   @nn.nowrap
   def get_output_dtype(
       self,
@@ -273,6 +244,7 @@ class BaseConditioning(types.SequenceLayer, metaclass=abc.ABCMeta):
       )
     return jnp.result_type(input_dtype, projected_dtype)
 
+  @override
   def get_output_shape(
       self,
       input_shape: types.ShapeLike,
@@ -403,7 +375,10 @@ def _tensor_to_fake_sequence(t: jax.Array) -> types.MaskedSequence:
   )
 
 
-class Conditioning(BaseConditioning):
+class Conditioning(
+    BaseConditioning,
+    spec.Conditioning[types.Sequence, types.ChannelSpec],
+):
   """Conditions the sequence x on a conditioning sequence c.
 
   Conditioning is done in a time-synchronized way, where each time step of x is
@@ -432,7 +407,7 @@ class Conditioning(BaseConditioning):
   """
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.Conditioning.Config):
     """Config for Conditioning."""
 
     # The name of the conditioning sequence or array in the constants
@@ -447,7 +422,7 @@ class Conditioning(BaseConditioning):
     # If projection is LINEAR or LINEAR_AFFINE, the channel shape to project the
     # conditioning to. If unspecified, projects to the input sequence's channel
     # shape.
-    projection_channel_shape: types.Shape | None = None
+    projection_channel_shape: types.ShapeLike | None = None
     # If true, the conditioning sequence is expected to be streamed at the same
     # block_size as the input sequence.
     streaming: bool = False
@@ -472,6 +447,7 @@ class Conditioning(BaseConditioning):
     # An optional name for the layer.
     name: str | None = None
 
+    @override
     def make(self) -> 'Conditioning':
       return Conditioning(self, name=self.name)
 
@@ -481,6 +457,7 @@ class Conditioning(BaseConditioning):
   def _conditioning_name(self) -> str:
     return self.config.conditioning_name
 
+  @override
   def _get_conditioning_channel_shape(
       self,
       constants: types.Constants | None,
@@ -492,45 +469,57 @@ class Conditioning(BaseConditioning):
       return conditioning.shape[1:]
 
   @property
+  @override
   def _projection(self) -> BaseConditioning.Projection:
     return self.config.projection
 
   @property
+  @override
   def _projection_channel_shape(self) -> types.Shape | None:
-    return self.config.projection_channel_shape
+    pcs = self.config.projection_channel_shape
+    return None if pcs is None else tuple(pcs)
 
   @property
+  @override
   def _combination(self) -> BaseConditioning.Combination:
     return self.config.combination
 
   @property
+  @override
   def _compute_dtype(self) -> types.DType | None:
     return self.config.compute_dtype
 
   @property
+  @override
   def _param_dtype(self) -> types.DType:
     return self.config.param_dtype
 
   @property
+  @override
   def affine_scale_offset(self) -> complex:
     return self.config.affine_scale_offset
 
   @property
+  @override
   def _kernel_init(self) -> nn.initializers.Initializer:
     return self.config.kernel_init
 
   @property
+  @override
   def _kernel_sharding(self) -> types.Sharding | None:
     return self.config.kernel_sharding
 
   @property
+  @override
   def _bias_init(self) -> nn.initializers.Initializer:
     return self.config.bias_init
 
   @property
+  @override
   def _bias_sharding(self) -> types.Sharding | None:
     return self.config.bias_sharding
 
+  @override
   def _get_conditioning_dtype(
       self,
       input_dtype: types.DType,
@@ -540,6 +529,7 @@ class Conditioning(BaseConditioning):
       return input_dtype
     return _get_conditioning(self, self._conditioning_name, constants).dtype
 
+  @override
   def get_initial_state(
       self,
       batch_size: int,
@@ -554,6 +544,7 @@ class Conditioning(BaseConditioning):
     else:
       return ()
 
+  @override
   @types.check_layer
   def layer(
       self,
@@ -577,6 +568,7 @@ class Conditioning(BaseConditioning):
       ) from e
     return self._project_and_combine(x, conditioning, training)
 
+  @override
   @types.check_step
   def step(
       self,
