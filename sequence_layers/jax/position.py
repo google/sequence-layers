@@ -23,6 +23,7 @@ import numpy as np
 from sequence_layers.jax import combinators
 from sequence_layers.jax import utils
 from sequence_layers.jax._src import types
+from sequence_layers.specs._src import position as spec
 
 __all__ = (
     # go/keep-sorted start
@@ -37,12 +38,15 @@ __all__ = (
 
 
 class AddTimingSignal(
-    types.PreservesType, types.PreservesShape, types.SequenceLayer
+    types.PreservesType,
+    types.PreservesShape,
+    types.SequenceLayer,
+    spec.AddTimingSignal[types.Sequence, types.ChannelSpec],
 ):
   """Adds sinusoids at varying frequencies to the input channels dimension."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.AddTimingSignal.Config):
     """Config for AddTimingSignal."""
 
     min_timescale: float = 1.0
@@ -60,11 +64,13 @@ class AddTimingSignal(
     # An optional name for the layer.
     name: str | None = None
 
+    @override
     def make(self) -> 'AddTimingSignal':
       return AddTimingSignal(self, name=self.name)
 
   config: Config
 
+  @override
   def setup(self) -> None:
     if self.config.trainable_scale:
       self.scale = self.param(
@@ -91,6 +97,7 @@ class AddTimingSignal(
     self._check_dtype(input_spec.dtype)
     utils.match_shape_along_axes(input_spec.shape, axes=self.config.axes)
 
+  @override
   @nn.nowrap
   def get_output_shape(
       self,
@@ -103,6 +110,7 @@ class AddTimingSignal(
     utils.match_shape_along_axes(input_shape, axes=self.config.axes)
     return input_shape
 
+  @override
   @nn.nowrap
   def get_output_dtype(
       self,
@@ -115,12 +123,14 @@ class AddTimingSignal(
     return input_dtype
 
   @property
+  @override
   def receptive_field_per_step(self) -> dict[int, types.ReceptiveField]:
     if self.config.only_advance_position_for_valid_timesteps:
       return {0: (-np.inf, 0)}
     else:
       return {0: (0, 0)}
 
+  @override
   def get_initial_state(
       self,
       batch_size: int,
@@ -138,6 +148,7 @@ class AddTimingSignal(
         batch_size, only_advance_for_valid=only_advance_for_valid
     )
 
+  @override
   @types.check_step
   def step(
       self,
@@ -170,6 +181,7 @@ class AddTimingSignal(
     x = x.apply_values(lambda v: v + timing_signal.astype(v.dtype))
     return x, state
 
+  @override
   @types.check_layer
   def layer(
       self,
@@ -382,7 +394,10 @@ class ConcatTimingSignal(types.PreservesType, types.SequenceLayer):
 
 
 class ApplyRotaryPositionalEncoding(
-    types.PreservesType, types.PreservesShape, types.SequenceLayer
+    types.PreservesType,
+    types.PreservesShape,
+    types.SequenceLayer,
+    spec.ApplyRotaryPositionalEncoding[types.Sequence, types.ChannelSpec],
 ):
   """Applies Rotary Positional Encodings (RoPE) to the sequence.
 
@@ -391,7 +406,10 @@ class ApplyRotaryPositionalEncoding(
   """
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(
+      types.SequenceLayerConfig,
+      spec.ApplyRotaryPositionalEncoding.Config,
+  ):
     """Config for ApplyRotaryPositionalEncoding."""
 
     max_wavelength: float
@@ -418,6 +436,7 @@ class ApplyRotaryPositionalEncoding(
     # An optional name for the layer.
     name: str | None = None
 
+    @override
     def __post_init__(self):
       super().__post_init__()
       if self.only_advance_position_for_valid_timesteps and self.positions_name:
@@ -426,11 +445,13 @@ class ApplyRotaryPositionalEncoding(
             f' {self.positions_name=}.'
         )
 
+    @override
     def make(self) -> 'ApplyRotaryPositionalEncoding':
       return ApplyRotaryPositionalEncoding(self, name=self.name)
 
   config: Config
 
+  @override
   def setup(self) -> None:
     if (
         self.config.only_advance_position_for_valid_timesteps
@@ -442,6 +463,7 @@ class ApplyRotaryPositionalEncoding(
       )
 
   @property
+  @override
   def receptive_field_per_step(self) -> dict[int, types.ReceptiveField]:
     if self.config.only_advance_position_for_valid_timesteps:
       return {0: (-np.inf, 0)}
@@ -481,6 +503,7 @@ class ApplyRotaryPositionalEncoding(
     self._check_dtype(input_spec.dtype)
     self._check_shape(input_spec.shape)
 
+  @override
   @nn.nowrap
   def get_output_shape(
       self,
@@ -493,6 +516,7 @@ class ApplyRotaryPositionalEncoding(
     self._check_shape(channel_shape)
     return channel_shape
 
+  @override
   @nn.nowrap
   def get_output_dtype(
       self,
@@ -504,6 +528,7 @@ class ApplyRotaryPositionalEncoding(
     self._check_dtype(input_dtype)
     return input_dtype
 
+  @override
   def get_initial_state(
       self,
       batch_size: int,
@@ -572,6 +597,7 @@ class ApplyRotaryPositionalEncoding(
 
     return apply_position_embeddings(positions)
 
+  @override
   @types.check_step
   def step(
       self,
@@ -600,6 +626,7 @@ class ApplyRotaryPositionalEncoding(
     y = x.apply_values(self._apply_rope, positions)
     return y, state
 
+  @override
   @types.check_layer
   def layer(
       self,

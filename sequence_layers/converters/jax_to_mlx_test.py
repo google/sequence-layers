@@ -34,6 +34,7 @@ from sequence_layers.converters import jax_to_mlx
 from sequence_layers.jax import convolution as jax_convolution
 from sequence_layers.jax import dense as jax_dense
 from sequence_layers.jax import normalization as jax_normalization
+from sequence_layers.jax import position as jax_position
 from sequence_layers.jax import simple as jax_simple
 from sequence_layers.jax._src import types as jax_types
 from sequence_layers.mlx import initializers as mlx_initializers
@@ -41,6 +42,7 @@ from sequence_layers.mlx import test_utils as mlx_test_utils
 from sequence_layers.mlx._src import convolution as mlx_convolution
 from sequence_layers.mlx._src import dense as mlx_dense
 from sequence_layers.mlx._src import normalization as mlx_normalization
+from sequence_layers.mlx._src import position as mlx_position
 from sequence_layers.mlx._src import simple as mlx_simple
 from sequence_layers.mlx._src import types as mlx_types
 
@@ -632,11 +634,60 @@ _NORM_CONVERSION_CASES = {
     ),
 }
 
+_POSITION_CONVERSION_CASES = {
+    'AddTimingSignal': (
+        jax_position.AddTimingSignal.Config(
+            min_timescale=2.0,
+            max_timescale=5000.0,
+            trainable_scale=True,
+            axes=(0, 2),
+            sharding=('model',),
+            param_dtype=jnp.bfloat16,
+            only_advance_position_for_valid_timesteps=False,
+            name='ats',
+        ),
+        mlx_position.AddTimingSignal.Config(
+            min_timescale=2.0,
+            max_timescale=5000.0,
+            trainable_scale=True,
+            axes=(0, 2),
+            param_dtype=mx.bfloat16,
+            only_advance_position_for_valid_timesteps=False,
+            name='ats',
+        ),
+    ),
+    'ApplyRotaryPositionalEncoding': (
+        jax_position.ApplyRotaryPositionalEncoding.Config(
+            max_wavelength=20000.0,
+            axis=-2,
+            only_advance_position_for_valid_timesteps=False,
+            positions_in_at_least_fp32=False,
+            positions_name='pos',
+            position_offset=2.5,
+            position_scale=4.0,
+            interleaved=True,
+            name='rope',
+        ),
+        mlx_position.ApplyRotaryPositionalEncoding.Config(
+            max_wavelength=20000.0,
+            axis=-2,
+            only_advance_position_for_valid_timesteps=False,
+            positions_in_at_least_fp32=False,
+            positions_name='pos',
+            position_offset=2.5,
+            position_scale=4.0,
+            interleaved=True,
+            name='rope',
+        ),
+    ),
+}
+
 _CONVERSION_CASES = (
     _SIMPLE_CONVERSION_CASES
     | _CONV_CONVERSION_CASES
     | _DENSE_CONVERSION_CASES
     | _NORM_CONVERSION_CASES
+    | _POSITION_CONVERSION_CASES
 )
 
 
@@ -650,6 +701,9 @@ class ConvertConfigTest(parameterized.TestCase):
 
   def test_cases_cover_every_normalization_layer(self):
     self.assertSameElements(_NORM_CONVERSION_CASES, mlx_normalization.__all__)
+
+  def test_cases_cover_every_position_layer(self):
+    self.assertSameElements(_POSITION_CONVERSION_CASES, mlx_position.__all__)
 
   @parameterized.named_parameters(
       (name, jax_config, expected)
@@ -2105,6 +2159,92 @@ class LoadLinenParamsTest(parameterized.TestCase):
               skip_materialization=True,
           )
 
+  def test_add_timing_signal_loads_scale_and_validates(self):
+    jax_config = jax_position.AddTimingSignal.Config(
+        trainable_scale=True, param_dtype=jnp.bfloat16
+    )
+    for config in (jax_config, jax_to_mlx.convert_config(jax_config)):
+      mlx_layer = jax_to_mlx.convert_config(config).make()
+      jax_to_mlx.load_linen_params(
+          mlx_layer, {'scale': np.array(0.5, dtype=np.float32)}, config
+      )
+      assert mlx_layer.scale is not None
+      self.assertEqual(mlx_layer.scale.shape, ())
+      self.assertEqual(mlx_layer.scale.dtype, mx.bfloat16)
+      np.testing.assert_allclose(
+          np.array(mlx_layer.scale.astype(mx.float32)),
+          np.array(0.5, dtype=np.float32),
+      )
+
+    with self.assertRaisesRegex(
+        ValueError, r"Missing AddTimingSignal parameters \['scale'\]"
+    ):
+      mlx_layer = jax_to_mlx.convert_config(jax_config).make()
+      jax_to_mlx.load_linen_params(mlx_layer, {}, jax_config)
+
+    fixed_config = jax_position.AddTimingSignal.Config(trainable_scale=False)
+    with self.assertRaisesRegex(
+        ValueError, r"Unexpected AddTimingSignal parameters \['scale'\]"
+    ):
+      mlx_fixed = jax_to_mlx.convert_config(fixed_config).make()
+      jax_to_mlx.load_linen_params(
+          mlx_fixed, {'scale': np.array(1.0, dtype=np.float32)}, fixed_config
+      )
+
+  def test_position_load_errors(self):
+    scale = np.array(1.0, dtype=np.float32)
+    trainable = jax_position.AddTimingSignal.Config(trainable_scale=True)
+    fixed = jax_position.AddTimingSignal.Config(trainable_scale=False)
+    rope = jax_position.ApplyRotaryPositionalEncoding.Config(
+        max_wavelength=10000.0
+    )
+    cases = (
+        (
+            trainable,
+            {'scale': np.ones((1,), np.float32)},
+            r"'scale' of shape \(\), got \(1,\)",
+        ),
+        (
+            trainable,
+            {'scale': scale, 'bias': scale},
+            r"Unexpected AddTimingSignal parameters \['bias'\]",
+        ),
+        (
+            fixed,
+            {'bias': scale},
+            r"Unexpected AddTimingSignal parameters \['bias'\]",
+        ),
+        (
+            rope,
+            {'scale': scale},
+            r"Unexpected ApplyRotaryPositionalEncoding parameters \['scale'\]",
+        ),
+        (
+            trainable,
+            [scale],
+            'Expected AddTimingSignal parameters to be a Mapping, got list',
+        ),
+        (
+            fixed,
+            [scale],
+            'Expected AddTimingSignal parameters to be a Mapping, got list',
+        ),
+        (
+            rope,
+            [scale],
+            (
+                'Expected ApplyRotaryPositionalEncoding parameters to be a'
+                ' Mapping, got list'
+            ),
+        ),
+    )
+    for jax_config, params, regex in cases:
+      with self.subTest(regex):
+        with self.assertRaisesRegex(ValueError, regex):
+          jax_to_mlx.load_linen_params(
+              jax_to_mlx.convert_config(jax_config).make(), params, jax_config
+          )
+
 
 class CrossBackendEquivalenceTest(parameterized.TestCase):
   """Compares a JAX layer with its converted MLX layer and loaded params."""
@@ -3213,6 +3353,98 @@ class CrossBackendEquivalenceTest(parameterized.TestCase):
     values, mask = self._float_input(shape=(2, 5, 4))
     self._assert_equivalent(
         jax_config, values, mask, train_batch_stats=True, rtol=1e-5, atol=1e-5
+    )
+
+  @parameterized.named_parameters(
+      (
+          'ats_axes_trainable_phys',
+          jax_position.AddTimingSignal.Config(
+              min_timescale=2.0,
+              max_timescale=500.0,
+              trainable_scale=True,
+              axes=(1,),
+              only_advance_position_for_valid_timesteps=False,
+          ),
+          (2, 6, 3, 5),
+      ),
+      (
+          'rope_interleaved_last_axis',
+          jax_position.ApplyRotaryPositionalEncoding.Config(
+              max_wavelength=10000.0,
+              interleaved=True,
+              only_advance_position_for_valid_timesteps=False,
+          ),
+          (2, 6, 3, 4),
+      ),
+      (
+          'rope_inner_axis_offset_scale',
+          jax_position.ApplyRotaryPositionalEncoding.Config(
+              max_wavelength=10000.0,
+              axis=-2,
+              interleaved=True,
+              position_offset=2.5,
+              position_scale=0.5,
+              only_advance_position_for_valid_timesteps=True,
+          ),
+          (2, 6, 4, 3),
+      ),
+      (
+          'rope_int_offset_scale_fast_path',
+          jax_position.ApplyRotaryPositionalEncoding.Config(
+              max_wavelength=10000.0,
+              axis=-1,
+              position_offset=-3.0,
+              position_scale=4.0,
+              only_advance_position_for_valid_timesteps=False,
+          ),
+          (2, 6, 3, 4),
+      ),
+  )
+  def test_positions(self, jax_config, shape):
+    values = np.random.default_rng(5).normal(size=shape).astype(np.float32)
+    mask = np.array(
+        [
+            [False, True, True, False, True, False],
+            [True, False, True, True, False, True],
+        ],
+        dtype=bool,
+    )
+    self._assert_equivalent(
+        jax_config, values, mask, check_step=True, rtol=1e-5, atol=1e-5
+    )
+
+  def test_add_timing_signal_custom_scale_and_negative_control(self):
+    jax_config = jax_position.AddTimingSignal.Config(trainable_scale=True)
+    values = np.random.default_rng(9).normal(size=(2, 5, 4)).astype(np.float32)
+    mask = np.array(
+        [[False, True, True, False, True], [True, True, False, True, False]],
+        dtype=bool,
+    )
+    jax_x = _jax_sequence(values, mask)
+    jax_layer = jax_config.make()
+    variables = jax_layer.init(jax.random.PRNGKey(0), jax_x, training=False)
+    trained_vars = {
+        **variables,
+        'params': {'scale': jnp.array(0.25, dtype=jnp.float32)},
+    }
+    jax_y = _jax_apply(jax_layer, trained_vars, jax_x).mask_invalid()
+
+    mlx_layer = jax_to_mlx.convert_config(jax_config).make()
+    jax_to_mlx.load_linen_params(mlx_layer, trained_vars['params'], jax_config)
+    _assert_parameters_visible(mlx_layer, trained_vars['params'])
+    mlx_x = mlx_types.Sequence(mx.array(values), mx.array(mask))
+    mlx_y = mlx_layer.layer(mlx_x, training=False).mask_invalid()
+    np.testing.assert_allclose(
+        np.array(mlx_y.values), np.asarray(jax_y.values), rtol=1e-5, atol=1e-5
+    )
+
+    # Negative control: skipping parameter loading keeps scale == 1.0.
+    unloaded_mlx = jax_to_mlx.convert_config(jax_config).make()
+    unloaded_y = unloaded_mlx.layer(mlx_x, training=False).mask_invalid()
+    self.assertFalse(
+        np.allclose(
+            np.array(unloaded_y.values), np.asarray(jax_y.values), atol=1e-2
+        )
     )
 
 

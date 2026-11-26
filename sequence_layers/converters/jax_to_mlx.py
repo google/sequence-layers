@@ -19,7 +19,7 @@
 
 Each ported module registers its config converters (`register_config_converter`)
 and parameter loaders (`register_converter`) here. Covered modules:
-`convolution`, `dense`, `normalization`, `simple`.
+`convolution`, `dense`, `normalization`, `position`, `simple`.
 
 Handles the structural differences between Linen (JAX/Flax) and MLX:
   - Flax `Partitioned` boxes -> unboxed NumPy arrays.
@@ -46,11 +46,13 @@ import numpy as np
 from sequence_layers.jax import convolution as jax_convolution
 from sequence_layers.jax import dense as jax_dense
 from sequence_layers.jax import normalization as jax_normalization
+from sequence_layers.jax import position as jax_position
 from sequence_layers.jax import simple as jax_simple
 from sequence_layers.mlx import initializers as mlx_initializers
 from sequence_layers.mlx._src import convolution as mlx_convolution
 from sequence_layers.mlx._src import dense as mlx_dense
 from sequence_layers.mlx._src import normalization as mlx_normalization
+from sequence_layers.mlx._src import position as mlx_position
 from sequence_layers.mlx._src import simple as mlx_simple
 from sequence_layers.mlx._src import types as mlx_types
 from sequence_layers.mlx._src import utils as mlx_utils
@@ -540,10 +542,12 @@ def load_linen_params(
               mlx_normalization.RMSNormalization,
               mlx_normalization.BatchNormalization,
               mlx_normalization.GroupNormalization,
+              mlx_position.AddTimingSignal,
+              mlx_position.ApplyRotaryPositionalEncoding,
           ),
       ):
         # These loaders validate parameters against `config` and assign them
-        # directly.
+        # directly, or allocate any parameters in `__init__`.
         input_spec = None
       else:
         input_spec = mlx_types.ShapeDType((), mx.int32)
@@ -1222,3 +1226,114 @@ def _register_normalization() -> None:
 
 
 _register_normalization()
+
+
+# ---------------------------------------------------------------------------
+# position
+# ---------------------------------------------------------------------------
+
+
+def _validate_linen_keys(
+    linen_params: Any,
+    required: Collection[str],
+    optional: Collection[str] = (),
+    *,
+    layer_name: str,
+) -> None:
+  """Checks that `linen_params` is a mapping with exactly the expected keys.
+
+  Args:
+    linen_params: The Linen parameters passed to a loader.
+    required: Keys that `linen_params` must contain.
+    optional: Keys that `linen_params` may contain.
+    layer_name: The layer name used in error messages.
+
+  Raises:
+    ValueError: If `linen_params` is not a `Mapping`, contains a key outside
+      `required` and `optional`, or lacks a key in `required`.
+  """
+  if not isinstance(linen_params, Mapping):
+    raise ValueError(
+        f'Expected {layer_name} parameters to be a Mapping, got'
+        f' {type(linen_params).__name__}.'
+    )
+  allowed_keys = set(required) | set(optional)
+  unexpected_keys = set(linen_params) - allowed_keys
+  if unexpected_keys:
+    raise ValueError(
+        f'Unexpected {layer_name} parameters {sorted(unexpected_keys)};'
+        f' expected {sorted(allowed_keys)}.'
+    )
+  missing_keys = set(required) - set(linen_params)
+  if missing_keys:
+    raise ValueError(
+        f'Missing {layer_name} parameters {sorted(missing_keys)}; got'
+        f' {sorted(linen_params)}.'
+    )
+
+
+def _load_add_timing_signal(
+    mlx_layer: mlx_position.AddTimingSignal,
+    linen_params: Mapping[str, Any],
+    config: Any,
+    batch_stats: Any = None,
+) -> None:
+  """Loads Linen `AddTimingSignal` scalar `scale` into MLX."""
+  del batch_stats
+  _validate_linen_keys(
+      linen_params,
+      required=('scale',) if config.trainable_scale else (),
+      layer_name='AddTimingSignal',
+  )
+  if not config.trainable_scale:
+    return
+  scale = np.asarray(linen_params['scale'])
+  if scale.shape:
+    raise ValueError(
+        "Expected scalar AddTimingSignal parameter 'scale' of shape (),"
+        f' got {scale.shape}.'
+    )
+  mlx_layer.scale = mx.array(scale).astype(mlx_layer.config.param_dtype)
+
+
+def _load_apply_rotary_positional_encoding(
+    mlx_layer: mlx_position.ApplyRotaryPositionalEncoding,
+    linen_params: Mapping[str, Any],
+    config: Any,
+    batch_stats: Any = None,
+) -> None:
+  """Checks that Linen `ApplyRotaryPositionalEncoding` has no parameters."""
+  del mlx_layer, config, batch_stats
+  _validate_linen_keys(
+      linen_params, required=(), layer_name='ApplyRotaryPositionalEncoding'
+  )
+
+
+def _register_position() -> None:
+  """Registers converters for `AddTimingSignal` and RoPE."""
+  register_config_converter(
+      jax_position.AddTimingSignal.Config,
+      _dataclass_converter(mlx_position.AddTimingSignal.Config),
+  )
+  register_converter(
+      jax_position.AddTimingSignal.Config, _load_add_timing_signal
+  )
+  register_converter(
+      mlx_position.AddTimingSignal.Config, _load_add_timing_signal
+  )
+
+  register_config_converter(
+      jax_position.ApplyRotaryPositionalEncoding.Config,
+      _dataclass_converter(mlx_position.ApplyRotaryPositionalEncoding.Config),
+  )
+  register_converter(
+      jax_position.ApplyRotaryPositionalEncoding.Config,
+      _load_apply_rotary_positional_encoding,
+  )
+  register_converter(
+      mlx_position.ApplyRotaryPositionalEncoding.Config,
+      _load_apply_rotary_positional_encoding,
+  )
+
+
+_register_position()
