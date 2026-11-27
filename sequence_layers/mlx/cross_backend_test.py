@@ -193,58 +193,6 @@ def _compare_with_constants(
 # ---------------------------------------------------------------------------
 
 
-@unittest.skip('Unconformed module: Pooling')
-class PoolingCrossBackendTest(parameterized.TestCase):
-  """Pooling layers: JAX vs MLX."""
-
-  @parameterized.named_parameters(
-      (
-          'max_pool_2_valid',
-          sl.MaxPooling1D.Config(pool_size=2, padding='valid'),
-          (8,),
-      ),
-      (
-          'max_pool_3_causal',
-          sl.MaxPooling1D.Config(pool_size=3, padding='causal'),
-          (8,),
-      ),
-      (
-          'min_pool_2_valid',
-          sl.MinPooling1D.Config(pool_size=2, padding='valid'),
-          (8,),
-      ),
-      (
-          'min_pool_3_causal',
-          sl.MinPooling1D.Config(pool_size=3, padding='causal'),
-          (8,),
-      ),
-      (
-          'avg_pool_2_valid',
-          sl.AveragePooling1D.Config(pool_size=2, padding='valid'),
-          (8,),
-      ),
-      (
-          'avg_pool_3_causal',
-          sl.AveragePooling1D.Config(pool_size=3, padding='causal'),
-          (8,),
-      ),
-      (
-          'max_pool_stride2',
-          sl.MaxPooling1D.Config(pool_size=2, strides=2, padding='valid'),
-          (8,),
-      ),
-      (
-          'avg_pool_masked',
-          sl.AveragePooling1D.Config(
-              pool_size=2, padding='valid', masked_average=True
-          ),
-          (8,),
-      ),
-  )
-  def test_pooling(self, config, input_shape):
-    _compare_stateless_float(self, config, input_shape)
-
-
 @unittest.skip('Unconformed module: Attention')
 class SelfAttentionCrossBackendTest(parameterized.TestCase):
   """Self-attention: JAX vs MLX."""
@@ -894,23 +842,6 @@ class StepModeStreamingAttentionTest(parameterized.TestCase):
     )
 
 
-@unittest.skip('Unconformed module: Pooling')
-class StepModePoolingTest(parameterized.TestCase):
-  """Step-mode cross-backend: pooling layers."""
-
-  def test_max_pool_causal(self):
-    config = sl.MaxPooling1D.Config(pool_size=3, padding='causal')
-    _compare_step_mode(self, config, (8,))
-
-  def test_min_pool_causal(self):
-    config = sl.MinPooling1D.Config(pool_size=3, padding='causal')
-    _compare_step_mode(self, config, (8,))
-
-  def test_avg_pool_causal(self):
-    config = sl.AveragePooling1D.Config(pool_size=3, padding='causal')
-    _compare_step_mode(self, config, (8,))
-
-
 @unittest.skip('Unconformed module: Attention')
 class StepModeGQATest(parameterized.TestCase):
   """Step-mode cross-backend: grouped query attention."""
@@ -1040,19 +971,6 @@ class MaskedInputSelfAttentionTest(parameterized.TestCase):
         max_future_horizon=0,
     )
     _compare_parametric_float_masked(self, config, (8,), atol=1e-4, rtol=1e-4)
-
-
-@unittest.skip('Unconformed module: Pooling')
-class MaskedInputPoolingTest(parameterized.TestCase):
-  """Cross-backend with partially-masked inputs: pooling."""
-
-  def test_max_pool_masked(self):
-    config = sl.MaxPooling1D.Config(pool_size=2, padding='causal')
-    _compare_parametric_float_masked(self, config, (8,))
-
-  def test_avg_pool_masked(self):
-    config = sl.AveragePooling1D.Config(pool_size=2, padding='causal')
-    _compare_parametric_float_masked(self, config, (8,))
 
 
 # ---------------------------------------------------------------------------

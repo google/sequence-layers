@@ -38,6 +38,7 @@ from sequence_layers.jax import convolution as jax_convolution
 from sequence_layers.jax import dense as jax_dense
 from sequence_layers.jax import dsp as jax_dsp
 from sequence_layers.jax import normalization as jax_normalization
+from sequence_layers.jax import pooling as jax_pooling
 from sequence_layers.jax import position as jax_position
 from sequence_layers.jax import signal as jax_signal
 from sequence_layers.jax import simple as jax_simple
@@ -52,6 +53,7 @@ from sequence_layers.mlx._src import convolution as mlx_convolution
 from sequence_layers.mlx._src import dense as mlx_dense
 from sequence_layers.mlx._src import dsp as mlx_dsp
 from sequence_layers.mlx._src import normalization as mlx_normalization
+from sequence_layers.mlx._src import pooling as mlx_pooling
 from sequence_layers.mlx._src import position as mlx_position
 from sequence_layers.mlx._src import simple as mlx_simple
 from sequence_layers.mlx._src import types as mlx_types
@@ -954,6 +956,97 @@ _DSP_CONVERSION_CASES = {
     ),
 }
 
+_POOLING_CONVERSION_CASES = {
+    'AveragePooling1D': (
+        jax_pooling.AveragePooling1D.Config(
+            pool_size=3,
+            strides=2,
+            dilation_rate=2,
+            padding='reverse_causal',
+            masked_average=True,
+            name='ap1',
+        ),
+        mlx_pooling.AveragePooling1D.Config(
+            pool_size=3,
+            strides=2,
+            dilation_rate=2,
+            padding='reverse_causal',
+            masked_average=True,
+            name='ap1',
+        ),
+    ),
+    'AveragePooling2D': (
+        jax_pooling.AveragePooling2D.Config(
+            pool_size=(2, 2),
+            strides=(2, 2),
+            dilation_rate=(1, 1),
+            time_padding='semicausal',
+            spatial_padding='valid',
+            masked_average=False,
+            name='ap2',
+        ),
+        mlx_pooling.AveragePooling2D.Config(
+            pool_size=(2, 2),
+            strides=(2, 2),
+            dilation_rate=(1, 1),
+            time_padding='semicausal',
+            spatial_padding='valid',
+            masked_average=False,
+            name='ap2',
+        ),
+    ),
+    'MaxPooling1D': (
+        jax_pooling.MaxPooling1D.Config(
+            pool_size=3, strides=2, padding='causal', name='max1'
+        ),
+        mlx_pooling.MaxPooling1D.Config(
+            pool_size=3, strides=2, padding='causal', name='max1'
+        ),
+    ),
+    'MaxPooling2D': (
+        jax_pooling.MaxPooling2D.Config(
+            pool_size=(3, 2),
+            strides=(1, 2),
+            dilation_rate=(2, 1),
+            time_padding='causal',
+            spatial_padding='same',
+            name='max2',
+        ),
+        mlx_pooling.MaxPooling2D.Config(
+            pool_size=(3, 2),
+            strides=(1, 2),
+            dilation_rate=(2, 1),
+            time_padding='causal',
+            spatial_padding='same',
+            name='max2',
+        ),
+    ),
+    'MinPooling1D': (
+        jax_pooling.MinPooling1D.Config(
+            pool_size=3, strides=2, padding='semicausal', name='min1'
+        ),
+        mlx_pooling.MinPooling1D.Config(
+            pool_size=3, strides=2, padding='semicausal', name='min1'
+        ),
+    ),
+    'MinPooling2D': (
+        jax_pooling.MinPooling2D.Config(
+            pool_size=2,
+            strides=2,
+            time_padding='reverse_causal',
+            spatial_padding=(1, 0),
+            name='min2',
+        ),
+        mlx_pooling.MinPooling2D.Config(
+            pool_size=2,
+            strides=2,
+            time_padding='reverse_causal',
+            spatial_padding=(1, 0),
+            name='min2',
+        ),
+    ),
+}
+
 _CONVERSION_CASES = (
     _SIMPLE_CONVERSION_CASES
     | _CONV_CONVERSION_CASES
@@ -963,6 +1056,7 @@ _CONVERSION_CASES = (
     | _CONDITIONING_CONVERSION_CASES
     | _COMBINATORS_CONVERSION_CASES
     | _DSP_CONVERSION_CASES
+    | _POOLING_CONVERSION_CASES
 )
 
 
@@ -1066,6 +1160,9 @@ class ConvertConfigTest(parameterized.TestCase):
           jax_to_mlx.convert_config(
               jax_dsp.Window.Config(axis=-1, window_fn=bad_fn)
           )
+
+  def test_cases_cover_every_pooling_layer(self):
+    self.assertSameElements(_POOLING_CONVERSION_CASES, mlx_pooling.__all__)
 
   @parameterized.named_parameters(
       (name, jax_config, expected)
@@ -4933,6 +5030,100 @@ class CrossBackendEquivalenceTest(parameterized.TestCase):
           rtol=1e-4,
           atol=1e-4,
       )
+
+  @parameterized.named_parameters(
+      (
+          'max1d_causal_pool1_masks_invalid',
+          jax_pooling.MaxPooling1D.Config(pool_size=1, padding='causal'),
+          (2, 7, 3),
+      ),
+      (
+          'max1d_valid_pool2_stride2',
+          jax_pooling.MaxPooling1D.Config(
+              pool_size=2, strides=2, padding='valid'
+          ),
+          (2, 8, 8),
+      ),
+      (
+          'min1d_reverse_causal',
+          jax_pooling.MinPooling1D.Config(
+              pool_size=3, strides=2, padding='reverse_causal'
+          ),
+          (2, 9, 4),
+      ),
+      (
+          'avg1d_masked_causal',
+          jax_pooling.AveragePooling1D.Config(
+              pool_size=3, strides=2, padding='causal', masked_average=True
+          ),
+          (2, 9, 4),
+      ),
+      (
+          'avg2d_dilated_masked',
+          jax_pooling.AveragePooling2D.Config(
+              pool_size=(2, 2),
+              strides=(2, 1),
+              dilation_rate=(2, 2),
+              time_padding='causal',
+              spatial_padding=(1, 1),
+              masked_average=True,
+          ),
+          (2, 9, 6, 2),
+      ),
+      (
+          'max2d_causal_same_dilated',
+          jax_pooling.MaxPooling2D.Config(
+              pool_size=(3, 2),
+              dilation_rate=(2, 1),
+              time_padding='causal',
+              spatial_padding='same',
+          ),
+          (2, 9, 5, 3),
+      ),
+      (
+          'min2d_semicausal_explicit_spatial',
+          jax_pooling.MinPooling2D.Config(
+              pool_size=(2, 3),
+              strides=(2, 1),
+              time_padding='semicausal',
+              spatial_padding=(1, 1),
+          ),
+          (2, 9, 4, 2),
+      ),
+  )
+  def test_pooling_layer_matches_jax(self, jax_config, x_shape):
+    rng = np.random.default_rng(7)
+    values = rng.standard_normal(x_shape).astype(np.float32) + 5.0
+    mask = np.ones(x_shape[:2], dtype=bool)
+    mask[0, -2:] = False
+    mask[1, -3:] = False
+
+    jax_x = _jax_sequence(values, mask)
+    mlx_x = mlx_types.Sequence(mx.array(values), mx.array(mask))
+
+    jax_layer = jax_config.make()
+    variables = jax_layer.init(jax.random.PRNGKey(0), jax_x, training=False)
+    jax_bound = jax_layer.bind(variables)
+    jax_y_raw = jax_bound.layer(jax_x, training=False)
+
+    mlx_layer = jax_to_mlx.convert_config(jax_config).make()
+    jax_to_mlx.load_linen_params(
+        mlx_layer, variables.get('params', {}), jax_config
+    )
+    self.assertEqual(mlx_layer.supports_step, jax_layer.supports_step)
+
+    mlx_y_raw = mlx_layer.layer(mlx_x, training=False)
+    np.testing.assert_array_equal(
+        np.array(mlx_y_raw.mask), np.asarray(jax_y_raw.mask)
+    )
+    # Compare values before masking so pad values at invalid steps also match
+    # JAX, including when pool_size == 1.
+    np.testing.assert_allclose(
+        np.array(mlx_y_raw.values),
+        np.asarray(jax_y_raw.values),
+        rtol=1e-5,
+        atol=1e-5,
+    )
 
 
 class LambdaParityTest(parameterized.TestCase):

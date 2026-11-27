@@ -27,6 +27,7 @@ from sequence_layers.specs._src import convolution as convolution_spec
 from sequence_layers.specs._src import dense as dense_spec
 from sequence_layers.specs._src import dsp as dsp_spec
 from sequence_layers.specs._src import normalization as normalization_spec
+from sequence_layers.specs._src import pooling as pooling_spec
 from sequence_layers.specs._src import position as position_spec
 from sequence_layers.specs._src import simple as simple_spec
 from sequence_layers.specs._src import types as types_spec
@@ -43,6 +44,7 @@ class ModuleSpec(
     conditioning_spec.ModuleSpec,
     combinators_spec.ModuleSpec,
     dsp_spec.ModuleSpec,
+    pooling_spec.ModuleSpec,
     Protocol,
 ):
   """Protocol for a backend-specific SequenceLayers module (sequence_layers.<backend> as sl)."""

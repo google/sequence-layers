@@ -26,6 +26,7 @@ from sequence_layers.jax import convolution
 from sequence_layers.jax import typing as jt
 from sequence_layers.jax import utils
 from sequence_layers.jax._src import types
+from sequence_layers.specs._src import pooling as spec
 from typing_extensions import override
 
 __all__ = (
@@ -579,11 +580,15 @@ class Pooling3DMixin:
     return (self.config.time_padding, *self.config.spatial_padding)
 
 
-class MinPooling1D(Pooling1DMixin, BaseMinPooling):
+class MinPooling1D(
+    Pooling1DMixin,
+    BaseMinPooling,
+    spec.MinPooling1D[types.Sequence, types.ChannelSpec],
+):
   """A 1D min pooling layer."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.MinPooling1D.Config):
     """Config for MinPooling1D."""
 
     pool_size: int
@@ -600,17 +605,22 @@ class MinPooling1D(Pooling1DMixin, BaseMinPooling):
       _validate_positive_tuple((self.strides,), 'strides')
       _validate_positive_tuple((self.dilation_rate,), 'dilation_rate')
 
+    @override
     def make(self) -> 'MinPooling1D':
       return MinPooling1D(self, name=self.name)
 
   config: Config
 
 
-class MaxPooling1D(Pooling1DMixin, BaseMaxPooling):
+class MaxPooling1D(
+    Pooling1DMixin,
+    BaseMaxPooling,
+    spec.MaxPooling1D[types.Sequence, types.ChannelSpec],
+):
   """A 1D max pooling layer."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.MaxPooling1D.Config):
     """Config for MaxPooling1D."""
 
     pool_size: int
@@ -627,17 +637,22 @@ class MaxPooling1D(Pooling1DMixin, BaseMaxPooling):
       _validate_positive_tuple((self.strides,), 'strides')
       _validate_positive_tuple((self.dilation_rate,), 'dilation_rate')
 
+    @override
     def make(self) -> 'MaxPooling1D':
       return MaxPooling1D(self, name=self.name)
 
   config: Config
 
 
-class AveragePooling1D(Pooling1DMixin, BaseAveragePooling):
+class AveragePooling1D(
+    Pooling1DMixin,
+    BaseAveragePooling,
+    spec.AveragePooling1D[types.Sequence, types.ChannelSpec],
+):
   """A 1D average pooling layer."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.AveragePooling1D.Config):
     """Config for AveragePooling1D."""
 
     pool_size: int
@@ -657,17 +672,22 @@ class AveragePooling1D(Pooling1DMixin, BaseAveragePooling):
       _validate_positive_tuple((self.strides,), 'strides')
       _validate_positive_tuple((self.dilation_rate,), 'dilation_rate')
 
+    @override
     def make(self) -> 'AveragePooling1D':
       return AveragePooling1D(self, name=self.name)
 
   config: Config
 
 
-class MinPooling2D(Pooling2DMixin, BaseMinPooling):
+class MinPooling2D(
+    Pooling2DMixin,
+    BaseMinPooling,
+    spec.MinPooling2D[types.Sequence, types.ChannelSpec],
+):
   """A 2D min pooling layer."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.MinPooling2D.Config):
     """Config for MinPooling2D."""
 
     pool_size: int | TypingSequence[int]
@@ -715,17 +735,22 @@ class MinPooling2D(Pooling2DMixin, BaseMinPooling):
       _validate_positive_tuple(self.strides, 'strides')
       _validate_positive_tuple(self.dilation_rate, 'dilation_rate')
 
+    @override
     def make(self) -> 'MinPooling2D':
       return MinPooling2D(self, name=self.name)
 
   config: Config
 
 
-class MaxPooling2D(Pooling2DMixin, BaseMaxPooling):
+class MaxPooling2D(
+    Pooling2DMixin,
+    BaseMaxPooling,
+    spec.MaxPooling2D[types.Sequence, types.ChannelSpec],
+):
   """A 2D max pooling layer."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.MaxPooling2D.Config):
     """Config for MaxPooling2D."""
 
     pool_size: int | TypingSequence[int]
@@ -773,17 +798,22 @@ class MaxPooling2D(Pooling2DMixin, BaseMaxPooling):
       _validate_positive_tuple(self.strides, 'strides')
       _validate_positive_tuple(self.dilation_rate, 'dilation_rate')
 
+    @override
     def make(self) -> 'MaxPooling2D':
       return MaxPooling2D(self, name=self.name)
 
   config: Config
 
 
-class AveragePooling2D(Pooling2DMixin, BaseAveragePooling):
+class AveragePooling2D(
+    Pooling2DMixin,
+    BaseAveragePooling,
+    spec.AveragePooling2D[types.Sequence, types.ChannelSpec],
+):
   """A 2D average pooling layer."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.AveragePooling2D.Config):
     """Config for AveragePooling2D."""
 
     pool_size: int | TypingSequence[int]
@@ -835,6 +865,7 @@ class AveragePooling2D(Pooling2DMixin, BaseAveragePooling):
       _validate_positive_tuple(self.strides, 'strides')
       _validate_positive_tuple(self.dilation_rate, 'dilation_rate')
 
+    @override
     def make(self) -> 'AveragePooling2D':
       return AveragePooling2D(self, name=self.name)
 

@@ -20,7 +20,7 @@
 Each ported module registers its config converters (`register_config_converter`)
 and parameter loaders (`register_converter`) here. Covered modules:
 `combinators`, `conditioning`, `convolution`, `dense`, `dsp`, `normalization`,
-`position`, and `simple`.
+`pooling`, `position`, and `simple`.
 
 Handles the structural differences between Linen (JAX/Flax) and MLX:
   - Flax `Partitioned` boxes -> unboxed NumPy arrays.
@@ -50,6 +50,7 @@ from sequence_layers.jax import convolution as jax_convolution
 from sequence_layers.jax import dense as jax_dense
 from sequence_layers.jax import dsp as jax_dsp
 from sequence_layers.jax import normalization as jax_normalization
+from sequence_layers.jax import pooling as jax_pooling
 from sequence_layers.jax import position as jax_position
 from sequence_layers.jax import signal as jax_signal
 from sequence_layers.jax import simple as jax_simple
@@ -62,6 +63,7 @@ from sequence_layers.mlx._src import convolution as mlx_convolution
 from sequence_layers.mlx._src import dense as mlx_dense
 from sequence_layers.mlx._src import dsp as mlx_dsp
 from sequence_layers.mlx._src import normalization as mlx_normalization
+from sequence_layers.mlx._src import pooling as mlx_pooling
 from sequence_layers.mlx._src import position as mlx_position
 from sequence_layers.mlx._src import simple as mlx_simple
 from sequence_layers.mlx._src import types as mlx_types
@@ -643,6 +645,12 @@ def load_linen_params(
               mlx_combinators.Residual,
               mlx_combinators.Repeat,
               *(getattr(mlx_dsp, name) for name in mlx_dsp.__all__),
+              mlx_pooling.AveragePooling1D,
+              mlx_pooling.AveragePooling2D,
+              mlx_pooling.MaxPooling1D,
+              mlx_pooling.MaxPooling2D,
+              mlx_pooling.MinPooling1D,
+              mlx_pooling.MinPooling2D,
           ),
       ):
         input_spec = None
@@ -1915,3 +1923,33 @@ def _register_dsp() -> None:
 
 
 _register_dsp()
+
+
+# ---------------------------------------------------------------------------
+# pooling
+# ---------------------------------------------------------------------------
+
+
+def _register_pooling() -> None:
+  """Registers config and parameterless converters for pooling layers."""
+  entries = (
+      (
+          jax_pooling.AveragePooling1D.Config,
+          mlx_pooling.AveragePooling1D.Config,
+      ),
+      (
+          jax_pooling.AveragePooling2D.Config,
+          mlx_pooling.AveragePooling2D.Config,
+      ),
+      (jax_pooling.MaxPooling1D.Config, mlx_pooling.MaxPooling1D.Config),
+      (jax_pooling.MaxPooling2D.Config, mlx_pooling.MaxPooling2D.Config),
+      (jax_pooling.MinPooling1D.Config, mlx_pooling.MinPooling1D.Config),
+      (jax_pooling.MinPooling2D.Config, mlx_pooling.MinPooling2D.Config),
+  )
+  for jax_cls, mlx_cls in entries:
+    register_config_converter(jax_cls, _dataclass_converter(mlx_cls))
+    register_converter(jax_cls, {})
+    register_converter(mlx_cls, {})
+
+
+_register_pooling()

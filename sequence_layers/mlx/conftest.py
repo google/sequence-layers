@@ -31,7 +31,6 @@ _UNPORTED_TESTS: set[str] = {
     'cross_backend_test.py',
     'decoder_transformer_test.py',
     'export_test.py',
-    'pooling_test.py',
     'weight_converter_test.py',
 }
 
