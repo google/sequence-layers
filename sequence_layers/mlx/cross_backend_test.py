@@ -425,36 +425,6 @@ class DSPCrossBackendTest(parameterized.TestCase):
     _compare_stateless_float(self, config, (5,), atol=0.05, rtol=0.1)
 
 
-@unittest.skip('Unconformed module: Combinators')
-class CombinatorsCrossBackendTest(parameterized.TestCase):
-  """Combinators: JAX vs MLX."""
-
-  def test_serial(self):
-    config = sl.Serial.Config([
-        sl.Dense.Config(features=16),
-        sl.Relu.Config(),
-        sl.Dense.Config(features=8),
-    ])
-    _compare_parametric_float(self, config, (8,))
-
-  def test_residual(self):
-    config = sl.Residual.Config([
-        sl.Dense.Config(features=8),
-        sl.Relu.Config(),
-    ])
-    _compare_parametric_float(self, config, (8,))
-
-  def test_repeat(self):
-    config = sl.Repeat.Config(
-        num_repeats=2,
-        layer=sl.Serial.Config([
-            sl.Dense.Config(features=8),
-            sl.Relu.Config(),
-        ]),
-    )
-    _compare_parametric_float(self, config, (8,), atol=1e-4, rtol=1e-4)
-
-
 @unittest.skip('Unconformed module: Attention')
 class CrossAttentionCrossBackendTest(parameterized.TestCase):
   """Cross-attention (DotProductAttention): JAX vs MLX."""
@@ -1055,48 +1025,6 @@ class StepModeDSPTest(parameterized.TestCase):
     _compare_step_mode(self, config, (8,), num_steps=6)
 
 
-@unittest.skip('Unconformed module: Combinators')
-class StepModeCombinatorTest(parameterized.TestCase):
-  """Step-mode cross-backend: combinators."""
-
-  def test_serial(self):
-    config = sl.Serial.Config([
-        sl.Dense.Config(features=16),
-        sl.Relu.Config(),
-        sl.Dense.Config(features=8),
-    ])
-    _compare_step_mode(self, config, (8,))
-
-  def test_residual(self):
-    config = sl.Residual.Config([
-        sl.Dense.Config(features=8),
-        sl.Relu.Config(),
-    ])
-    _compare_step_mode(self, config, (8,))
-
-  def test_repeat_with_attention(self):
-    config = sl.Repeat.Config(
-        num_repeats=2,
-        layer=sl.Serial.Config([
-            sl.Residual.Config([
-                sl.RMSNormalization.Config(),
-                sl.DotProductSelfAttention.Config(
-                    num_heads=2,
-                    units_per_head=4,
-                    max_past_horizon=16,
-                    max_future_horizon=0,
-                ),
-                sl.Flatten.Config(),
-            ]),
-            sl.Residual.Config([
-                sl.RMSNormalization.Config(),
-                sl.Dense.Config(features=8),
-            ]),
-        ]),
-    )
-    _compare_step_mode(self, config, (8,), atol=1e-3, rtol=1e-3)
-
-
 @unittest.skip('Unconformed module: Pooling')
 class StepModePoolingTest(parameterized.TestCase):
   """Step-mode cross-backend: pooling layers."""
@@ -1144,65 +1072,6 @@ class GQACrossBackendTest(parameterized.TestCase):
         input_projection=attn_common.SeparateQueryKeyValueProjection(),
     )
     _compare_parametric_float(self, config, (16,), atol=1e-4, rtol=1e-4)
-
-
-# ---------------------------------------------------------------------------
-# Parallel combinator cross-backend tests
-# ---------------------------------------------------------------------------
-
-
-class ParallelCrossBackendTest(parameterized.TestCase):
-  """Cross-backend: Parallel combinator (layer + step)."""
-
-  def test_parallel_add_layer(self):
-    config = sl.Parallel.Config(
-        layers=[
-            sl.Dense.Config(features=8),
-            sl.Dense.Config(features=8),
-        ],
-        combination=sl.CombinationMode.ADD,
-    )
-    _compare_parametric_float(self, config, (8,))
-
-  def test_parallel_concat_layer(self):
-    config = sl.Parallel.Config(
-        layers=[
-            sl.Dense.Config(features=4),
-            sl.Dense.Config(features=4),
-        ],
-        combination=sl.CombinationMode.CONCAT,
-    )
-    _compare_parametric_float(self, config, (8,))
-
-  def test_parallel_stack_layer(self):
-    config = sl.Parallel.Config(
-        layers=[
-            sl.Dense.Config(features=8),
-            sl.Dense.Config(features=8),
-        ],
-        combination=sl.CombinationMode.STACK,
-    )
-    _compare_parametric_float(self, config, (8,))
-
-  def test_parallel_add_step(self):
-    config = sl.Parallel.Config(
-        layers=[
-            sl.Dense.Config(features=8),
-            sl.Dense.Config(features=8),
-        ],
-        combination=sl.CombinationMode.ADD,
-    )
-    _compare_step_mode(self, config, (8,))
-
-  def test_parallel_concat_step(self):
-    config = sl.Parallel.Config(
-        layers=[
-            sl.Dense.Config(features=4),
-            sl.Dense.Config(features=4),
-        ],
-        combination=sl.CombinationMode.CONCAT,
-    )
-    _compare_step_mode(self, config, (8,))
 
 
 # ---------------------------------------------------------------------------
@@ -1695,31 +1564,6 @@ class GQADecoderIntegrationTest(parameterized.TestCase):
     )
 
 
-@unittest.skip('Unconformed module: Pooling (Integration)')
-class ConvEncoderIntegrationTest(parameterized.TestCase):
-  """Cross-backend: conv + dense encoder (float input)."""
-
-  def _config(self, dim=16):
-    return sl.Serial.Config([
-        sl.Conv1D.Config(filters=dim, kernel_size=3, padding='causal'),
-        sl.Relu.Config(),
-        sl.Conv1D.Config(filters=dim, kernel_size=3, padding='causal'),
-        sl.Relu.Config(),
-        sl.LayerNormalization.Config(),
-        sl.Dense.Config(features=dim * 2, activation=jax.nn.gelu),
-        sl.Dense.Config(features=dim),
-    ])
-
-  def test_layer(self):
-    config = self._config()
-    _compare_integration_float(self, config, (8,))
-
-  def test_step(self):
-    config = self._config()
-    jax_params, _, _ = _compare_integration_float(self, config, (8,))
-    _compare_integration_step(self, config, (8,), jax_params)
-
-
 @unittest.skip('Unconformed module: Attention (Integration)')
 class ConvAttentionIntegrationTest(parameterized.TestCase):
   """Cross-backend: conv + self-attention + pooling model (float input)."""
@@ -1832,70 +1676,6 @@ class EncoderDecoderIntegrationTest(parameterized.TestCase):
         jax_constants=jax_constants,
         mlx_constants=mlx_constants,
     )
-
-
-@unittest.skip('Unconformed module: Attention (Integration)')
-class DepthwiseConvPipelineIntegrationTest(parameterized.TestCase):
-  """Cross-backend: depthwise conv + dense + normalization pipeline."""
-
-  def _config(self, dim=16):
-    return sl.Serial.Config([
-        sl.Dense.Config(features=dim),
-        sl.DepthwiseConv1D.Config(kernel_size=3, padding='causal'),
-        sl.Swish.Config(),
-        sl.LayerNormalization.Config(),
-        sl.Dense.Config(features=dim * 2, activation=jax.nn.gelu),
-        sl.Dense.Config(features=dim),
-        sl.DepthwiseConv1D.Config(kernel_size=5, padding='causal'),
-        sl.RMSNormalization.Config(),
-        sl.Dense.Config(features=dim),
-    ])
-
-  def test_layer(self):
-    config = self._config()
-    _compare_integration_float(self, config, (8,), atol=2e-3, rtol=2e-3)
-
-  def test_step(self):
-    config = self._config()
-    jax_params, _, _ = _compare_integration_float(
-        self, config, (8,), atol=2e-3, rtol=2e-3
-    )
-    _compare_integration_step(
-        self, config, (8,), jax_params, atol=2e-3, rtol=2e-3
-    )
-
-
-@unittest.skip('Unconformed module: Combinators (Integration)')
-class ParallelBranchIntegrationTest(parameterized.TestCase):
-  """Cross-backend: parallel branches with different processing."""
-
-  def _config(self, dim=8):
-    return sl.Serial.Config([
-        sl.Parallel.Config(
-            layers=[
-                sl.Serial.Config([
-                    sl.Dense.Config(features=dim, activation=jax.nn.relu),
-                    sl.Dense.Config(features=dim),
-                ]),
-                sl.Serial.Config([
-                    sl.Dense.Config(features=dim, activation=jax.nn.gelu),
-                    sl.Dense.Config(features=dim),
-                ]),
-            ],
-            combination=sl.CombinationMode.ADD,
-        ),
-        sl.RMSNormalization.Config(),
-        sl.Dense.Config(features=dim),
-    ])
-
-  def test_layer(self):
-    config = self._config()
-    _compare_integration_float(self, config, (8,))
-
-  def test_step(self):
-    config = self._config()
-    jax_params, _, _ = _compare_integration_float(self, config, (8,))
-    _compare_integration_step(self, config, (8,), jax_params)
 
 
 if __name__ == '__main__':

@@ -21,7 +21,6 @@ import chex
 import flax
 import flax.linen as nn
 import jax
-import jax._src.ad_checkpoint
 import jax.experimental.mesh_utils  # Required for OSS.
 import jax.numpy as jnp
 import numpy as np
@@ -37,170 +36,55 @@ from sequence_layers.jax import simple
 from sequence_layers.jax import test_utils
 from sequence_layers.jax import utils
 from sequence_layers.jax._src import types
+from sequence_layers.specs._src import combinators_behaviors as spec
 
 
-class SerialTest(test_utils.SequenceLayerTest):
+class ModuleSpecTest(test_utils.SequenceLayerTest, spec.ModuleSpecTest):
+  """Tests JAX combinators ModuleSpec conformance."""
 
-  def test_noop(self):
-    key = jax.random.PRNGKey(1234)
-    l = combinators.Serial.Config([]).make()
 
-    batch_size, time, channels = 2, 5, 1
-    x = test_utils.random_sequence(batch_size, time, channels)
-    l = self.init_and_bind_layer(key, l, x)
-
-    self.assertEqual(l.block_size, 1)
-    self.assertEqual(l.output_ratio, 1)
-    self.assertTrue(l.supports_step)
-    self.assertEqual(l.get_output_shape(x.channel_shape), (1,))
-    self.verify_contract(l, x, training=False)
-    self.assertEmpty(jax.tree_util.tree_leaves(l.variables))
-
-  @parameterized.named_parameters(
-      (
-          'upsample_then_downsample',
-          [simple.Upsample1D.Config(2), simple.Downsample1D.Config(3)],
-          3,
-          fractions.Fraction(2, 3),
-      ),
-      (
-          'upsample_then_two_downsamples',
-          [
-              simple.Upsample1D.Config(3),
-              simple.Downsample1D.Config(2),
-              simple.Downsample1D.Config(3),
-          ],
-          2,
-          fractions.Fraction(1, 2),
-      ),
-      (
-          'downsample_upsample_downsample',
-          [
-              simple.Downsample1D.Config(2),
-              simple.Upsample1D.Config(3),
-              simple.Downsample1D.Config(4),
-          ],
-          8,
-          fractions.Fraction(3, 8),
-      ),
-      (
-          'rate_one_with_internal_downsampling',
-          [simple.Downsample1D.Config(3), simple.Upsample1D.Config(3)],
-          3,
-          fractions.Fraction(1),
-      ),
-  )
-  def test_block_size(
-      self,
-      layer_configs,
-      expected_block_size: int,
-      expected_output_ratio: fractions.Fraction,
-  ):
-    key = jax.random.PRNGKey(1234)
-    l = combinators.Serial.Config(layer_configs).make()
-    x = test_utils.random_sequence(2, 2 * expected_block_size + 1, 3)
-    l = self.init_and_bind_layer(key, l, x)
-
-    self.assertEqual(l.block_size, expected_block_size)
-    self.assertEqual(l.output_ratio, expected_output_ratio)
-    self.verify_contract(l, x, training=False)
-
-  def test_serial(self):
-    key = jax.random.PRNGKey(1234)
-    l = combinators.Serial.Config(
-        [
-            convolution.Conv1D.Config(
-                filters=1,
-                kernel_size=2,
-                strides=2,
-                padding='causal',
-                name='conv1',
-            ),
-            convolution.Conv1D.Config(
-                filters=1,
-                kernel_size=2,
-                strides=2,
-                padding='causal',
-                name='conv2',
-            ),
-            convolution.Conv1D.Config(
-                filters=1,
-                kernel_size=2,
-                strides=2,
-                padding='causal',
-                name='conv3',
-            ),
-        ],
-        name='serial',
-    ).make()
-
-    batch_size, channels = 2, 1
-    x = test_utils.random_sequence(batch_size, 1, channels)
-    l = self.init_and_bind_layer(key, l, x)
-
-    self.assertEqual(l.block_size, 8)
-    self.assertEqual(1 / l.output_ratio, 8)
-    self.assertTrue(l.supports_step)
-    self.assertEqual(l.input_latency, 0)
-    self.assertEqual(l.output_latency, 0)
-    self.assertEqual(l.name, 'serial')
-
-    chex.assert_trees_all_equal_shapes_and_dtypes(
-        flax.core.meta.unbox(l.variables),
-        {
-            'params': {
-                'conv1': {
-                    'bias': jnp.zeros((1,)),
-                    'kernel': jnp.zeros((2, 1, 1)),
-                },
-                'conv2': {
-                    'bias': jnp.zeros((1,)),
-                    'kernel': jnp.zeros((2, 1, 1)),
-                },
-                'conv3': {
-                    'bias': jnp.zeros((1,)),
-                    'kernel': jnp.zeros((2, 1, 1)),
-                },
-            }
-        },
-    )
-
-    for i in range(2 * l.block_size):
-      time = i + 1
-      x = test_utils.random_sequence(batch_size, time, channels)
-      self.assertEqual(l.get_output_shape(x.channel_shape), (1,))
-      self.verify_contract(l, x, training=False)
+class SerialTest(test_utils.SequenceLayerTest, spec.SerialTest):
 
   def test_serial_with_modules(self):
     key = jax.random.PRNGKey(1234)
+    conv = convolution.Conv1D.Config(
+        filters=1, kernel_size=2, strides=2, padding='causal'
+    )
 
     class SerialModule(combinators.SerialCombinatorMixin, types.Emitting):
 
       def setup(self):
-        self.conv1 = convolution.Conv1D.Config(
-            filters=1,
-            kernel_size=2,
-            strides=2,
-            padding='causal',
-        ).make()
-        self.conv2 = convolution.Conv1D.Config(
-            filters=1,
-            kernel_size=2,
-            strides=2,
-            padding='causal',
-        ).make()
-        self.conv3 = convolution.Conv1D.Config(
-            filters=1,
-            kernel_size=2,
-            strides=2,
-            padding='causal',
-        ).make()
+        self.conv1 = conv.make()
+        self.conv2 = conv.make()
+        self.conv3 = conv.make()
         self.layers = (self.conv1, self.conv2, self.conv3)
 
-    l = SerialModule(name='serial')
     batch_size, channels = 2, 1
     x = test_utils.random_sequence(batch_size, 1, channels)
-    l = self.init_and_bind_layer(key, l, x)
+    l = self.init_and_bind_layer(key, SerialModule(name='serial'), x)
+    # A `SerialCombinatorMixin` module and `Serial.Config` with the same named
+    # children produce the same parameter tree.
+    config_l = self.init_and_bind_layer(
+        key,
+        combinators.Serial.Config(
+            [
+                dataclasses.replace(conv, name=name)
+                for name in ('conv1', 'conv2', 'conv3')
+            ],
+            name='serial',
+        ).make(),
+        x,
+    )
+    expected_params = {
+        'params': {
+            name: {'bias': jnp.zeros((1,)), 'kernel': jnp.zeros((2, 1, 1))}
+            for name in ('conv1', 'conv2', 'conv3')
+        }
+    }
+    for bound in (l, config_l):
+      chex.assert_trees_all_equal_shapes_and_dtypes(
+          flax.core.meta.unbox(bound.variables), expected_params
+      )
 
     self.assertEqual(l.block_size, 8)
     self.assertEqual(1 / l.output_ratio, 8)
@@ -208,65 +92,11 @@ class SerialTest(test_utils.SequenceLayerTest):
     self.assertEqual(l.input_latency, 0)
     self.assertEqual(l.output_latency, 0)
     self.assertEqual(l.name, 'serial')
-
-    chex.assert_trees_all_equal_shapes_and_dtypes(
-        flax.core.meta.unbox(l.variables),
-        {
-            'params': {
-                'conv1': {
-                    'bias': jnp.zeros((1,)),
-                    'kernel': jnp.zeros((2, 1, 1)),
-                },
-                'conv2': {
-                    'bias': jnp.zeros((1,)),
-                    'kernel': jnp.zeros((2, 1, 1)),
-                },
-                'conv3': {
-                    'bias': jnp.zeros((1,)),
-                    'kernel': jnp.zeros((2, 1, 1)),
-                },
-            }
-        },
-    )
-
     for i in range(2 * l.block_size):
       time = i + 1
       x = test_utils.random_sequence(batch_size, time, channels)
       self.assertEqual(l.get_output_shape(x.channel_shape), (1,))
       self.verify_contract(l, x, training=False)
-
-  def test_non_steppable(self):
-    key = jax.random.PRNGKey(1234)
-    l = combinators.Serial.Config([
-        convolution.Conv1D.Config(
-            filters=1, kernel_size=2, strides=2, padding='causal_valid'
-        ),
-        test_utils.NonSteppableLayer.Config(),
-    ]).make()
-    x = test_utils.random_sequence(1, 1, 1)
-    l = self.init_and_bind_layer(key, l, x)
-    self.assertFalse(l.supports_step)
-
-  def test_constants(self):
-    """Serial passes constants to its sublayers."""
-    key = jax.random.PRNGKey(1234)
-    x = test_utils.random_sequence(2, 3, 5)
-    l = combinators.Serial.Config(
-        [test_utils.AssertConstantsLayer.Config()]
-    ).make()
-    constants = {'test': jnp.zeros(())}
-    l = self.init_and_bind_layer(key, l, x, constants=constants)
-    with self.assertRaises(ValueError):
-      l.get_initial_state(1, x.channel_spec, training=False)
-    state = l.get_initial_state(
-        1, x.channel_spec, training=False, constants=constants
-    )
-    with self.assertRaises(ValueError):
-      l.layer(x, training=True)
-    with self.assertRaises(ValueError):
-      l.step(x, state, training=True)
-    l.layer(x, training=True, constants=constants)
-    l.step(x, state, training=True, constants=constants)
 
   def test_emits(self):
     key = jax.random.PRNGKey(1234)
@@ -305,312 +135,8 @@ class SerialTest(test_utils.SequenceLayerTest):
     self.assertEqual(y.values.shape, (2, 1, 1))
     self.verify_contract(l, x, training=False)
 
-  def test_changes_shape_and_type(self):
-    key = jax.random.PRNGKey(1234)
-    l = combinators.Serial.Config([
-        dense.DenseShaped.Config([7, 11]),
-        simple.Cast.Config(jnp.float16),
-    ]).make()
 
-    x = test_utils.random_sequence(2, 3, 5)
-    l = self.init_and_bind_layer(key, l, x)
-    self.verify_contract(l, x, training=False)
-
-    self.assertEqual(l.get_output_shape_for_sequence(x), (7, 11))
-    self.assertEqual(l.get_output_dtype(x.dtype), jnp.float16)
-    self.assertEqual(l.block_size, 1)
-    self.assertEqual(l.output_ratio, 1)
-    self.assertTrue(l.supports_step)
-
-  def test_share_scope(self):
-    key = jax.random.PRNGKey(1234)
-    l = combinators.Serial.Config(
-        [
-            convolution.Conv1D.Config(
-                filters=1,
-                kernel_size=2,
-                strides=2,
-                padding='causal',
-                name='conv1',
-            ),
-            convolution.Conv1D.Config(
-                filters=1,
-                kernel_size=2,
-                strides=2,
-                padding='causal',
-                name='conv2',
-            ),
-            combinators.Serial.Config(
-                [
-                    convolution.Conv1D.Config(
-                        filters=1,
-                        kernel_size=2,
-                        strides=2,
-                        padding='causal',
-                        name='conv3',
-                    ),
-                    dense.Dense.Config(1, name='dense'),
-                ],
-            ),
-        ],
-        share_scope=(True, False, True),
-        name='serial',
-    ).make()
-
-    batch_size, channels = 2, 1
-    x = test_utils.random_sequence(batch_size, 1, channels)
-    l = self.init_and_bind_layer(key, l, x)
-
-    self.assertEqual(l.block_size, 8)
-    self.assertEqual(1 / l.output_ratio, 8)
-    self.assertTrue(l.supports_step)
-    self.assertEqual(l.input_latency, 0)
-    self.assertEqual(l.output_latency, 0)
-    self.assertEqual(l.name, 'serial')
-
-    chex.assert_trees_all_equal_shapes_and_dtypes(
-        flax.core.meta.unbox(l.variables),
-        {
-            'params': {
-                'bias': jnp.zeros((1,)),
-                'kernel': jnp.zeros((2, 1, 1)),
-                'conv2': {
-                    'bias': jnp.zeros((1,)),
-                    'kernel': jnp.zeros((2, 1, 1)),
-                },
-                'conv3': {
-                    'bias': jnp.zeros((1,)),
-                    'kernel': jnp.zeros((2, 1, 1)),
-                },
-                'dense': {
-                    'bias': jnp.zeros((1,)),
-                    'kernel': jnp.zeros((1, 1)),
-                },
-            }
-        },
-    )
-    self.verify_contract(l, x, training=False)
-
-  def test_share_scope_wrong_share_scope_length(self):
-    key = jax.random.PRNGKey(1234)
-    l = combinators.Serial.Config(
-        [
-            convolution.Conv1D.Config(
-                filters=1,
-                kernel_size=2,
-                strides=2,
-                padding='causal',
-                name='conv1',
-            ),
-            simple.Tanh.Config(),
-        ],
-        share_scope=(True, True, False),
-        name='serial',
-    ).make()
-
-    batch_size, channels = 2, 1
-    x = test_utils.random_sequence(batch_size, 1, channels)
-
-    with self.assertRaises(ValueError):
-      self.init_and_bind_layer(key, l, x)
-
-  def test_share_scope_param_overlap(self):
-    key = jax.random.PRNGKey(1234)
-    l = combinators.Serial.Config(
-        [
-            convolution.Conv1D.Config(
-                filters=1,
-                kernel_size=2,
-                strides=2,
-                padding='causal',
-                name='conv1',
-            ),
-            convolution.Conv1D.Config(
-                filters=1,
-                kernel_size=2,
-                strides=2,
-                padding='causal',
-                name='conv2',
-            ),
-        ],
-        share_scope=True,
-        name='serial',
-    ).make()
-
-    batch_size, channels = 2, 1
-    x = test_utils.random_sequence(batch_size, 1, channels)
-
-    with self.assertRaises(flax.errors.NameInUseError):
-      self.init_and_bind_layer(key, l, x)
-
-
-class ParallelTest(test_utils.SequenceLayerTest, parameterized.TestCase):
-
-  @parameterized.parameters(
-      utils.CombinationMode.STACK,
-      utils.CombinationMode.ADD,
-      utils.CombinationMode.MEAN,
-  )
-  def test_noop(self, combination):
-    key = jax.random.PRNGKey(1234)
-    l = combinators.Parallel.Config([], combination=combination).make()
-
-    batch_size, time, channels = 2, 5, 1
-    x = test_utils.random_sequence(batch_size, time, channels)
-    l = self.init_and_bind_layer(key, l, x)
-
-    self.assertEqual(l.block_size, 1)
-    self.assertEqual(l.output_ratio, 1)
-    self.assertTrue(l.supports_step)
-    self.assertEqual(l.get_output_shape_for_sequence(x), (1,))
-    self.verify_contract(l, x, training=False)
-    self.assertEmpty(l.variables)
-
-  @parameterized.parameters(
-      utils.CombinationMode.STACK,
-      utils.CombinationMode.ADD,
-      utils.CombinationMode.MEAN,
-  )
-  def test_steppable(self, combination):
-    key = jax.random.PRNGKey(1234)
-    is_stack = combination == utils.CombinationMode.STACK
-    l = combinators.Parallel.Config(
-        [
-            convolution.Conv1D.Config(
-                filters=1, kernel_size=2, strides=2, padding='causal_valid'
-            ),
-            convolution.Conv1D.Config(
-                filters=1, kernel_size=2, strides=2, padding='causal_valid'
-            ),
-            convolution.Conv1D.Config(
-                filters=1, kernel_size=2, strides=2, padding='causal_valid'
-            ),
-        ],
-        combination=combination,
-    ).make()
-
-    batch_size, time, channels = 2, 5, 1
-    x = test_utils.random_sequence(batch_size, time, channels)
-    l = self.init_and_bind_layer(key, l, x)
-
-    self.assertEqual(l.block_size, 2)
-    self.assertEqual(1 / l.output_ratio, 2)
-    self.assertTrue(l.supports_step)
-
-    for time in range(5, 5 + 2 * l.block_size):
-      x = test_utils.random_sequence(batch_size, time, channels)
-      self.assertEqual(
-          l.get_output_shape_for_sequence(x),
-          (3, 1) if is_stack else (1,),
-      )
-      self.verify_contract(l, x, training=False)
-      self.assertLen(l.variables['params'], 3)
-
-  @parameterized.parameters(
-      utils.CombinationMode.STACK,
-      utils.CombinationMode.ADD,
-      utils.CombinationMode.MEAN,
-  )
-  def test_not_steppable(self, combination):
-    key = jax.random.PRNGKey(1234)
-    is_stack = combination == utils.CombinationMode.STACK
-    l = combinators.Parallel.Config(
-        [
-            dense.Dense.Config(1),
-            convolution.Conv1D.Config(
-                filters=1, kernel_size=2, strides=1, padding='same'
-            ),
-        ],
-        combination=combination,
-    ).make()
-
-    batch_size, time, channels = 2, 5, 1
-    x = test_utils.random_sequence(batch_size, time, channels)
-    l = self.init_and_bind_layer(key, l, x)
-
-    self.assertEqual(l.block_size, 1)
-    self.assertEqual(l.output_ratio, 1)
-    self.assertFalse(l.supports_step)
-
-    batch_size, channels = 2, 1
-    for time in range(5, 5 + 2 * l.block_size):
-      x = test_utils.random_sequence(batch_size, time, channels)
-      self.assertEqual(
-          l.get_output_shape_for_sequence(x),
-          (2, 1) if is_stack else (1,),
-      )
-      self.verify_contract(l, x, training=False)
-      self.assertLen(l.variables['params'], 2)
-
-  @parameterized.parameters(
-      utils.CombinationMode.STACK,
-      utils.CombinationMode.ADD,
-      utils.CombinationMode.MEAN,
-  )
-  def test_broadcast(self, combination):
-    key = jax.random.PRNGKey(1234)
-    is_stack = combination == utils.CombinationMode.STACK
-    l = combinators.Parallel.Config(
-        [
-            dense.DenseShaped.Config([1]),
-            convolution.Conv1D.Config(
-                filters=1, kernel_size=2, strides=1, padding='causal_valid'
-            ),
-            convolution.Conv1D.Config(
-                filters=8, kernel_size=2, strides=1, padding='causal_valid'
-            ),
-        ],
-        combination=combination,
-    ).make()
-
-    batch_size, time, channels = 2, 5, 1
-    x = test_utils.random_sequence(batch_size, time, channels)
-    # [1], [1], and [8] broadcast together to form [3, 8].
-
-    l = self.init_and_bind_layer(key, l, x)
-
-    self.assertEqual(l.block_size, 1)
-    self.assertEqual(l.output_ratio, 1)
-    self.assertTrue(l.supports_step)
-
-    self.assertEqual(
-        l.get_output_shape_for_sequence(x),
-        (3, 8) if is_stack else (8,),
-    )
-    self.verify_contract(l, x, training=False)
-    self.assertLen(l.variables['params'], 3)
-
-  def test_dimension_change(self):
-    # Apply a different layer on every index of the last channel.
-    # Then, stack the results to obtain the same shape as the input.
-    l = combinators.Parallel.Config(
-        [
-            simple.Slice.Config(slices=(0,)),
-            simple.Slice.Config(slices=(1,)),
-        ],
-        combination=utils.CombinationMode.STACK,
-    ).make()
-
-    batch_size, time, channels = 3, 5, 2
-    x = test_utils.random_sequence(batch_size, time, channels)
-
-    key = jax.random.PRNGKey(1234)
-    l = self.init_and_bind_layer(key, l, x)
-    y = self.verify_contract(l, x, training=False)
-
-    self.assertSequencesEqual(x, y)
-
-  def test_invalid(self):
-    # Different output ratios.
-    l = combinators.Parallel.Config([
-        convolution.Conv1D.Config(filters=1, kernel_size=2, strides=2),
-        convolution.Conv1D.Config(filters=1, kernel_size=2, strides=1),
-    ]).make()
-    key = jax.random.PRNGKey(1234)
-    batch_size, time, channels = 2, 10, 1
-    x = test_utils.random_sequence(batch_size, time, channels)
-    with self.assertRaises(ValueError):
-      self.init_and_bind_layer(key, l, x)
+class ParallelTest(test_utils.SequenceLayerTest, spec.ParallelTest):
 
   @parameterized.parameters(
       utils.CombinationMode.STACK,
@@ -657,148 +183,10 @@ class ParallelTest(test_utils.SequenceLayerTest, parameterized.TestCase):
     self.assertEqual(y.values.shape, (2, 8, 4, 1) if is_stack else (2, 8, 1))
     self.verify_contract(l, x, training=False)
 
-  def test_share_scope(self):
-    key = jax.random.PRNGKey(1234)
-    l = combinators.Parallel.Config(
-        [
-            convolution.Conv1D.Config(
-                filters=1,
-                kernel_size=2,
-                strides=1,
-                padding='causal',
-                name='conv1',
-            ),
-            convolution.Conv1D.Config(
-                filters=1,
-                kernel_size=2,
-                strides=1,
-                padding='causal',
-                name='conv2',
-            ),
-            combinators.Serial.Config(
-                [
-                    convolution.Conv1D.Config(
-                        filters=1,
-                        kernel_size=2,
-                        strides=1,
-                        padding='causal',
-                        name='conv3',
-                    ),
-                    dense.Dense.Config(1, name='dense'),
-                ],
-            ),
-        ],
-        share_scope=(True, False, True),
-        name='parallel',
-    ).make()
 
-    batch_size, channels = 2, 1
-    x = test_utils.random_sequence(batch_size, 1, channels)
-    l = self.init_and_bind_layer(key, l, x)
+class ResidualTest(test_utils.SequenceLayerTest, spec.ResidualTest):
 
-    self.assertEqual(l.block_size, 1)
-    self.assertEqual(l.output_ratio, 1)
-    self.assertTrue(l.supports_step)
-    self.assertEqual(l.input_latency, 0)
-    self.assertEqual(l.output_latency, 0)
-    self.assertEqual(l.name, 'parallel')
-
-    chex.assert_trees_all_equal_shapes_and_dtypes(
-        flax.core.meta.unbox(l.variables),
-        {
-            'params': {
-                'bias': jnp.zeros((1,)),
-                'kernel': jnp.zeros((2, 1, 1)),
-                'conv2': {
-                    'bias': jnp.zeros((1,)),
-                    'kernel': jnp.zeros((2, 1, 1)),
-                },
-                'conv3': {
-                    'bias': jnp.zeros((1,)),
-                    'kernel': jnp.zeros((2, 1, 1)),
-                },
-                'dense': {
-                    'bias': jnp.zeros((1,)),
-                    'kernel': jnp.zeros((1, 1)),
-                },
-            }
-        },
-    )
-    self.verify_contract(l, x, training=False)
-
-  def test_share_scope_wrong_share_scope_length(self):
-    key = jax.random.PRNGKey(1234)
-    l = combinators.Parallel.Config(
-        [
-            convolution.Conv1D.Config(
-                filters=1,
-                kernel_size=2,
-                strides=1,
-                padding='causal',
-                name='conv1',
-            ),
-            simple.Tanh.Config(),
-        ],
-        share_scope=(True, True, False),
-        name='parallel',
-    ).make()
-
-    batch_size, channels = 2, 1
-    x = test_utils.random_sequence(batch_size, 1, channels)
-
-    with self.assertRaises(ValueError):
-      self.init_and_bind_layer(key, l, x)
-
-  def test_share_scope_param_overlap(self):
-    key = jax.random.PRNGKey(1234)
-    l = combinators.Parallel.Config(
-        [
-            convolution.Conv1D.Config(
-                filters=1,
-                kernel_size=2,
-                strides=1,
-                padding='causal',
-                name='conv1',
-            ),
-            convolution.Conv1D.Config(
-                filters=1,
-                kernel_size=2,
-                strides=1,
-                padding='causal',
-                name='conv2',
-            ),
-        ],
-        share_scope=True,
-        name='residual',
-    ).make()
-
-    batch_size, channels = 2, 1
-    x = test_utils.random_sequence(batch_size, 1, channels)
-
-    with self.assertRaises(flax.errors.NameInUseError):
-      self.init_and_bind_layer(key, l, x)
-
-
-class ResidualTest(test_utils.SequenceLayerTest):
-
-  def test_noop(self):
-    key = jax.random.PRNGKey(1234)
-    l = combinators.Residual.Config([]).make()
-
-    batch_size, time, channels = 2, 5, 1
-    x = test_utils.random_sequence(batch_size, time, channels)
-    l = self.init_and_bind_layer(key, l, x)
-
-    self.assertEqual(l.block_size, 1)
-    self.assertEqual(l.output_ratio, 1)
-    self.assertTrue(l.supports_step)
-    self.assertEqual(l.input_latency, 0)
-    self.assertEqual(l.output_latency, 0)
-    self.assertEqual(l.get_output_shape(x.channel_shape), (1,))
-    self.verify_contract(l, x, training=False)
-    self.assertEmpty(jax.tree_util.tree_leaves(l.variables))
-
-  def test_residual(self):
+  def test_residual_param_tree(self):
     key = jax.random.PRNGKey(1234)
     l = combinators.Residual.Config(
         [
@@ -836,17 +224,8 @@ class ResidualTest(test_utils.SequenceLayerTest):
         name='residual',
     ).make()
 
-    batch_size, channels = 2, 1
-    x = test_utils.random_sequence(batch_size, 1, channels)
+    x = test_utils.random_sequence(2, 1, 1)
     l = self.init_and_bind_layer(key, l, x)
-
-    self.assertEqual(l.block_size, 1)
-    self.assertEqual(1 / l.output_ratio, 1)
-    self.assertTrue(l.supports_step)
-    self.assertEqual(l.input_latency, 0)
-    self.assertEqual(l.output_latency, 0)
-    self.assertEqual(l.name, 'residual')
-
     chex.assert_trees_all_equal_shapes_and_dtypes(
         flax.core.meta.unbox(l.variables),
         {
@@ -873,153 +252,6 @@ class ResidualTest(test_utils.SequenceLayerTest):
         },
     )
 
-    for i in range(2 * l.block_size):
-      time = i + 1
-      x = test_utils.random_sequence(batch_size, time, channels)
-      self.assertEqual(l.get_output_shape(x.channel_shape), (1,))
-      self.verify_contract(l, x, training=False)
-
-  def test_residual_function(self):
-    key = jax.random.PRNGKey(1234)
-
-    class ResidualFunction(combinators.Residual):
-
-      @dataclasses.dataclass(frozen=True)
-      class Config(combinators.Residual.Config):
-
-        def make(self):
-          return ResidualFunction(self)
-
-      def residual_function(
-          self, y_body: types.Sequence, y_shortcut: types.Sequence
-      ) -> types.Sequence:
-        return types.Sequence(
-            y_body.values - y_shortcut.values,
-            utils.combine_mask(y_body.mask, y_shortcut.mask),
-        )
-
-    l = ResidualFunction.Config(
-        [simple.Scale.Config(5)],
-        shortcut_layers=[simple.Scale.Config(3)],
-        name='residual',
-    ).make()
-
-    batch_size, channels = 2, 1
-    x = test_utils.random_sequence(batch_size, 1, channels)
-    l = self.init_and_bind_layer(key, l, x)
-    y = self.verify_contract(l, x, training=False)
-
-    self.assertSequencesClose(y, x.apply_values(lambda v: 2 * v).mask_invalid())
-
-  def test_non_steppable(self):
-    l = combinators.Residual.Config([
-        convolution.Conv1D.Config(
-            filters=1, kernel_size=2, strides=1, padding='causal_valid'
-        ),
-        test_utils.NonSteppableLayer.Config(),
-    ]).make()
-    key = jax.random.PRNGKey(1234)
-    x = test_utils.random_sequence(1, 1, 1)
-    l = self.init_and_bind_layer(key, l, x)
-    self.assertFalse(l.supports_step)
-
-  def test_output_ratio_mismatch(self):
-
-    key = jax.random.PRNGKey(1234)
-    x = test_utils.random_sequence(1, 1, 1)
-
-    l = combinators.Residual.Config(
-        [
-            convolution.Conv1D.Config(
-                filters=1, kernel_size=2, strides=2, padding='causal_valid'
-            ),
-        ],
-        shortcut_layers=[
-            convolution.Conv1D.Config(
-                filters=1, kernel_size=2, strides=2, padding='causal_valid'
-            ),
-        ],
-    ).make()
-    self.init_and_bind_layer(key, l, x)
-
-    l = combinators.Residual.Config([
-        convolution.Conv1D.Config(
-            filters=1, kernel_size=2, strides=2, padding='causal_valid'
-        ),
-    ]).make()
-    with self.assertRaises(ValueError):
-      self.init_and_bind_layer(key, l, x)
-
-  def test_shortcut_latency(self):
-    key = jax.random.PRNGKey(1234)
-    x = test_utils.random_sequence(1, 1, 1)
-    l = combinators.Residual.Config(
-        [
-            convolution.Conv1D.Config(
-                filters=1,
-                kernel_size=5,
-                strides=3,
-                padding='reverse_causal_valid',
-            ),
-        ],
-        shortcut_layers=[
-            convolution.Conv1D.Config(
-                filters=1,
-                kernel_size=5,
-                strides=3,
-                padding='reverse_causal_valid',
-            ),
-        ],
-    ).make()
-    l = self.init_and_bind_layer(key, l, x)
-    self.assertEqual(l.input_latency, 4)
-    self.assertEqual(l.output_latency, 1)
-
-    l = combinators.Residual.Config(
-        [
-            convolution.Conv1D.Config(
-                filters=1,
-                kernel_size=5,
-                strides=3,
-                padding='reverse_causal_valid',
-            ),
-        ],
-        shortcut_layers=[
-            convolution.Conv1D.Config(
-                filters=1,
-                kernel_size=3,
-                strides=3,
-                padding='reverse_causal_valid',
-            )
-        ],
-    ).make()
-
-    # Input latency of shortcut and body do not match.
-    with self.assertRaises(ValueError):
-      self.init_and_bind_layer(key, l, x)
-
-  def test_constants(self):
-    """Residual passes constants to its sublayers."""
-    key = jax.random.PRNGKey(1234)
-    x = test_utils.random_sequence(2, 3, 5)
-    l = combinators.Residual.Config(
-        [test_utils.AssertConstantsLayer.Config()],
-        shortcut_layers=[test_utils.AssertConstantsLayer.Config()],
-    ).make()
-    constants = {'test': jnp.zeros(())}
-    l = self.init_and_bind_layer(key, l, x, constants=constants)
-    with self.assertRaises(ValueError):
-      l.get_initial_state(1, x.channel_spec, training=False)
-    state = l.get_initial_state(
-        1, x.channel_spec, training=False, constants=constants
-    )
-    with self.assertRaises(ValueError):
-      l.layer(x, training=True)
-    with self.assertRaises(ValueError):
-      l.step(x, state, training=True)
-    l.layer(x, training=True, constants=constants)
-    l.step(x, state, training=True, constants=constants)
-
   def test_emits(self):
     key = jax.random.PRNGKey(1234)
     l = combinators.Residual.Config(
@@ -1036,126 +268,43 @@ class ResidualTest(test_utils.SequenceLayerTest):
     chex.assert_trees_all_equal(y.values, 2.0 * body_emits['emit'].values)
     self.verify_contract(l, x, training=False)
 
-  def test_changes_shape_and_type(self):
-    key = jax.random.PRNGKey(1234)
-    l = combinators.Residual.Config(
-        [
-            dense.DenseShaped.Config([7, 11]),
-            simple.Cast.Config(jnp.float16),
-        ],
-        shortcut_layers=[
-            dense.DenseShaped.Config([7, 11]),
-            simple.Cast.Config(jnp.float16),
-        ],
-    ).make()
 
-    x = test_utils.random_sequence(2, 3, 5)
-    l = self.init_and_bind_layer(key, l, x)
-    self.verify_contract(l, x, training=False)
+class ShareScopeTest(test_utils.SequenceLayerTest):
+  """Tests `share_scope` on the multi-child combinators."""
 
-    self.assertEqual(l.get_output_shape_for_sequence(x), (7, 11))
-    self.assertEqual(l.get_output_dtype(x.dtype), jnp.float16)
-    self.assertEqual(l.block_size, 1)
-    self.assertEqual(l.output_ratio, 1)
-    self.assertTrue(l.supports_step)
-
-  @parameterized.parameters(
-      (jnp.float32, jnp.float32, jnp.float32, jnp.float32),
-      (jnp.float32, jnp.bfloat16, jnp.float32, jnp.float32),
-      (jnp.float32, jnp.bfloat16, jnp.bfloat16, jnp.bfloat16),
-      (jnp.int8, jnp.int32, jnp.int8, jnp.int32),
-      (jnp.int8, jnp.float32, jnp.int8, jnp.float32),
+  @parameterized.named_parameters(
+      ('serial', combinators.Serial),
+      ('parallel', combinators.Parallel),
+      ('residual', combinators.Residual),
   )
-  def test_dtype_promotion(
-      self, input_dtype, residual_dtype, shortcut_dtype, expected_output_dtype
-  ):
-    l = (
-        combinators.Residual.Config(
-            [
-                simple.Cast.Config(residual_dtype),
-            ],
-            shortcut_layers=[
-                simple.Cast.Config(shortcut_dtype),
-            ],
-        )
-        .make()
-        .bind({})
-    )
+  def test_share_scope(self, combinator):
+    def conv(name):
+      return convolution.Conv1D.Config(
+          filters=1, kernel_size=2, strides=1, padding='causal', name=name
+      )
 
-    x = test_utils.random_sequence(2, 3, 5, dtype=input_dtype)
-    y = l.layer(x, training=False)
-
-    self.assertEqual(l.get_output_dtype(x.dtype), expected_output_dtype)
-    self.assertEqual(y.dtype, expected_output_dtype)
-    test_receptive_field = (
-        jnp.issubdtype(input_dtype, jnp.inexact)
-        and jnp.issubdtype(residual_dtype, jnp.inexact)
-        and jnp.issubdtype(shortcut_dtype, jnp.inexact)
-    )
-    self.verify_contract(
-        l, x, training=False, test_receptive_field=test_receptive_field
-    )
-
-  def test_share_scope(self):
-    key = jax.random.PRNGKey(1234)
-    l = combinators.Residual.Config(
+    l = combinator.Config(
         [
-            convolution.Conv1D.Config(
-                filters=1,
-                kernel_size=2,
-                strides=1,
-                padding='causal',
-                name='conv1',
-            ),
-            convolution.Conv1D.Config(
-                filters=1,
-                kernel_size=2,
-                strides=1,
-                padding='causal',
-                name='conv2',
-            ),
+            conv('conv1'),
+            conv('conv2'),
             combinators.Serial.Config(
-                [
-                    convolution.Conv1D.Config(
-                        filters=1,
-                        kernel_size=2,
-                        strides=1,
-                        padding='causal',
-                        name='conv3',
-                    ),
-                    dense.Dense.Config(1, name='dense'),
-                ],
+                [conv('conv3'), dense.Dense.Config(1, name='dense')]
             ),
         ],
         share_scope=(True, False, True),
-        name='residual',
     ).make()
-
-    batch_size, channels = 2, 1
-    x = test_utils.random_sequence(batch_size, 1, channels)
-    l = self.init_and_bind_layer(key, l, x)
-
-    self.assertEqual(l.block_size, 1)
-    self.assertEqual(l.output_ratio, 1)
-    self.assertTrue(l.supports_step)
-    self.assertEqual(l.input_latency, 0)
-    self.assertEqual(l.output_latency, 0)
-    self.assertEqual(l.name, 'residual')
-
+    x = test_utils.random_sequence(2, 1, 1)
+    l = self.init_and_bind_layer(jax.random.PRNGKey(1234), l, x)
+    conv_params = {'bias': jnp.zeros((1,)), 'kernel': jnp.zeros((2, 1, 1))}
+    # Shared children write into the combinator's own scope: conv1 directly,
+    # and the inner Serial's children conv3 and dense by name.
     chex.assert_trees_all_equal_shapes_and_dtypes(
         flax.core.meta.unbox(l.variables),
         {
             'params': {
-                'bias': jnp.zeros((1,)),
-                'kernel': jnp.zeros((2, 1, 1)),
-                'conv2': {
-                    'bias': jnp.zeros((1,)),
-                    'kernel': jnp.zeros((2, 1, 1)),
-                },
-                'conv3': {
-                    'bias': jnp.zeros((1,)),
-                    'kernel': jnp.zeros((2, 1, 1)),
-                },
+                **conv_params,
+                'conv2': conv_params,
+                'conv3': conv_params,
                 'dense': {
                     'bias': jnp.zeros((1,)),
                     'kernel': jnp.zeros((1, 1)),
@@ -1165,57 +314,43 @@ class ResidualTest(test_utils.SequenceLayerTest):
     )
     self.verify_contract(l, x, training=False)
 
-  def test_share_scope_wrong_share_scope_length(self):
-    key = jax.random.PRNGKey(1234)
-    l = combinators.Residual.Config(
+  @parameterized.named_parameters(
+      ('serial', combinators.Serial),
+      ('parallel', combinators.Parallel),
+      ('residual', combinators.Residual),
+  )
+  def test_share_scope_param_overlap(self, combinator):
+    conv = convolution.Conv1D.Config(
+        filters=1, kernel_size=2, strides=1, padding='causal'
+    )
+    l = combinator.Config(
         [
-            convolution.Conv1D.Config(
-                filters=1,
-                kernel_size=2,
-                strides=1,
-                padding='causal',
-                name='conv1',
-            ),
-            simple.Tanh.Config(),
-        ],
-        share_scope=(True, True, False),
-        name='residual',
-    ).make()
-
-    batch_size, channels = 2, 1
-    x = test_utils.random_sequence(batch_size, 1, channels)
-
-    with self.assertRaises(ValueError):
-      self.init_and_bind_layer(key, l, x)
-
-  def test_share_scope_param_overlap(self):
-    key = jax.random.PRNGKey(1234)
-    l = combinators.Residual.Config(
-        [
-            convolution.Conv1D.Config(
-                filters=1,
-                kernel_size=2,
-                strides=1,
-                padding='causal',
-                name='conv1',
-            ),
-            convolution.Conv1D.Config(
-                filters=1,
-                kernel_size=2,
-                strides=1,
-                padding='causal',
-                name='conv2',
-            ),
+            dataclasses.replace(conv, name='conv1'),
+            dataclasses.replace(conv, name='conv2'),
         ],
         share_scope=True,
-        name='residual',
     ).make()
-
-    batch_size, channels = 2, 1
-    x = test_utils.random_sequence(batch_size, 1, channels)
-
+    x = test_utils.random_sequence(2, 1, 1)
     with self.assertRaises(flax.errors.NameInUseError):
-      self.init_and_bind_layer(key, l, x)
+      self.init_and_bind_layer(jax.random.PRNGKey(1234), l, x)
+
+  @parameterized.named_parameters(
+      ('serial', combinators.Serial),
+      ('parallel', combinators.Parallel),
+      ('residual', combinators.Residual),
+  )
+  def test_share_scope_wrong_share_scope_length(self, combinator):
+    with self.assertRaises(ValueError):
+      layer = combinator.Config(
+          [
+              convolution.Conv1D.Config(
+                  filters=1, kernel_size=2, strides=1, padding='causal'
+              ),
+              simple.Tanh.Config(),
+          ],
+          share_scope=(True, True, False),
+      ).make()
+      self.init_layer(layer, self.random_sequence(2, 1, 1))
 
 
 class _InvalidateLastTimestep(
@@ -2538,7 +1673,25 @@ class _ScalarEmitLayer(
     return y, self._scale * jnp.sum(y.values)
 
 
-class RepeatTest(test_utils.SequenceLayerTest, parameterized.TestCase):
+class RepeatTest(test_utils.SequenceLayerTest, spec.RepeatTest):
+
+  def assert_matches_sliced_child(self, l, x, y, scope, constants=None):
+    """Checks `y` against running `l`'s child with each repeat's parameters."""
+    child = l.config.layer.make()
+    child_params = {
+        'params': flax.core.meta.unbox(l.variables)['params'][scope]
+    }
+    y_manual = x
+    for i in range(l.config.num_repeats):
+      vars_i = jax.tree_util.tree_map(lambda v, i=i: v[i], child_params)
+      y_manual = child.apply(
+          vars_i,
+          y_manual,
+          training=False,
+          constants=constants,
+          method=child.layer,
+      )
+    self.assertSequencesClose(y, y_manual.mask_invalid())
 
   @parameterized.parameters(True, False)
   def test_repeat_dense(self, remat):
@@ -2583,18 +1736,7 @@ class RepeatTest(test_utils.SequenceLayerTest, parameterized.TestCase):
     self.assertNotAllClose(bias[0], bias[1])
 
     y = self.verify_contract(l, x, training=False)
-
-    # Construct layer manually and verify that execution is the same as running
-    # it serially with sliced variables.
-    child = l.config.layer.make()
-    y_manual = x
-    child_params = {'params': l.variables['params']['dense']}
-    for i in range(l.config.num_repeats):
-      vars_i = jax.tree_util.tree_map(lambda v: v[i], child_params)  # pylint: disable=cell-var-from-loop
-      y_manual = child.apply(
-          vars_i, y_manual, training=False, method=child.layer
-      )
-    self.assertSequencesClose(y, y_manual.mask_invalid())
+    self.assert_matches_sliced_child(l, x, y, 'dense')
 
   @parameterized.parameters(2, 3)
   def test_conv1d(self, num_repeats):
@@ -2646,111 +1788,27 @@ class RepeatTest(test_utils.SequenceLayerTest, parameterized.TestCase):
     self.assertNotAllClose(bias[0], bias[1])
 
     y = self.verify_contract(l, x, training=False)
+    self.assert_matches_sliced_child(l, x, y, 'conv')
 
-    # Construct layer manually and verify that execution is the same as running
-    # it serially with sliced variables.
-    child = l.config.layer.make()
-    y_manual = x
-    child_params = {'params': variables['params']['conv']}
-    for i in range(l.config.num_repeats):
-      vars_i = jax.tree_util.tree_map(lambda v: v[i], child_params)  # pylint: disable=cell-var-from-loop
-      y_manual = child.apply(
-          vars_i, y_manual, training=False, method=child.layer
-      )
-    self.assertSequencesClose(y, y_manual.mask_invalid())
-
-  @parameterized.product(
-      num_repeats=(1, 2, 3, 4),
-      # Conv1D (input, output) latencies of (2, 2) and (2, 0).
-      padding=('reverse_causal_valid', 'semicausal_full'),
-  )
-  def test_latency_matches_serial(
-      self, num_repeats: int, padding: types.PaddingModeString
-  ):
-    child = convolution.Conv1D.Config(5, kernel_size=3, padding=padding)
-    # Latencies do not depend on variables, so skip initialization.
-    repeat = (
-        combinators.Repeat.Config(child, num_repeats=num_repeats)
-        .make()
-        .bind({})
+  def test_block_size_matches_serial_bidirectional(self):
+    child = combinators.Bidirectional.Config(
+        forward=combinators.Serial.Config(
+            [simple.Upsample1D.Config(2), simple.Downsample1D.Config(3)]
+        ),
+        backward=combinators.Serial.Config(
+            [simple.Upsample1D.Config(2), simple.Downsample1D.Config(3)]
+        ),
     )
-    serial = combinators.Serial.Config([child] * num_repeats).make().bind({})
-    self.assertEqual(repeat.input_latency, serial.input_latency)
-    self.assertEqual(repeat.output_latency, serial.output_latency)
-
-  @parameterized.named_parameters(
-      ('unit_block_size_rate_one', simple.Identity.Config(), (1, 1, 1)),
-      (
-          'rate_one_downsample_then_upsample',
-          combinators.Serial.Config(
-              [simple.Downsample1D.Config(3), simple.Upsample1D.Config(3)]
-          ),
-          (3, 3, 3),
-      ),
-      (
-          'rate_one_upsample_then_downsample',
-          combinators.Serial.Config(
-              [simple.Upsample1D.Config(3), simple.Downsample1D.Config(3)]
-          ),
-          (1, 1, 1),
-      ),
-      ('downsample_rate_2', simple.Downsample1D.Config(2), (2, 4, 8)),
-      ('downsample_rate_3', simple.Downsample1D.Config(3), (3, 9, 27)),
-      ('upsample_rate_2', simple.Upsample1D.Config(2), (1, 1, 1)),
-      (
-          'upsample_with_block_size_2',
-          combinators.Serial.Config(
-              [simple.Downsample1D.Config(2), simple.Upsample1D.Config(4)]
-          ),
-          (2, 2, 2),
-      ),
-      (
-          'fractional_downsampling_2_over_3',
-          combinators.Serial.Config(
-              [simple.Upsample1D.Config(2), simple.Downsample1D.Config(3)]
-          ),
-          (3, 9, 27),
-      ),
-      (
-          'fractional_upsampling_3_over_2',
-          combinators.Serial.Config(
-              [simple.Upsample1D.Config(3), simple.Downsample1D.Config(2)]
-          ),
-          (2, 4, 8),
-      ),
-      (
-          'non_steppable_fractional_ratio',
-          combinators.Bidirectional.Config(
-              forward=combinators.Serial.Config(
-                  [simple.Upsample1D.Config(2), simple.Downsample1D.Config(3)]
-              ),
-              backward=combinators.Serial.Config(
-                  [simple.Upsample1D.Config(2), simple.Downsample1D.Config(3)]
-              ),
-          ),
-          (1, 3, 9),
-      ),
-  )
-  def test_block_size_matches_serial(
-      self,
-      child: types.SequenceLayerConfig,
-      expected_block_sizes: tuple[int, ...],
-  ):
-    for num_repeats, expected_block_size in enumerate(
-        expected_block_sizes, start=1
-    ):
-      with self.subTest(num_repeats=num_repeats):
-        repeat = (
-            combinators.Repeat.Config(child, num_repeats=num_repeats)
-            .make()
-            .bind({})
-        )
-        serial = (
-            combinators.Serial.Config([child] * num_repeats).make().bind({})
-        )
-        self.assertEqual(repeat.block_size, expected_block_size)
-        self.assertEqual(repeat.block_size, serial.block_size)
-        self.assertEqual(repeat.output_ratio, serial.output_ratio)
+    for num_repeats, expected_block_size in enumerate((1, 3, 9), start=1):
+      repeat = (
+          combinators.Repeat.Config(child, num_repeats=num_repeats)
+          .make()
+          .bind({})
+      )
+      serial = combinators.Serial.Config([child] * num_repeats).make().bind({})
+      self.assertEqual(repeat.block_size, expected_block_size)
+      self.assertEqual(repeat.block_size, serial.block_size)
+      self.assertEqual(repeat.output_ratio, serial.output_ratio)
 
   @parameterized.product(
       num_repeats=(1, 2, 3),
@@ -2780,23 +1838,10 @@ class RepeatTest(test_utils.SequenceLayerTest, parameterized.TestCase):
 
     x = test_utils.random_sequence(2, 24, 5)
     l = self.init_and_bind_layer(key, l, x)
-
-    self.assertEqual(l.block_size, 3)
-    self.assertEqual(l.output_ratio, 1)
-    self.assertTrue(l.supports_step)
-
+    # `spec.RepeatTest.test_non_unit_block_size_contract` checks the block size
+    # and output ratio of this layer.
     y = self.verify_contract(l, x, training=False)
-
-    variables = flax.core.meta.unbox(l.variables)
-    child = l.config.layer.make()
-    y_manual = x
-    child_params = {'params': variables['params']['serial']}
-    for i in range(num_repeats):
-      vars_i = jax.tree_util.tree_map(lambda v: v[i], child_params)  # pylint: disable=cell-var-from-loop
-      y_manual = child.apply(
-          vars_i, y_manual, training=False, method=child.layer
-      )
-    self.assertSequencesClose(y, y_manual.mask_invalid())
+    self.assert_matches_sliced_child(l, x, y, 'serial')
 
   def test_dot_product_self_attention(self):
     key = jax.random.PRNGKey(1234)
@@ -2858,18 +1903,7 @@ class RepeatTest(test_utils.SequenceLayerTest, parameterized.TestCase):
     self.assertAllEqual(per_dim_scale[0], per_dim_scale[1])
 
     y = self.verify_contract(l, x, training=False)
-
-    # Construct layer manually and verify that execution is the same as running
-    # it serially with sliced variables.
-    child = l.config.layer.make()
-    y_manual = x
-    child_params = {'params': variables['params']['serial']}
-    for i in range(l.config.num_repeats):
-      vars_i = jax.tree_util.tree_map(lambda v: v[i], child_params)  # pylint: disable=cell-var-from-loop
-      y_manual = child.apply(
-          vars_i, y_manual, training=False, method=child.layer
-      )
-    self.assertSequencesClose(y, y_manual.mask_invalid())
+    self.assert_matches_sliced_child(l, x, y, 'serial')
 
   def test_batch_norm(self):
     """Tests that variable collections other than "params" are scanned."""
@@ -3127,7 +2161,6 @@ class RepeatTest(test_utils.SequenceLayerTest, parameterized.TestCase):
     self.assertNotAllClose(inner_conv_kernel[0], inner_conv_kernel[1])
     self.assertNotAllClose(inner_conv_kernel[0, 0], inner_conv_kernel[0, 1])
     self.assertNotAllClose(inner_conv_bias[0], inner_conv_bias[1])
-    self.assertNotAllClose(inner_conv_bias[0], inner_conv_bias[1])
     self.assertNotAllClose(inner_conv_bias[0, 0], inner_conv_bias[0, 1])
     outer_conv_kernel = variables['params']['serial']['conv']['kernel']
     outer_conv_bias = variables['params']['serial']['conv']['bias']
@@ -3234,21 +2267,7 @@ class RepeatTest(test_utils.SequenceLayerTest, parameterized.TestCase):
             l, x, training=False, constants=constants, jit=True
         )
 
-      # Construct layer manually and verify that execution is the same as
-      # running it serially with sliced variables.
-      child = l.config.layer.make()
-      y_manual = x
-      child_params = {'params': variables['params']['serial']}
-      for i in range(l.config.num_repeats):
-        vars_i = jax.tree_util.tree_map(lambda v: v[i], child_params)  # pylint: disable=cell-var-from-loop
-        y_manual = child.apply(
-            vars_i,
-            y_manual,
-            training=False,
-            constants=constants,
-            method=child.layer,
-        )
-      self.assertSequencesClose(y, y_manual.mask_invalid())
+      self.assert_matches_sliced_child(l, x, y, 'serial', constants=constants)
 
   @parameterized.product(
       unroll_layer=(True, False),
@@ -3722,54 +2741,21 @@ class CheckpointGradientTest(test_utils.SequenceLayerTest):
 
 
 class ParallelChannelsTest(
-    test_utils.SequenceLayerTest, parameterized.TestCase
+    test_utils.SequenceLayerTest, spec.ParallelChannelsTest
 ):
-  """Tests for ParallelChannels."""
+  """Tests for ParallelChannels (inherits shared behaviors + Flax scope check)."""
 
-  @parameterized.product(
-      combination=(
-          utils.CombinationMode.STACK,
-          utils.CombinationMode.CONCAT,
-          utils.CombinationMode.ADD,
-          utils.CombinationMode.MEAN,
-      ),
-      padding=('reverse_causal', 'same'),
-  )
-  def test_combination(self, combination, padding):
+  def test_shared_scope_param_tree(self):
     key = jax.random.PRNGKey(1234)
     l = combinators.ParallelChannels.Config(
         convolution.Conv1D.Config(
-            8, kernel_size=3, strides=2, padding=padding, name='conv'
+            8, kernel_size=3, strides=2, padding='reverse_causal', name='conv'
         ),
         num_groups=3,
-        combination=combination,
         name='parallel_channels',
     ).make()
     x = test_utils.random_sequence(2, 12, 9, low_length=6)
     l = self.init_and_bind_layer(key, l, x)
-
-    match combination:
-      case utils.CombinationMode.STACK:
-        expected_shape = (3, 8)
-      case utils.CombinationMode.CONCAT:
-        expected_shape = (24,)
-      case utils.CombinationMode.ADD:
-        expected_shape = (8,)
-      case utils.CombinationMode.MEAN:
-        expected_shape = (8,)
-      case _:
-        raise ValueError(f'Unsupported combination: {combination}')
-    self.assertEqual(l.get_output_shape_for_sequence(x), expected_shape)
-    self.assertEqual(l.get_output_dtype(x.dtype), jnp.float32)
-
-    self.assertEqual(l.block_size, 2)
-    self.assertEqual(1 / l.output_ratio, 2)
-    self.assertEqual(l.supports_step, padding == 'reverse_causal')
-    if padding == 'reverse_causal':
-      self.assertEqual(l.input_latency, 2)
-      self.assertEqual(l.output_latency, 1)
-    self.assertEqual(l.name, 'parallel_channels')
-
     chex.assert_trees_all_equal_shapes_and_dtypes(
         flax.core.meta.unbox(l.variables),
         {
@@ -3779,76 +2765,6 @@ class ParallelChannelsTest(
             }
         },
     )
-
-    self.verify_contract(l, x, training=False)
-
-  @parameterized.parameters(
-      utils.CombinationMode.STACK,
-      utils.CombinationMode.CONCAT,
-      utils.CombinationMode.ADD,
-      utils.CombinationMode.MEAN,
-  )
-  def test_2d_output(self, combination):
-    key = jax.random.PRNGKey(1234)
-    l = combinators.ParallelChannels.Config(
-        dense.DenseShaped.Config([], name='dense'),
-        num_groups=3,
-        combination=combination,
-        name='parallel_channels',
-    ).make()
-    x = test_utils.random_sequence(2, 12, 9, low_length=6)
-    l = self.init_and_bind_layer(key, l, x)
-
-    match combination:
-      case utils.CombinationMode.STACK:
-        expected_shape = (3,)
-      case utils.CombinationMode.CONCAT:
-        expected_shape = (3,)
-      case utils.CombinationMode.ADD:
-        expected_shape = ()
-      case utils.CombinationMode.MEAN:
-        expected_shape = ()
-      case _:
-        raise ValueError(f'Unsupported combination: {combination}')
-    self.assertEqual(l.get_output_shape_for_sequence(x), expected_shape)
-    self.assertEqual(l.get_output_dtype(x.dtype), jnp.float32)
-
-    self.assertEqual(l.block_size, 1)
-    self.assertEqual(l.output_ratio, 1)
-    self.assertTrue(l.supports_step)
-    self.assertEqual(l.input_latency, 0)
-    self.assertEqual(l.output_latency, 0)
-    self.assertEqual(l.name, 'parallel_channels')
-
-    chex.assert_trees_all_equal_shapes_and_dtypes(
-        flax.core.meta.unbox(l.variables),
-        {
-            'params': {
-                'bias': jnp.zeros((1,)),
-                'kernel': jnp.zeros((3, 1)),
-            }
-        },
-    )
-
-    self.verify_contract(l, x, training=False)
-
-  def test_wrong_channel_shape(self):
-    key = jax.random.PRNGKey(1234)
-    l = combinators.ParallelChannels.Config(
-        convolution.Conv1D.Config(
-            8, kernel_size=3, strides=2, padding='reverse_causal', name='conv'
-        ),
-        num_groups=3,
-        name='parallel_channels',
-    ).make()
-
-    with self.assertRaises(ValueError):
-      x = test_utils.random_sequence(2, 12)
-      self.init_and_bind_layer(key, l, x)
-
-    with self.assertRaises(ValueError):
-      x = test_utils.random_sequence(2, 12, 8)
-      self.init_and_bind_layer(key, l, x)
 
 
 class BlockwiseTest(test_utils.SequenceLayerTest):

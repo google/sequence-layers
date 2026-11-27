@@ -14,9 +14,12 @@
 """Internal utilities shared across MLX sequence layer modules."""
 
 from collections.abc import Callable, Sequence as TypingSequence
+import enum
+import fractions
 import functools
+import math
 import operator
-from typing import cast
+from typing import Any, cast
 
 import mlx.core as mx
 from sequence_layers.mlx import typing
@@ -319,7 +322,7 @@ def sequence_broadcast_product(*seqs: types.Sequence) -> types.Sequence:
 
 
 def sequence_broadcast_concat(*seqs: types.Sequence) -> types.Sequence:
-  """Broadcasts outer channel axes and concatenates on `axis=-1`."""
+  """Broadcasts outer channel axes and concatenates sequences on `axis=-1`."""
   reshaped = _reshape_for_broadcast(*seqs)
   channel_outer_bcast = tuple(
       mx.broadcast_shapes(*(x.channel_shape[:-1] for x in reshaped))
@@ -346,3 +349,332 @@ def sequence_broadcast_affine(
   values = x_s.values * scale_s.values + shift_s.values
   mask = combine_mask(x.mask, scale.mask, shift.mask)
   return types.Sequence(values, mask)
+
+
+class CombinationMode(enum.Enum):
+  """The type of combination to perform across parallel sequence branches."""
+
+  STACK = 1
+  CONCAT = 2
+  ADD = 3
+  MEAN = 4
+  PRODUCT = 5
+
+
+def insert_with_unique_key(
+    emits: dict[str, types.Emits], key: str, value: types.Emits
+) -> str:
+  """Inserts `value` into `emits` with a unique key prefixed by `key`."""
+  if key not in emits:
+    emits[key] = value
+    return key
+  i = 1
+  while True:
+    unique_key = f'{key}_{i}'
+    if unique_key not in emits:
+      emits[unique_key] = value
+      return unique_key
+    i += 1
+
+
+def sequence_broadcast_mean(*seqs: types.Sequence) -> types.Sequence:
+  """Broadcast-averages sequences with right-aligned channel dimensions."""
+  return sequence_broadcast_add(*seqs).apply_values_masked(
+      lambda v: v / len(seqs)
+  )
+
+
+def _broadcast_shapes(*shapes: types.ShapeLike) -> types.Shape:
+  if not shapes:
+    return ()
+  return tuple(mx.broadcast_shapes(*(tuple(s) for s in shapes)))
+
+
+def sequence_broadcast_stack(*seqs: types.Sequence) -> types.Sequence:
+  """Broadcast-stacks sequences into a new leading channel axis (`axis=2`)."""
+  reshaped = _reshape_for_broadcast(*seqs)
+  broadcasted_channel_shape = _broadcast_shapes(
+      *(x.channel_shape for x in reshaped)
+  )
+  batch_time = tuple(mx.broadcast_shapes(*(x.shape[:2] for x in reshaped)))
+
+  def _broadcast_channel_shape(values: mx.array) -> mx.array:
+    return mx.broadcast_to(values, batch_time + broadcasted_channel_shape)
+
+  return types.Sequence(
+      mx.stack([_broadcast_channel_shape(x.values) for x in reshaped], axis=2),
+      combine_mask(*(x.mask for x in reshaped)),
+  )
+
+
+def sequence_broadcast_combine(
+    mode: CombinationMode, *seqs: types.Sequence
+) -> types.Sequence:
+  """Combines sequences according to `mode`."""
+  match mode:
+    case CombinationMode.STACK:
+      return sequence_broadcast_stack(*seqs)
+    case CombinationMode.CONCAT:
+      return sequence_broadcast_concat(*seqs)
+    case CombinationMode.ADD:
+      return sequence_broadcast_add(*seqs)
+    case CombinationMode.MEAN:
+      return sequence_broadcast_mean(*seqs)
+    case CombinationMode.PRODUCT:
+      return sequence_broadcast_product(*seqs)
+    case _:
+      raise NotImplementedError(
+          f'Unknown combination: {mode}; expected one of'
+          f' {[m.name for m in CombinationMode]}.'
+      )
+
+
+def sequence_broadcast_combine_output_channel_shape(
+    mode: CombinationMode, *channel_shapes: types.ShapeLike
+) -> types.Shape:
+  """Computes the output channel shape for `mode` and `channel_shapes`."""
+  tuples = tuple(tuple(x) for x in channel_shapes)
+  max_dims = max(len(x) for x in tuples)
+  padded = tuple((1,) * (max_dims - len(x)) + x for x in tuples)
+
+  match mode:
+    case CombinationMode.STACK:
+      return (len(padded),) + _broadcast_shapes(*padded)
+    case CombinationMode.CONCAT:
+      outer = _broadcast_shapes(*(x[:-1] for x in padded))
+      if not outer:
+        padded = tuple(x if x else (1,) for x in padded)
+      final_dim = sum(x[-1] for x in padded)
+      return outer + (final_dim,)
+    case CombinationMode.ADD | CombinationMode.MEAN | CombinationMode.PRODUCT:
+      return _broadcast_shapes(*padded)
+    case _:
+      raise NotImplementedError(
+          f'Unknown combination: {mode}; expected one of'
+          f' {[m.name for m in CombinationMode]}.'
+      )
+
+
+def sequence_split(
+    seq: types.Sequence,
+    indices_or_sections: int | TypingSequence[int],
+    axis: int = 0,
+) -> list[types.Sequence]:
+  """Splits `seq` along `axis`, preserving the concrete `Sequence` subclass."""
+  resolved = axis + seq.ndim if (-seq.ndim <= axis < 0) else axis
+  if resolved < 0 or resolved >= seq.ndim:
+    raise ValueError(f'Invalid axis for sequence_split: {axis=} {seq.ndim=}')
+  sections: Any = (
+      indices_or_sections
+      if isinstance(indices_or_sections, int)
+      else list(indices_or_sections)
+  )
+  x_values = mx.split(seq.values, sections, axis=resolved)
+  x_masks = (
+      mx.split(seq.mask, sections, axis=resolved)
+      if resolved < 2
+      else [seq.mask] * len(x_values)
+  )
+  return [type(seq)(v, m) for v, m in zip(x_values, x_masks, strict=True)]
+
+
+def serial_block_size(layers: TypingSequence[types.SequenceLayer]) -> int:
+  """Returns the block size of a serial combination of layers."""
+  block_size = fractions.Fraction(1)
+  output_ratio = fractions.Fraction(1)
+
+  for child_layer in layers:
+    layer_output_ratio = child_layer.output_ratio
+    layer_block_size = child_layer.block_size
+    block_size = (
+        fractions.Fraction(
+            math.lcm((block_size * output_ratio).numerator, layer_block_size)
+        )
+        / output_ratio
+    )
+    assert block_size.denominator == 1
+    output_ratio *= layer_output_ratio
+
+  return block_size.numerator
+
+
+def serial_output_ratio(
+    layers: TypingSequence[types.SequenceLayer],
+) -> fractions.Fraction:
+  """Returns the output ratio of a serial combination of layers."""
+  output_ratio = fractions.Fraction(1)
+  for child_layer in layers:
+    output_ratio *= child_layer.output_ratio
+  return output_ratio
+
+
+def serial_input_latency(
+    layers: TypingSequence[types.SequenceLayer],
+    input_latency: int = 0,
+) -> int:
+  """Returns the input latency of a serial combination of layers."""
+  for child_layer in reversed(layers):
+    input_latency = child_layer.get_accumulated_input_latency(input_latency)
+  return input_latency
+
+
+def serial_output_latency(
+    layers: TypingSequence[types.SequenceLayer], output_latency: int = 0
+) -> int:
+  """Returns the output latency of a serial combination of layers."""
+  for child_layer in layers:
+    output_latency = child_layer.get_accumulated_output_latency(output_latency)
+  return output_latency
+
+
+def receptive_field_union(
+    rf_a: types.ReceptiveField, rf_b: types.ReceptiveField
+) -> types.ReceptiveField:
+  """Returns the union of two receptive fields."""
+  if rf_a is None:
+    return rf_b
+  if rf_b is None:
+    return rf_a
+  return min(rf_a[0], rf_b[0]), max(rf_a[1], rf_b[1])
+
+
+def receptive_field_at(
+    layer_receptive_field_per_step: dict[int, types.ReceptiveField],
+    layer_output_ratio: fractions.Fraction,
+    output_step: int,
+) -> types.ReceptiveField:
+  """Returns the absolute receptive field of a layer at `output_step`."""
+  rf_per_step = layer_receptive_field_per_step
+  types.validate_receptive_field_per_step(rf_per_step)
+  normalized_step = output_step % len(rf_per_step)
+  shift = output_step // layer_output_ratio
+  rf = rf_per_step[normalized_step]
+  if rf is None:
+    return None
+  return rf[0] + shift, rf[1] + shift
+
+
+def reduce_receptive_field_per_step(
+    rf_per_step: dict[int, types.ReceptiveField],
+) -> types.ReceptiveField:
+  """Returns the union of receptive fields across all steps in `rf_per_step`."""
+  types.validate_receptive_field_per_step(rf_per_step)
+  valid = {k: v for k, v in rf_per_step.items() if v is not None}
+  if not valid:
+    return None
+  min_start: float | int = math.inf
+  max_end: float | int = -math.inf
+  for start, end in valid.values():
+    min_start = min(min_start, start)
+    max_end = max(max_end, end)
+  return min_start, max_end
+
+
+def aggregate_receptive_field_per_steps(
+    receptive_field_per_step_list: TypingSequence[
+        dict[int, types.ReceptiveField]
+    ],
+) -> dict[int, types.ReceptiveField]:
+  """Aggregates a sequence of `receptive_field_per_step` dicts via union."""
+  agg_rf_per_step: dict[int, types.ReceptiveField] = {}
+  for rf_per_step in receptive_field_per_step_list:
+    types.validate_receptive_field_per_step(rf_per_step)
+    for step, rf in rf_per_step.items():
+      agg_rf_per_step[step] = receptive_field_union(
+          rf, agg_rf_per_step.get(step)
+      )
+  types.validate_receptive_field_per_step(agg_rf_per_step)
+  return agg_rf_per_step
+
+
+def aggregate_layers_receptive_field_per_steps(
+    layers: TypingSequence[types.SequenceLayer],
+) -> dict[int, types.ReceptiveField]:
+  """Aggregates `receptive_field_per_step` across parallel `layers`."""
+  return aggregate_receptive_field_per_steps(
+      [layer.receptive_field_per_step for layer in layers]
+  )
+
+
+def propagate_receptive_field_to_prev_layer(
+    layer_rf_per_step_next: dict[int, types.ReceptiveField],
+    layer_rf_per_step_prev: dict[int, types.ReceptiveField],
+    layer_output_ratio_prev: fractions.Fraction,
+    layer_output_ratio_next: fractions.Fraction = fractions.Fraction(1),
+) -> dict[int, types.ReceptiveField]:
+  """Propagates `layer_rf_per_step_next` backward through `prev`."""
+  composed_ratio = layer_output_ratio_prev * layer_output_ratio_next
+  expanded_rf_per_step: dict[int, types.ReceptiveField] = {}
+  for step_next, rf_next in layer_rf_per_step_next.items():
+    if rf_next is None:
+      expanded_rf_per_step[step_next] = None
+      continue
+    types.validate_receptive_field(rf_next)
+    start, end = rf_next
+
+    next_input_offset = step_next // layer_output_ratio_next
+    start += next_input_offset
+    end += next_input_offset
+
+    rf_prev_list: list[types.ReceptiveField] = []
+    if start == -math.inf and end == math.inf:
+      rf_prev_list.append((-math.inf, math.inf))
+    else:
+      if start == -math.inf:
+        rf_prev_list.append((-math.inf, -math.inf))
+      if end == math.inf:
+        rf_prev_list.append((math.inf, math.inf))
+
+      iter_start = start if start != -math.inf else end
+      iter_end = end + 1 if end != math.inf else iter_start + 1
+      rf_prev_list.extend([
+          receptive_field_at(layer_rf_per_step_prev, layer_output_ratio_prev, i)
+          for i in range(int(iter_start), int(iter_end))
+      ])
+      rf_prev_list = [rf for rf in rf_prev_list if rf is not None]
+    if not rf_prev_list:
+      expanded_rf_per_step[step_next] = None
+      continue
+
+    min_start: float | int = math.inf
+    max_end: float | int = -math.inf
+    for rf_prev in rf_prev_list:
+      assert rf_prev is not None
+      types.validate_receptive_field(rf_prev)
+      start_prev, end_prev = rf_prev
+      min_start = min(min_start, start_prev)
+      max_end = max(max_end, end_prev)
+
+    composed_offset = step_next // composed_ratio
+    expanded_rf_per_step[step_next] = (
+        min_start - composed_offset,
+        max_end - composed_offset,
+    )
+  return expanded_rf_per_step
+
+
+def receptive_field_per_step_of_serial_layers(
+    layers: TypingSequence[types.SequenceLayer],
+) -> dict[int, types.ReceptiveField]:
+  """Returns `receptive_field_per_step` of `Serial(layers)`."""
+  if not layers:
+    return {0: (0, 0)}
+  receptive_field_per_step_list = [
+      layer.receptive_field_per_step for layer in layers
+  ]
+  output_ratio_list = [layer.output_ratio for layer in layers]
+  num_steps = math.lcm(*[len(r) for r in receptive_field_per_step_list])
+  rf_per_step: dict[int, types.ReceptiveField] = {
+      k: (0, 0) for k in range(num_steps)
+  }
+  accumulated_ratio = fractions.Fraction(1)
+  for output_ratio_i, rf_per_step_i in zip(
+      reversed(output_ratio_list),
+      reversed(receptive_field_per_step_list),
+      strict=True,
+  ):
+    rf_per_step = propagate_receptive_field_to_prev_layer(
+        rf_per_step, rf_per_step_i, output_ratio_i, accumulated_ratio
+    )
+    accumulated_ratio *= output_ratio_i
+  return rf_per_step

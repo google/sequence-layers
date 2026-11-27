@@ -28,7 +28,6 @@ import pathlib
 _UNPORTED_TESTS: set[str] = {
     'attention_test.py',
     'backend_dispatch_test.py',
-    'combinators_test.py',
     'cross_backend_test.py',
     'decoder_transformer_test.py',
     'dsp_test.py',

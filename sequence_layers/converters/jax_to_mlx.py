@@ -19,7 +19,8 @@
 
 Each ported module registers its config converters (`register_config_converter`)
 and parameter loaders (`register_converter`) here. Covered modules:
-`conditioning`, `convolution`, `dense`, `normalization`, `position`, `simple`.
+`combinators`, `conditioning`, `convolution`, `dense`, `normalization`,
+`position`, and `simple`.
 
 Handles the structural differences between Linen (JAX/Flax) and MLX:
   - Flax `Partitioned` boxes -> unboxed NumPy arrays.
@@ -30,7 +31,7 @@ Handles the structural differences between Linen (JAX/Flax) and MLX:
     transposed convolutions).
 """
 
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping
 import dataclasses
 import functools
 import importlib
@@ -43,13 +44,16 @@ import jax.numpy as jnp
 import mlx.core as mx
 import mlx.nn as mlx_nn
 import numpy as np
+from sequence_layers.jax import combinators as jax_combinators
 from sequence_layers.jax import conditioning as jax_conditioning
 from sequence_layers.jax import convolution as jax_convolution
 from sequence_layers.jax import dense as jax_dense
 from sequence_layers.jax import normalization as jax_normalization
 from sequence_layers.jax import position as jax_position
 from sequence_layers.jax import simple as jax_simple
+from sequence_layers.jax import utils as jax_utils
 from sequence_layers.mlx import initializers as mlx_initializers
+from sequence_layers.mlx._src import combinators as mlx_combinators
 from sequence_layers.mlx._src import conditioning as mlx_conditioning
 from sequence_layers.mlx._src import convolution as mlx_convolution
 from sequence_layers.mlx._src import dense as mlx_dense
@@ -339,6 +343,8 @@ def _convert_value(value: Any) -> Any:
   """Converts a JAX config field value to its MLX equivalent."""
   if value is None or isinstance(value, (bool, int, float, complex, str)):
     return value
+  if isinstance(value, jax_utils.CombinationMode):
+    return mlx_utils.CombinationMode[value.name]
   if isinstance(value, types_spec.HashableArray):
     # MLX configs rewrap arrays in mlx.types.HashableArray in __post_init__.
     return value.to_array()
@@ -477,6 +483,57 @@ def _set_weight(module: Any, attr_name: str, value: Any) -> None:
   setattr(obj, parts[-1], value)
 
 
+class _SharedScopeParams(Mapping[str, Any]):
+  """Linen parameters of a scope that a combinator shares with its children.
+
+  With `share_scope`, Flax stores each shared child's parameters directly in
+  the combinator's scope, so a child's loader also sees its siblings'
+  parameters. Flax raises `flax.errors.NameInUseError` when two children
+  create the same name, so each key belongs to exactly one child. This
+  mapping records the keys a loader reads, so that `_load_combinator_children`
+  can check that each key was read by exactly one child.
+
+  Attributes:
+    params: The parameters of the shared scope.
+    read_keys: The keys read through `__getitem__` or `get`.
+  """
+
+  def __init__(self, params: Mapping[str, Any]):
+    self.params = params
+    self.read_keys: set[str] = set()
+
+  def __getitem__(self, key: str) -> Any:
+    value = self.params[key]
+    self.read_keys.add(key)
+    return value
+
+  def __contains__(self, key: object) -> bool:
+    return key in self.params
+
+  def __iter__(self) -> Iterator[str]:
+    return iter(self.params)
+
+  def __len__(self) -> int:
+    return len(self.params)
+
+
+def _has_unused_param(linen_params: Any, key: str) -> bool:
+  """Returns whether `linen_params` holds `key` that its layer does not create.
+
+  Loaders call this for a parameter that the layer's config disables, e.g.
+  `bias` when `use_bias=False`. In a `_SharedScopeParams`, `key` may belong to
+  a sibling layer, so this returns False and `_load_combinator_children`
+  checks instead that some child read `key`.
+
+  Args:
+    linen_params: The Linen parameters passed to the loader.
+    key: The name of the disabled parameter.
+  """
+  return key in linen_params and not isinstance(
+      linen_params, _SharedScopeParams
+  )
+
+
 def _materialize(
     model: Any,
     input_spec: Any,
@@ -535,15 +592,16 @@ def load_linen_params(
     mlx_model: An MLX SequenceLayer, e.g. `convert_config(config).make()`.
     linen_params: A Linen param dict from model.init(...)['params'].
     config: The JAX config of the Linen model, or the MLX config of `mlx_model`.
+      Pass the JAX config when a combinator sets `share_scope`, which MLX
+      configs do not have.
     input_spec: Optional ShapeDType for the input. Defaults to scalar int32 (for
-      token models). Standalone convolution, dense, normalization, position, and
-      conditioning models skip materialization, since their loaders assign
-      parameters directly.
+      token models). Every ported layer and combinator loader validates
+      parameters against the config and assigns them directly, so standalone
+      ported models skip materialization.
     batch_stats: Optional batch_stats dict from model.init(...)['batch_stats'].
     constants: Optional constants dict for layers that need a source sequence
-      during materialization (e.g. cross-attention). Sequences and arrays are
-      sliced to batch 1, and Sequences to `block_size` timesteps, to match the
-      dummy input.
+      during materialization. Sequences and arrays are sliced to batch 1, and
+      Sequences to `block_size` timesteps, to match the dummy input.
     skip_materialization: If True, skip the dummy step that creates
       lazily-initialized parameters before loading.
   """
@@ -568,6 +626,17 @@ def load_linen_params(
       ):
         # These loaders validate parameters against `config` and assign them
         # directly, or allocate any parameters in `__init__`.
+        input_spec = None
+      elif isinstance(
+          mlx_model,
+          (
+              mlx_combinators.Serial,
+              mlx_combinators.Parallel,
+              mlx_combinators.ParallelChannels,
+              mlx_combinators.Residual,
+              mlx_combinators.Repeat,
+          ),
+      ):
         input_spec = None
       else:
         input_spec = mlx_types.ShapeDType((), mx.int32)
@@ -760,9 +829,11 @@ def _load_conv(
     raise NotImplementedError(
         'Converting convolutions with a kernel_constraint is not supported.'
     )
+  # A `_SharedScopeParams` also holds sibling layers' parameters, which
+  # `_load_combinator_children` checks instead.
   allowed_keys = {'kernel', 'bias'} if config.use_bias else {'kernel'}
   unexpected_keys = set(linen_params) - allowed_keys
-  if unexpected_keys:
+  if unexpected_keys and not isinstance(linen_params, _SharedScopeParams):
     raise ValueError(
         f'Unexpected convolution parameters {sorted(unexpected_keys)}; expected'
         f' {sorted(allowed_keys)}.'
@@ -877,9 +948,11 @@ def _load_dense(
   """Loads Linen `Dense` kernel (transposed) and optional bias into MLX."""
   del batch_stats
   _check_unsupported_dense_options(config, 'Dense')
+  # A `_SharedScopeParams` also holds sibling layers' parameters, which
+  # `_load_combinator_children` checks instead.
   allowed_keys = {'kernel', 'bias'} if config.use_bias else {'kernel'}
   unexpected_keys = set(linen_params) - allowed_keys
-  if unexpected_keys:
+  if unexpected_keys and not isinstance(linen_params, _SharedScopeParams):
     raise ValueError(
         f'Unexpected Dense parameters {sorted(unexpected_keys)}; expected'
         f' {sorted(allowed_keys)}.'
@@ -935,9 +1008,11 @@ def _load_einsum_dense(
   """Loads Linen `EinsumDense` kernel and optional bias into MLX."""
   del batch_stats
   _check_unsupported_dense_options(config, 'EinsumDense')
+  # A `_SharedScopeParams` also holds sibling layers' parameters, which
+  # `_load_combinator_children` checks instead.
   allowed_keys = {'kernel', 'bias'} if config.bias_axes else {'kernel'}
   unexpected_keys = set(linen_params) - allowed_keys
-  if unexpected_keys:
+  if unexpected_keys and not isinstance(linen_params, _SharedScopeParams):
     raise ValueError(
         f'Unexpected EinsumDense parameters {sorted(unexpected_keys)};'
         f' expected {sorted(allowed_keys)}.'
@@ -1088,7 +1163,7 @@ def _load_scale_bias_norm(
   loaded: dict[str, np.ndarray] = {}
   for name, enabled in (('scale', config.use_scale), ('bias', use_bias)):
     if not enabled:
-      if name in linen_params:
+      if _has_unused_param(linen_params, name):
         raise ValueError(
             f'Unexpected {name!r} parameter when use_{name}=False.'
         )
@@ -1249,6 +1324,10 @@ def _validate_linen_keys(
 ) -> None:
   """Checks that `linen_params` is a mapping with exactly the expected keys.
 
+  A `_SharedScopeParams` also holds sibling layers' parameters, so this skips
+  the check for unexpected keys, which `_load_combinator_children` checks
+  instead.
+
   Args:
     linen_params: The Linen parameters passed to a loader.
     required: Keys that `linen_params` must contain.
@@ -1266,7 +1345,7 @@ def _validate_linen_keys(
     )
   allowed_keys = set(required) | set(optional)
   unexpected_keys = set(linen_params) - allowed_keys
-  if unexpected_keys:
+  if unexpected_keys and not isinstance(linen_params, _SharedScopeParams):
     raise ValueError(
         f'Unexpected {layer_name} parameters {sorted(unexpected_keys)};'
         f' expected {sorted(allowed_keys)}.'
@@ -1440,3 +1519,327 @@ def _register_conditioning() -> None:
 
 
 _register_conditioning()
+
+
+# ---------------------------------------------------------------------------
+# combinators
+# ---------------------------------------------------------------------------
+
+
+def _child_param_key(index: int, child_config: Any) -> str:
+  name = getattr(child_config, 'name', None)
+  return name if isinstance(name, str) and name else f'layers_{index}'
+
+
+def _expand_share_scope(num_layers: int, share_scope: Any) -> list[bool]:
+  if isinstance(share_scope, bool):
+    return [share_scope] * num_layers
+  flags = [bool(x) for x in share_scope]
+  if len(flags) != num_layers:
+    raise ValueError(
+        'share_scope must be a bool or a sequence of the same length as'
+        f' layers: {len(flags)} != {num_layers}'
+    )
+  return flags
+
+
+def _share_scope(config: Any) -> Any:
+  """Returns the `share_scope` of a JAX combinator config.
+
+  Only Flax shares parameter scopes, so MLX combinator configs have no
+  `share_scope` field and load their children as unshared. Pass the JAX config
+  to `load_linen_params` to load a model whose combinators share scopes.
+
+  Args:
+    config: The JAX or MLX config of a `Serial`, `Parallel`, or `Residual`.
+  """
+  if isinstance(config, mlx_types.SequenceLayerConfig):
+    return False
+  return config.share_scope
+
+
+def _load_combinator_children(
+    mlx_layers: Any,
+    layer_configs: Any,
+    share_scope: Any,
+    linen_params: Mapping[str, Any],
+    batch_stats: Any,
+    *,
+    layer_name: str,
+    excluded_keys: frozenset[str] = frozenset(),
+) -> None:
+  """Loads a sequence of child layers, honoring Flax `share_scope`.
+
+  An unshared child loads from `linen_params[<child name>]`. Each shared child
+  loads from a `_SharedScopeParams` view of the remaining keys, which also
+  holds its shared siblings' parameters, and afterwards each of those keys
+  must have been read by exactly one shared child.
+
+  Args:
+    mlx_layers: The MLX child layers.
+    layer_configs: The JAX or MLX configs of the child layers.
+    share_scope: The combinator's `share_scope`.
+    linen_params: The Linen parameters of the combinator's scope.
+    batch_stats: The Linen batch statistics of the combinator's scope, if any.
+    layer_name: The combinator name used in error messages.
+    excluded_keys: Keys of `linen_params` that belong to none of the children,
+      e.g. `Residual`'s `shortcut_layer`.
+
+  Raises:
+    ValueError: If `linen_params` is not a `Mapping`, if two shared children
+      read the same parameter, or if no child reads a key of `linen_params`
+      outside `excluded_keys`.
+  """
+  if not isinstance(linen_params, Mapping):
+    raise ValueError(
+        f'Expected {layer_name} parameters to be a Mapping, got'
+        f' {type(linen_params).__name__}.'
+    )
+  configs = list(layer_configs)
+  flags = _expand_share_scope(len(configs), share_scope)
+  params = (
+      linen_params.params
+      if isinstance(linen_params, _SharedScopeParams)
+      else linen_params
+  )
+  child_keys = [_child_param_key(i, c) for i, c in enumerate(configs)]
+  unshared_keys = {
+      key for key, shared in zip(child_keys, flags, strict=True) if not shared
+  }
+  not_shared = unshared_keys | excluded_keys
+  shared_params = {k: v for k, v in params.items() if k not in not_shared}
+  shared_bs = None
+  if isinstance(batch_stats, Mapping):
+    shared_bs = {k: v for k, v in batch_stats.items() if k not in not_shared}
+
+  read_keys = set()
+  owners: dict[str, int] = {}
+  for i, (mlx_child, child_config, key, shared) in enumerate(
+      zip(mlx_layers, configs, child_keys, flags, strict=True)
+  ):
+    if shared:
+      view = _SharedScopeParams(shared_params)
+      _load_config(mlx_child, view, child_config, batch_stats=shared_bs)
+      for k in view.read_keys:
+        if k in owners:
+          raise ValueError(
+              f'Shared-scope parameter {k!r} was loaded by both child'
+              f' {owners[k]} and child {i}.'
+          )
+        owners[k] = i
+    else:
+      if key in params:
+        read_keys.add(key)
+      child_bs = (
+          batch_stats.get(key, {}) if isinstance(batch_stats, Mapping) else None
+      )
+      _load_config(
+          mlx_child, params.get(key, {}), child_config, batch_stats=child_bs
+      )
+  read_keys.update(owners)
+
+  if isinstance(linen_params, _SharedScopeParams):
+    # The remaining keys may belong to this combinator's own siblings, which
+    # the enclosing _load_combinator_children call checks.
+    linen_params.read_keys.update(read_keys)
+  else:
+    unread = sorted(set(shared_params) - set(owners))
+    if unread and any(flags):
+      raise ValueError(
+          f'No shared child layer of {layer_name} loaded the Linen parameters'
+          f' {unread}.'
+      )
+    if unread:
+      raise ValueError(
+          f'Unexpected {layer_name} parameters {unread}; expected keys in'
+          f' {sorted(not_shared)}.'
+      )
+
+
+def _load_serial(
+    mlx_serial: mlx_combinators.Serial,
+    linen_params: Mapping[str, Any],
+    config: Any,
+    batch_stats: Any = None,
+) -> None:
+  """Loads Linen `Serial` parameters into MLX."""
+  _load_combinator_children(
+      mlx_serial.layers,
+      config.layers,
+      _share_scope(config),
+      linen_params,
+      batch_stats,
+      layer_name='Serial',
+  )
+
+
+def _load_parallel(
+    mlx_parallel: mlx_combinators.Parallel,
+    linen_params: Mapping[str, Any],
+    config: Any,
+    batch_stats: Any = None,
+) -> None:
+  """Loads Linen `Parallel` parameters into MLX."""
+  _load_combinator_children(
+      mlx_parallel.layers,
+      config.layers,
+      _share_scope(config),
+      linen_params,
+      batch_stats,
+      layer_name='Parallel',
+  )
+
+
+def _load_parallel_channels(
+    mlx_pc: mlx_combinators.ParallelChannels,
+    linen_params: Mapping[str, Any],
+    config: Any,
+    batch_stats: Any = None,
+) -> None:
+  """Loads Linen `ParallelChannels` shared-scope child parameters into MLX."""
+  _load_config(
+      mlx_pc.child_layer,
+      linen_params,
+      config.child_layer,
+      batch_stats=batch_stats,
+  )
+
+
+def _load_residual(
+    mlx_residual: mlx_combinators.Residual,
+    linen_params: Mapping[str, Any],
+    config: Any,
+    batch_stats: Any = None,
+) -> None:
+  """Loads Linen `Residual` body and optional `shortcut_layer` into MLX."""
+  # Without `shortcut_layers`, the shortcut is a parameterless `Identity`, so
+  # a `shortcut_layer` key is unexpected.
+  has_shortcut = config.shortcut_layers is not None
+  _load_combinator_children(
+      mlx_residual.layers,
+      config.layers,
+      _share_scope(config),
+      linen_params,
+      batch_stats,
+      layer_name='Residual',
+      excluded_keys=(
+          frozenset({'shortcut_layer'}) if has_shortcut else frozenset()
+      ),
+  )
+  if has_shortcut:
+    assert isinstance(mlx_residual.shortcut_layer, mlx_combinators.Serial)
+    sc_params = linen_params.get('shortcut_layer', {})
+    sc_bs = (
+        batch_stats.get('shortcut_layer', {})
+        if batch_stats is not None
+        else None
+    )
+    _load_combinator_children(
+        mlx_residual.shortcut_layer.layers,
+        config.shortcut_layers,
+        False,
+        sc_params,
+        sc_bs,
+        layer_name='Residual shortcut_layer',
+    )
+
+
+def _slice_stacked_params(params: Any, index: int, num_repeats: int) -> Any:
+  """Slices leading scan axis `[num_repeats, ...]` at `index`."""
+  if isinstance(params, Mapping):
+    return {
+        k: _slice_stacked_params(v, index, num_repeats)
+        for k, v in params.items()
+    }
+  arr = np.asarray(params)
+  if arr.ndim < 1 or arr.shape[0] != num_repeats:
+    raise ValueError(
+        f'Expected stacked Repeat parameter leading dim {num_repeats}, got'
+        f' shape {arr.shape}.'
+    )
+  return arr[index]
+
+
+def _load_repeat(
+    mlx_repeat: mlx_combinators.Repeat,
+    linen_params: Mapping[str, Any],
+    config: Any,
+    batch_stats: Any = None,
+) -> None:
+  """Slices stacked Linen `Repeat` parameters into each MLX copy."""
+  child_key = getattr(config.layer, 'name', None) or 'child_layer'
+  _validate_linen_keys(
+      linen_params, required=(), optional=(child_key,), layer_name='Repeat'
+  )
+  child_params = linen_params.get(child_key, {})
+  if not isinstance(child_params, Mapping):
+    raise ValueError(
+        f'Expected Repeat parameter scope {child_key!r} to be a Mapping, got'
+        f' {type(child_params).__name__}.'
+    )
+  child_bs = batch_stats.get(child_key, {}) if batch_stats is not None else None
+  for i in range(config.num_repeats):
+    sliced_params = _slice_stacked_params(child_params, i, config.num_repeats)
+    sliced_bs = (
+        _slice_stacked_params(child_bs, i, config.num_repeats)
+        if child_bs is not None
+        else None
+    )
+    _load_config(
+        mlx_repeat.layers[i],
+        sliced_params,
+        config.layer,
+        batch_stats=sliced_bs,
+    )
+
+
+def _register_combinators() -> None:
+  """Registers config and parameter converters for `combinators`."""
+  entries: list[tuple[type[Any], type[Any], ParamConverter]] = [
+      (
+          jax_combinators.Serial.Config,
+          mlx_combinators.Serial.Config,
+          _load_serial,
+      ),
+      (
+          jax_combinators.Parallel.Config,
+          mlx_combinators.Parallel.Config,
+          _load_parallel,
+      ),
+      (
+          jax_combinators.ParallelChannels.Config,
+          mlx_combinators.ParallelChannels.Config,
+          _load_parallel_channels,
+      ),
+      (
+          jax_combinators.Residual.Config,
+          mlx_combinators.Residual.Config,
+          _load_residual,
+      ),
+      (
+          jax_combinators.Repeat.Config,
+          mlx_combinators.Repeat.Config,
+          _load_repeat,
+      ),
+  ]
+  # `share_scope` changes only the Linen parameter layout, which the loaders
+  # handle given the JAX config. The `Repeat` fields `remat`, `prevent_cse`,
+  # `policy`, `unroll_layer`, and `unroll_step` change only how JAX compiles
+  # the scan and recomputes activations for gradients.
+  ignored_fields = (
+      'policy',
+      'prevent_cse',
+      'remat',
+      'share_scope',
+      'unroll_layer',
+      'unroll_step',
+  )
+  for jax_cls, mlx_cls, loader in entries:
+    register_config_converter(
+        jax_cls, _dataclass_converter(mlx_cls, ignored_fields)
+    )
+    register_converter(jax_cls, loader)
+    register_converter(mlx_cls, loader)
+
+
+_register_combinators()

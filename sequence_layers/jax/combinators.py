@@ -19,7 +19,7 @@ import fractions
 import functools
 import math
 import typing
-from typing import Callable, Sequence as TypingSequence, TypeVar
+from typing import Callable, Sequence as TypingSequence, TypeVar, override
 
 import flax
 import flax.linen as nn
@@ -31,6 +31,7 @@ from sequence_layers.jax import normalization
 from sequence_layers.jax import simple
 from sequence_layers.jax import utils
 from sequence_layers.jax._src import types
+from sequence_layers.specs._src import combinators as spec
 
 CombinationMode = utils.CombinationMode
 
@@ -189,7 +190,9 @@ class WrapperMixin:
     )
 
 
-class SerialCombinatorMixin:
+class SerialCombinatorMixin(
+    spec.SerialCombinatorMixin[types.Sequence, types.ChannelSpec]
+):
   """Mixin for Serial logic."""
 
   layers: tuple[types.SequenceLayer, ...]
@@ -197,42 +200,52 @@ class SerialCombinatorMixin:
   path: tuple[str, ...]
 
   @property
+  @override
   def supports_step(self) -> bool:
     return all(child_layer.supports_step for child_layer in self.layers)
 
   @property
+  @override
   def input_latency(self) -> int:
     return self.get_accumulated_input_latency(0)
 
   @property
+  @override
   def output_latency(self) -> int:
     return self.get_accumulated_output_latency(0)
 
   @functools.cached_property
+  @override
   def receptive_field(self) -> types.ReceptiveField:
     """Returns the receptive field of the serial combinator."""
     return utils.reduce_receptive_field_per_step(self.receptive_field_per_step)
 
   @functools.cached_property
+  @override
   def receptive_field_per_step(self) -> dict[int, types.ReceptiveField]:
     """Returns the range of the receptive field of this layer per step."""
     return utils.receptive_field_per_step_of_serial_layers(self.layers)
 
+  @override
   def get_accumulated_input_latency(self, input_latency: int) -> int:
     return utils.serial_input_latency(self.layers, input_latency)
 
+  @override
   def get_accumulated_output_latency(self, output_latency: int) -> int:
     return utils.serial_output_latency(self.layers, output_latency)
 
   @property
+  @override
   def block_size(self) -> int:
     """The block size of the layer."""
     return utils.serial_block_size(self.layers)
 
   @property
+  @override
   def output_ratio(self) -> fractions.Fraction:
     return utils.serial_output_ratio(self.layers)
 
+  @override
   def get_initial_state(
       self,
       batch_size: int,
@@ -242,18 +255,19 @@ class SerialCombinatorMixin:
       constants: types.Constants | None = None,
   ) -> types.State:
     """Returns initial state for the layer."""
-    spec = input_spec
+    cur_spec = input_spec
     states = []
     constants = _copy_constants(constants)
     for child_layer in self.layers:
       states.append(
           child_layer.get_initial_state(
-              batch_size, spec, training=training, constants=constants
+              batch_size, cur_spec, training=training, constants=constants
           )
       )
-      spec = child_layer.get_output_spec(spec, constants=constants)
+      cur_spec = child_layer.get_output_spec(cur_spec, constants=constants)
     return tuple(states)
 
+  @override
   @nn.nowrap
   def get_output_dtype(
       self,
@@ -267,6 +281,7 @@ class SerialCombinatorMixin:
       dtype = child_layer.get_output_dtype(dtype, constants=constants)
     return dtype
 
+  @override
   @nn.nowrap
   def get_output_shape(
       self,
@@ -280,6 +295,7 @@ class SerialCombinatorMixin:
       shape = child_layer.get_output_shape(shape, constants=constants)
     return shape
 
+  @override
   def step_with_emits(
       self,
       x: types.Sequence,
@@ -308,6 +324,7 @@ class SerialCombinatorMixin:
       utils.insert_with_unique_key(emits, child_layer.name, emits_i)
     return x, tuple(new_state), emits
 
+  @override
   def layer_with_emits(
       self,
       x: types.Sequence,
@@ -368,11 +385,15 @@ class SerialCombinatorMixin:
     return x
 
 
-class Serial(SerialCombinatorMixin, types.Emitting):
+class Serial(
+    SerialCombinatorMixin,
+    types.Emitting,
+    spec.Serial[types.Sequence, types.ChannelSpec],
+):
   """A combinator that processes SequenceLayers serially."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.Serial.Config):
     """Configuration for Serial."""
 
     layers: TypingSequence[types.SequenceLayerConfig]
@@ -385,6 +406,7 @@ class Serial(SerialCombinatorMixin, types.Emitting):
     # An optional name for the layer.
     name: str | None = None
 
+    @override
     def make(self) -> 'Serial':
       return Serial(self, name=self.name)
 
@@ -397,7 +419,11 @@ class Serial(SerialCombinatorMixin, types.Emitting):
       utils.setup_shared_scope(self, self.layers, self.config.share_scope)
 
 
-class SerialModules(SerialCombinatorMixin, types.Emitting):
+class SerialModules(
+    SerialCombinatorMixin,
+    types.Emitting,
+    spec.SerialModules[types.Sequence, types.ChannelSpec],
+):
   """A Serial combinator that processes pre-existing SequenceLayers serially.
 
   Passing pre-constructed modules into another nn.Module can have unintended
@@ -428,14 +454,17 @@ class SerialModules(SerialCombinatorMixin, types.Emitting):
   layers: tuple[types.SequenceLayer, ...]
 
 
-class Parallel(types.Emitting):
+class Parallel(
+    types.Emitting,
+    spec.Parallel[types.Sequence, types.ChannelSpec],
+):
   """Applies a sequence of layers in parallel.
 
   Outputs are broadcasted and combined together.
   """
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.Parallel.Config):
     """Config for Parallel."""
 
     layers: TypingSequence[types.SequenceLayerConfig]
@@ -449,6 +478,7 @@ class Parallel(types.Emitting):
     # An optional name for the layer.
     name: str | None = None
 
+    @override
     def make(self) -> 'Parallel':
       return Parallel(self, name=self.name)
 
@@ -486,23 +516,28 @@ class Parallel(types.Emitting):
         )
 
   @property
+  @override
   def supports_step(self) -> bool:
     return all(child_layer.supports_step for child_layer in self.layers)
 
   @property
+  @override
   def input_latency(self) -> int:
     return self.get_accumulated_input_latency(0)
 
   @property
+  @override
   def output_latency(self) -> int:
     return self.get_accumulated_output_latency(0)
 
   @functools.cached_property
+  @override
   def receptive_field_per_step(self) -> dict[int, types.ReceptiveField]:
     if not self.layers:
       return {0: (0, 0)}
     return utils.aggregate_layers_receptive_field_per_steps(self.layers)
 
+  @override
   def get_accumulated_input_latency(self, input_latency: int) -> int:
     """Latency of a parallel is the same for all layers."""
     if not self.layers:
@@ -521,6 +556,7 @@ class Parallel(types.Emitting):
 
     return child_latencies[0]
 
+  @override
   def get_accumulated_output_latency(self, output_latency: int) -> int:
     """Latency of a parallel is the same for all layers."""
     if not self.layers:
@@ -539,6 +575,7 @@ class Parallel(types.Emitting):
     return child_latencies[0]
 
   @property
+  @override
   def block_size(self) -> int:
     block_size = 1
     for child_layer in self.layers:
@@ -546,9 +583,11 @@ class Parallel(types.Emitting):
     return int(block_size)
 
   @property
+  @override
   def output_ratio(self) -> fractions.Fraction:
     return self._output_ratio
 
+  @override
   def get_initial_state(
       self,
       batch_size: int,
@@ -568,6 +607,7 @@ class Parallel(types.Emitting):
       )
     return tuple(states)
 
+  @override
   @nn.nowrap
   def get_output_shape(
       self,
@@ -588,6 +628,7 @@ class Parallel(types.Emitting):
         self.config.combination, *output_shapes
     )
 
+  @override
   @nn.nowrap
   def get_output_dtype(
       self,
@@ -609,6 +650,7 @@ class Parallel(types.Emitting):
       )
     return dtype
 
+  @override
   def step_with_emits(
       self,
       x: types.Sequence,
@@ -641,6 +683,7 @@ class Parallel(types.Emitting):
     y = utils.sequence_broadcast_combine(self.config.combination, *ys)
     return y, tuple(new_state), emits
 
+  @override
   def layer_with_emits(
       self,
       x: types.Sequence,
@@ -666,7 +709,11 @@ class Parallel(types.Emitting):
     return y, emits
 
 
-class ParallelChannels(WrapperMixin, types.SequenceLayer):
+class ParallelChannels(
+    WrapperMixin,
+    types.SequenceLayer,
+    spec.ParallelChannels[types.Sequence, types.ChannelSpec],
+):
   """Applies a layer with shared parameters to groups of input channels.
 
   The input sequence is split on its final channels dimension into num_groups
@@ -677,7 +724,7 @@ class ParallelChannels(WrapperMixin, types.SequenceLayer):
   """
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.ParallelChannels.Config):
     """Config for ParallelChannels."""
 
     child_layer: types.SequenceLayerConfig
@@ -686,6 +733,7 @@ class ParallelChannels(WrapperMixin, types.SequenceLayer):
     # An optional name for the layer.
     name: str | None = None
 
+    @override
     def __post_init__(self):
       super().__post_init__()
       if self.num_groups <= 0:
@@ -693,6 +741,7 @@ class ParallelChannels(WrapperMixin, types.SequenceLayer):
             f'Expected positive integer `num_groups`, got {self.num_groups=}.'
         )
 
+    @override
     def make(self) -> types.SequenceLayer:
       return ParallelChannels(self, name=self.name)
 
@@ -702,6 +751,7 @@ class ParallelChannels(WrapperMixin, types.SequenceLayer):
     self.child_layer = self.config.child_layer.make()
     nn.share_scope(self, self.child_layer)
 
+  @override
   @nn.nowrap
   def get_output_shape(
       self,
@@ -730,6 +780,7 @@ class ParallelChannels(WrapperMixin, types.SequenceLayer):
         self.config.combination, *output_shapes
     )
 
+  @override
   @types.check_layer
   def layer(
       self,
@@ -745,6 +796,7 @@ class ParallelChannels(WrapperMixin, types.SequenceLayer):
     ]
     return utils.sequence_broadcast_combine(self.config.combination, *ys)
 
+  @override
   @types.check_layer_with_emits
   def layer_with_emits(
       self,
@@ -764,6 +816,7 @@ class ParallelChannels(WrapperMixin, types.SequenceLayer):
     y = utils.sequence_broadcast_combine(self.config.combination, *ys)
     return y, tuple(emits)
 
+  @override
   def get_initial_state(
       self,
       batch_size: int,
@@ -794,6 +847,7 @@ class ParallelChannels(WrapperMixin, types.SequenceLayer):
     )
     return (state,) * self.config.num_groups
 
+  @override
   @types.check_step
   def step(
       self,
@@ -816,6 +870,7 @@ class ParallelChannels(WrapperMixin, types.SequenceLayer):
     y = utils.sequence_broadcast_combine(self.config.combination, *ys)
     return y, tuple(states)
 
+  @override
   @types.check_step_with_emits
   def step_with_emits(
       self,
@@ -841,7 +896,11 @@ class ParallelChannels(WrapperMixin, types.SequenceLayer):
     return y, tuple(states), tuple(emits)
 
 
-class Residual(SerialCombinatorMixin, types.Emitting):
+class Residual(
+    SerialCombinatorMixin,
+    types.Emitting,
+    spec.Residual[types.Sequence, types.ChannelSpec],
+):
   """A residual wrapper around l that computes `y = l(x) + shortcut(x)`.
 
   If shortcut is not provided, it defaults to an identity or a linear projection
@@ -851,7 +910,7 @@ class Residual(SerialCombinatorMixin, types.Emitting):
   """
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.Residual.Config):
     """Config for Residual."""
 
     layers: TypingSequence[types.SequenceLayerConfig]
@@ -865,6 +924,7 @@ class Residual(SerialCombinatorMixin, types.Emitting):
     # An optional name for the layer.
     name: str | None = None
 
+    @override
     def make(self) -> 'Residual':
       return Residual(self, name=self.name)
 
@@ -895,22 +955,27 @@ class Residual(SerialCombinatorMixin, types.Emitting):
       )
 
   @property
+  @override
   def supports_step(self) -> bool:
     return super().supports_step and self.shortcut_layer.supports_step
 
   @property
+  @override
   def input_latency(self) -> int:
     return self.get_accumulated_input_latency(0)
 
   @property
+  @override
   def output_latency(self) -> int:
     return self.get_accumulated_output_latency(0)
 
   @functools.cached_property
+  @override
   def receptive_field(self) -> types.ReceptiveField:
     return utils.reduce_receptive_field_per_step(self.receptive_field_per_step)
 
   @functools.cached_property
+  @override
   def receptive_field_per_step(self) -> dict[int, types.ReceptiveField]:
     layers_rf_per_step = super().receptive_field_per_step
     shortcut_rf_per_step = self.shortcut_layer.receptive_field_per_step
@@ -937,6 +1002,7 @@ class Residual(SerialCombinatorMixin, types.Emitting):
     types.validate_receptive_field_per_step(rf_per_step)
     return rf_per_step
 
+  @override
   def get_accumulated_input_latency(self, input_latency: int) -> int:
     latency = super().get_accumulated_input_latency(input_latency)
     shortcut_latency = self.shortcut_layer.get_accumulated_input_latency(
@@ -950,6 +1016,7 @@ class Residual(SerialCombinatorMixin, types.Emitting):
       )
     return latency
 
+  @override
   def get_accumulated_output_latency(self, output_latency: int) -> int:
     latency = super().get_accumulated_output_latency(output_latency)
     shortcut_latency = self.shortcut_layer.get_accumulated_output_latency(
@@ -964,6 +1031,7 @@ class Residual(SerialCombinatorMixin, types.Emitting):
     return latency
 
   @property
+  @override
   def block_size(self) -> int:
     if self.shortcut_layer:
       return int(np.lcm(super().block_size, self.shortcut_layer.block_size))
@@ -993,6 +1061,7 @@ class Residual(SerialCombinatorMixin, types.Emitting):
     # Make sure we can compute a result dtype.
     jnp.result_type(layer_dtype, shortcut_dtype)
 
+  @override
   def residual_function(
       self, y_body: types.Sequence, y_shortcut: types.Sequence
   ) -> types.Sequence:
@@ -1004,6 +1073,7 @@ class Residual(SerialCombinatorMixin, types.Emitting):
     # masked and the body and shortcut masks are equal.
     return types.Sequence(y_values, y_mask)
 
+  @override
   def step_with_emits(
       self,
       x: types.Sequence,
@@ -1029,6 +1099,7 @@ class Residual(SerialCombinatorMixin, types.Emitting):
     emits = (body_emits, shortcut_emits)
     return y, state, emits
 
+  @override
   def layer_with_emits(
       self,
       x: types.Sequence,
@@ -1050,6 +1121,7 @@ class Residual(SerialCombinatorMixin, types.Emitting):
     emits = (body_emits, shortcut_emits)
     return y, emits
 
+  @override
   def get_initial_state(
       self,
       batch_size: int,
@@ -1067,6 +1139,7 @@ class Residual(SerialCombinatorMixin, types.Emitting):
     )
     return body_state, shortcut_state
 
+  @override
   @nn.nowrap
   def get_output_dtype(
       self,
@@ -1954,7 +2027,10 @@ def _finalize_repeat_scanned_emits(
   return tuple(utils.unstack_tree(emits, axis=0))
 
 
-class Repeat(types.Emitting):
+class Repeat(
+    types.Emitting,
+    spec.Repeat[types.Sequence, types.ChannelSpec],
+):
   """A combinator that repeats the specified SequenceLayer N times.
 
   Execution is performed in a loop, enabling reduced compilation times since the
@@ -1974,7 +2050,7 @@ class Repeat(types.Emitting):
   """
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.Repeat.Config):
     """Configuration for Repeat."""
 
     layer: types.SequenceLayerConfig
@@ -1995,11 +2071,13 @@ class Repeat(types.Emitting):
     # An optional name for the layer.
     name: str | None = None
 
+    @override
     def __post_init__(self):
       super().__post_init__()
       if self.num_repeats <= 0:
         raise ValueError(f'Expected {self.num_repeats=} > 0.')
 
+    @override
     def make(self) -> 'Repeat':
       return Repeat(self, name=self.name)
 
@@ -2085,18 +2163,22 @@ class Repeat(types.Emitting):
     )
 
   @property
+  @override
   def supports_step(self) -> bool:
     return self._get_child_property(lambda l: l.supports_step)
 
   @property
+  @override
   def input_latency(self) -> int:
     return self.get_accumulated_input_latency(0)
 
   @property
+  @override
   def output_latency(self) -> int:
     return self.get_accumulated_output_latency(0)
 
   @functools.cached_property
+  @override
   def receptive_field_per_step(self) -> dict[int, types.ReceptiveField]:
     layer_rf_per_step = [{}]
     layer_output_ratio = [fractions.Fraction(1)]
@@ -2126,6 +2208,7 @@ class Repeat(types.Emitting):
       accumulated_ratio *= layer_output_ratio[0]
     return overall_rf_per_step
 
+  @override
   def get_accumulated_input_latency(self, input_latency: int) -> int:
 
     def accumulate(child_layer: types.SequenceLayer) -> int:
@@ -2136,6 +2219,7 @@ class Repeat(types.Emitting):
 
     return self._get_child_property(accumulate)
 
+  @override
   def get_accumulated_output_latency(self, output_latency: int) -> int:
 
     def accumulate(child_layer: types.SequenceLayer) -> int:
@@ -2147,6 +2231,7 @@ class Repeat(types.Emitting):
     return self._get_child_property(accumulate)
 
   @property
+  @override
   def block_size(self) -> int:
     """The block size of the layer."""
     block_size = fractions.Fraction(1)
@@ -2169,10 +2254,12 @@ class Repeat(types.Emitting):
     return block_size.numerator
 
   @property
+  @override
   def output_ratio(self) -> fractions.Fraction:
     layer_output_ratio = self._get_child_property(lambda l: l.output_ratio)
     return layer_output_ratio**self.config.num_repeats
 
+  @override
   @nn.nowrap
   def get_output_dtype(
       self,
@@ -2183,6 +2270,7 @@ class Repeat(types.Emitting):
     # _validate asserts that input_dtype equals output_dtype.
     return input_dtype
 
+  @override
   @nn.nowrap
   def get_output_shape(
       self,
@@ -2211,6 +2299,7 @@ class Repeat(types.Emitting):
     # SequenceLayer.get_output_dtype, since our weights might have
     # been replaced with donwcasted versions.
 
+  @override
   @types.check_layer
   def layer(
       self,
@@ -2222,6 +2311,7 @@ class Repeat(types.Emitting):
     y, _ = self._layer_internal(x, training, constants, with_emits=False)
     return y
 
+  @override
   @types.check_layer_with_emits
   def layer_with_emits(
       self,
@@ -2322,6 +2412,7 @@ class Repeat(types.Emitting):
 
     return y, emits
 
+  @override
   def get_initial_state(
       self,
       batch_size: int,
@@ -2399,6 +2490,7 @@ class Repeat(types.Emitting):
 
     return state
 
+  @override
   @types.check_step
   def step(
       self,
@@ -2413,6 +2505,7 @@ class Repeat(types.Emitting):
     )
     return y, state
 
+  @override
   @types.check_step_with_emits
   def step_with_emits(
       self,

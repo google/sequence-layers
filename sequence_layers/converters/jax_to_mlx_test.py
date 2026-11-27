@@ -31,15 +31,18 @@ import mlx.nn as mlx_nn
 import mlx.utils
 import numpy as np
 from sequence_layers.converters import jax_to_mlx
+from sequence_layers.jax import combinators as jax_combinators
 from sequence_layers.jax import conditioning as jax_conditioning
 from sequence_layers.jax import convolution as jax_convolution
 from sequence_layers.jax import dense as jax_dense
 from sequence_layers.jax import normalization as jax_normalization
 from sequence_layers.jax import position as jax_position
 from sequence_layers.jax import simple as jax_simple
+from sequence_layers.jax import utils as jax_utils
 from sequence_layers.jax._src import types as jax_types
 from sequence_layers.mlx import initializers as mlx_initializers
 from sequence_layers.mlx import test_utils as mlx_test_utils
+from sequence_layers.mlx._src import combinators as mlx_combinators
 from sequence_layers.mlx._src import conditioning as mlx_conditioning
 from sequence_layers.mlx._src import convolution as mlx_convolution
 from sequence_layers.mlx._src import dense as mlx_dense
@@ -717,6 +720,82 @@ _CONDITIONING_CONVERSION_CASES = {
     ),
 }
 
+_COMBINATORS_CONVERSION_CASES = {
+    'Serial': (
+        jax_combinators.Serial.Config(
+            layers=[
+                jax_simple.Identity.Config(name='id'),
+                jax_simple.Scale.Config(2.0, name='s'),
+            ],
+            share_scope=[False, True],
+            name='ser',
+        ),
+        mlx_combinators.Serial.Config(
+            layers=(
+                mlx_simple.Identity.Config(name='id'),
+                mlx_simple.Scale.Config(2.0, name='s'),
+            ),
+            name='ser',
+        ),
+    ),
+    'Parallel': (
+        jax_combinators.Parallel.Config(
+            layers=[jax_simple.Scale.Config(2.0)],
+            combination=jax_utils.CombinationMode.MEAN,
+            share_scope=True,
+            name='par',
+        ),
+        mlx_combinators.Parallel.Config(
+            layers=(mlx_simple.Scale.Config(2.0),),
+            combination=mlx_combinators.CombinationMode.MEAN,
+            name='par',
+        ),
+    ),
+    'ParallelChannels': (
+        jax_combinators.ParallelChannels.Config(
+            child_layer=jax_simple.Scale.Config(3.0, name='s'),
+            num_groups=2,
+            combination=jax_utils.CombinationMode.CONCAT,
+            name='pc',
+        ),
+        mlx_combinators.ParallelChannels.Config(
+            child_layer=mlx_simple.Scale.Config(3.0, name='s'),
+            num_groups=2,
+            combination=mlx_combinators.CombinationMode.CONCAT,
+            name='pc',
+        ),
+    ),
+    'Residual': (
+        jax_combinators.Residual.Config(
+            layers=[jax_simple.Scale.Config(2.0, name='body_s')],
+            shortcut_layers=[jax_simple.Add.Config(1.0, name='sc_a')],
+            share_scope=[True],
+            name='res',
+        ),
+        mlx_combinators.Residual.Config(
+            layers=(mlx_simple.Scale.Config(2.0, name='body_s'),),
+            shortcut_layers=(mlx_simple.Add.Config(1.0, name='sc_a'),),
+            name='res',
+        ),
+    ),
+    'Repeat': (
+        jax_combinators.Repeat.Config(
+            layer=jax_simple.Scale.Config(2.0, name='rep_s'),
+            num_repeats=3,
+            remat=True,
+            prevent_cse=True,
+            unroll_layer=True,
+            unroll_step=True,
+            name='rep',
+        ),
+        mlx_combinators.Repeat.Config(
+            layer=mlx_simple.Scale.Config(2.0, name='rep_s'),
+            num_repeats=3,
+            name='rep',
+        ),
+    ),
+}
+
 _CONVERSION_CASES = (
     _SIMPLE_CONVERSION_CASES
     | _CONV_CONVERSION_CASES
@@ -724,6 +803,7 @@ _CONVERSION_CASES = (
     | _NORM_CONVERSION_CASES
     | _POSITION_CONVERSION_CASES
     | _CONDITIONING_CONVERSION_CASES
+    | _COMBINATORS_CONVERSION_CASES
 )
 
 
@@ -745,6 +825,14 @@ class ConvertConfigTest(parameterized.TestCase):
     self.assertSameElements(
         _CONDITIONING_CONVERSION_CASES, mlx_conditioning.__all__
     )
+
+  def test_cases_cover_every_configurable_combinator(self):
+    configurable = [
+        name
+        for name in mlx_combinators.__all__
+        if hasattr(getattr(mlx_combinators, name), 'Config')
+    ]
+    self.assertSameElements(_COMBINATORS_CONVERSION_CASES, configurable)
 
   @parameterized.named_parameters(
       (name, jax_config, expected)
@@ -3951,6 +4039,475 @@ class CrossBackendEquivalenceTest(parameterized.TestCase):
     ).mask_invalid()
     self.assertFalse(
         np.allclose(np.array(mlx_y.values), np.asarray(jax_y.values), atol=1e-2)
+    )
+
+  @parameterized.named_parameters(
+      (
+          'serial_share_scope_nested',
+          jax_combinators.Serial.Config(
+              [
+                  jax_convolution.Conv1D.Config(
+                      filters=4,
+                      kernel_size=2,
+                      strides=2,
+                      padding='causal',
+                      bias_init=nn.initializers.normal(0.2),
+                      name='conv1',
+                  ),
+                  jax_convolution.Conv1D.Config(
+                      filters=4,
+                      kernel_size=2,
+                      strides=1,
+                      padding='causal',
+                      bias_init=nn.initializers.normal(0.2),
+                      name='conv2',
+                  ),
+                  jax_combinators.Serial.Config(
+                      [
+                          jax_normalization.RMSNormalization.Config(name='rms'),
+                          jax_dense.Dense.Config(
+                              3,
+                              bias_init=nn.initializers.normal(0.2),
+                              name='dense',
+                          ),
+                      ],
+                      share_scope=(True, False),
+                  ),
+              ],
+              share_scope=(True, False, True),
+              name='serial',
+          ),
+          (2, 6, 3),
+      ),
+      (
+          'residual_with_shortcut_and_share_scope',
+          jax_combinators.Residual.Config(
+              [
+                  jax_normalization.LayerNormalization.Config(name='ln'),
+                  jax_dense.Dense.Config(
+                      5, bias_init=nn.initializers.normal(0.2), name='body_d'
+                  ),
+              ],
+              shortcut_layers=[
+                  jax_dense.Dense.Config(
+                      5, bias_init=nn.initializers.normal(0.2), name='sc_d'
+                  ),
+              ],
+              share_scope=(False, True),
+              name='res',
+          ),
+          (2, 6, 4),
+      ),
+      (
+          'repeat_named_child_and_nested',
+          jax_combinators.Repeat.Config(
+              jax_combinators.Serial.Config(
+                  [
+                      jax_combinators.Repeat.Config(
+                          jax_convolution.Conv1D.Config(
+                              4,
+                              kernel_size=3,
+                              padding='reverse_causal_valid',
+                              bias_init=nn.initializers.normal(0.2),
+                              name='inner_conv',
+                          ),
+                          num_repeats=2,
+                          name='inner_rep',
+                      ),
+                      jax_dense.Dense.Config(
+                          4, bias_init=nn.initializers.normal(0.2), name='d'
+                      ),
+                  ],
+                  name='block',
+              ),
+              num_repeats=2,
+              name='outer_rep',
+          ),
+          (2, 6, 4),
+      ),
+      (
+          'parallel_channels_spectrostream_shape',
+          jax_combinators.Serial.Config(
+              [
+                  jax_combinators.ParallelChannels.Config(
+                      jax_combinators.Serial.Config([
+                          jax_convolution.Conv1D.Config(
+                              3,
+                              kernel_size=3,
+                              strides=2,
+                              padding='causal',
+                              bias_init=nn.initializers.normal(0.2),
+                              name='enc_conv',
+                          ),
+                      ]),
+                      num_groups=2,
+                      combination=jax_utils.CombinationMode.CONCAT,
+                  ),
+                  jax_dense.Dense.Config(
+                      4,
+                      bias_init=nn.initializers.normal(0.2),
+                      name='bottleneck',
+                  ),
+              ],
+              share_scope=[True, False],
+              name='encoder',
+          ),
+          (2, 6, 4),
+      ),
+      (
+          'parallel_mean_broadcast',
+          jax_combinators.Parallel.Config(
+              [
+                  jax_dense.Dense.Config(
+                      1, bias_init=nn.initializers.normal(0.2)
+                  ),
+                  jax_convolution.Conv1D.Config(
+                      4,
+                      kernel_size=2,
+                      padding='causal',
+                      bias_init=nn.initializers.normal(0.2),
+                      name='branch_conv',
+                  ),
+              ],
+              combination=jax_utils.CombinationMode.MEAN,
+          ),
+          (2, 6, 3),
+      ),
+      (
+          'serial_share_scope_multi_leaf',
+          jax_combinators.Serial.Config(
+              [
+                  jax_normalization.RMSNormalization.Config(),
+                  jax_dense.Dense.Config(
+                      3, bias_init=nn.initializers.normal(0.2)
+                  ),
+              ],
+              share_scope=True,
+          ),
+          (2, 6, 4),
+      ),
+      (
+          'parallel_share_scope_multi_leaf',
+          jax_combinators.Parallel.Config(
+              [
+                  jax_convolution.Conv1D.Config(
+                      4, kernel_size=2, padding='causal', use_bias=False
+                  ),
+                  jax_normalization.LayerNormalization.Config(
+                      bias_init=nn.initializers.normal(0.2)
+                  ),
+              ],
+              combination=jax_utils.CombinationMode.ADD,
+              share_scope=True,
+          ),
+          (2, 6, 4),
+      ),
+      (
+          'residual_share_scope_multi_leaf',
+          jax_combinators.Residual.Config(
+              [
+                  jax_normalization.LayerNormalization.Config(use_bias=False),
+                  jax_dense.Dense.Config(
+                      4, bias_init=nn.initializers.normal(0.2)
+                  ),
+              ],
+              shortcut_layers=[jax_dense.Dense.Config(4, name='sc_d')],
+              share_scope=True,
+          ),
+          (2, 6, 4),
+      ),
+      (
+          'residual_identity_shortcut',
+          jax_combinators.Residual.Config([
+              jax_dense.Dense.Config(4, bias_init=nn.initializers.normal(0.2)),
+              jax_simple.Relu.Config(),
+          ]),
+          (2, 6, 4),
+      ),
+      (
+          'serial_batch_norm',
+          jax_combinators.Serial.Config([
+              jax_dense.Dense.Config(4, bias_init=nn.initializers.normal(0.2)),
+              jax_normalization.BatchNormalization.Config(),
+          ]),
+          (2, 6, 4),
+      ),
+      (
+          'serial_batch_norm_share_scope',
+          jax_combinators.Serial.Config(
+              [
+                  jax_dense.Dense.Config(
+                      4, bias_init=nn.initializers.normal(0.2)
+                  ),
+                  jax_normalization.BatchNormalization.Config(
+                      bias_init=nn.initializers.normal(0.2)
+                  ),
+              ],
+              share_scope=(False, True),
+          ),
+          (2, 6, 4),
+      ),
+      (
+          'parallel_batch_norm_share_scope',
+          jax_combinators.Parallel.Config(
+              [
+                  jax_dense.Dense.Config(
+                      4, bias_init=nn.initializers.normal(0.2)
+                  ),
+                  jax_normalization.BatchNormalization.Config(
+                      bias_init=nn.initializers.normal(0.2)
+                  ),
+              ],
+              combination=jax_utils.CombinationMode.ADD,
+              share_scope=(False, True),
+          ),
+          (2, 6, 4),
+      ),
+      (
+          'residual_batch_norm_share_scope',
+          jax_combinators.Residual.Config(
+              [
+                  jax_dense.Dense.Config(
+                      4, bias_init=nn.initializers.normal(0.2)
+                  ),
+                  jax_normalization.BatchNormalization.Config(
+                      bias_init=nn.initializers.normal(0.2)
+                  ),
+              ],
+              share_scope=(False, True),
+          ),
+          (2, 6, 4),
+      ),
+      (
+          'repeat_batch_norm',
+          jax_combinators.Repeat.Config(
+              jax_normalization.BatchNormalization.Config(), num_repeats=2
+          ),
+          (2, 6, 4),
+      ),
+  )
+  def test_combinators_layer_and_step_equivalence(self, jax_config, x_shape):
+    values, mask = self._float_input(shape=x_shape)
+    jax_x = _jax_sequence(values, mask)
+    mlx_x = mlx_types.Sequence(mx.array(values), mx.array(mask))
+
+    jax_layer = jax_config.make()
+    variables = jax_layer.init(jax.random.PRNGKey(0), jax_x, training=False)
+    jax_bound = jax_layer.bind(variables)
+    jax_y = jax_bound.layer(jax_x, training=False).mask_invalid()
+
+    mlx_layer = jax_to_mlx.convert_config(jax_config).make()
+    self.assertEqual(mlx_layer.input_latency, jax_bound.input_latency)
+    self.assertEqual(mlx_layer.output_latency, jax_bound.output_latency)
+    self.assertEqual(mlx_layer.block_size, jax_bound.block_size)
+    self.assertEqual(mlx_layer.output_ratio, jax_bound.output_ratio)
+
+    # Load without passing input_spec and verify all leaves are immediately
+    # visible on mlx_layer.parameters() before layer() runs.
+    jax_to_mlx.load_linen_params(
+        mlx_layer,
+        variables.get('params', {}),
+        jax_config,
+        batch_stats=variables.get('batch_stats'),
+    )
+    if isinstance(mlx_layer, mlx_combinators.Repeat):
+      # JAX nn.scan stacks num_repeats along axis 0 into one leaf per
+      # parameter while MLX exposes per-repeat submodule leaves; verify total
+      # parameter scalar count matches before layer() runs.
+      flat_mlx = cast(
+          list[tuple[str, mx.array]],
+          mlx.utils.tree_flatten(mlx_layer.parameters()),
+      )
+      self.assertNotEmpty(flat_mlx)
+      jax_total = sum(
+          a.size
+          for a in jax.tree_util.tree_leaves(
+              nn.unbox(
+                  (variables.get('params', {}), variables.get('batch_stats'))
+              )
+          )
+      )
+      mlx_total = sum(v.size for _, v in flat_mlx)
+      self.assertEqual(mlx_total, jax_total)
+    else:
+      _assert_parameters_visible(
+          mlx_layer,
+          variables.get('params', {}),
+          variables.get('batch_stats'),
+      )
+
+    mlx_y = mlx_layer.layer(mlx_x, training=False).mask_invalid()
+    x_padded = mlx_x.pad_time(0, mlx_layer.input_latency, valid=False)
+    mlx_y_step, _ = mlx_test_utils._step_by_step(  # pylint: disable=protected-access
+        mlx_layer,
+        x_padded,
+        block_size=mlx_layer.block_size,
+    )
+    mlx_y_step = mlx_y_step[:, mlx_layer.output_latency :].mask_invalid()
+
+    np.testing.assert_array_equal(np.array(mlx_y.mask), np.asarray(jax_y.mask))
+    np.testing.assert_array_equal(
+        np.array(mlx_y_step.mask), np.asarray(jax_y.mask)
+    )
+    np.testing.assert_allclose(
+        np.array(mlx_y.values), np.asarray(jax_y.values), rtol=1e-5, atol=1e-5
+    )
+    np.testing.assert_allclose(
+        np.array(mlx_y_step.values),
+        np.asarray(jax_y.values),
+        rtol=1e-5,
+        atol=1e-5,
+    )
+
+  def test_share_scope_unread_parameter_raises(self):
+    jax_config = jax_combinators.Serial.Config(
+        [
+            jax_normalization.RMSNormalization.Config(),
+            jax_dense.Dense.Config(3),
+        ],
+        share_scope=True,
+    )
+    values, mask = self._float_input(shape=(2, 6, 4))
+    params = jax_config.make().init(
+        jax.random.PRNGKey(0), _jax_sequence(values, mask), training=False
+    )['params']
+    mlx_layer = jax_to_mlx.convert_config(jax_config).make()
+    # Negative control: the parameters as Linen created them load cleanly.
+    jax_to_mlx.load_linen_params(mlx_layer, params, jax_config)
+    with self.assertRaisesRegex(ValueError, "No shared child.*'extra'"):
+      jax_to_mlx.load_linen_params(
+          mlx_layer, {**params, 'extra': np.zeros((4,))}, jax_config
+      )
+
+  def test_share_scope_duplicate_owner_raises(self):
+    # Flax would raise `NameInUseError` for two shared `Dense` children, so
+    # both children's loaders read the same 'kernel' and 'bias'.
+    jax_config = jax_combinators.Serial.Config(
+        [jax_dense.Dense.Config(4), jax_dense.Dense.Config(4)],
+        share_scope=True,
+    )
+    params = {
+        'kernel': np.ones((4, 4), dtype=np.float32),
+        'bias': np.zeros((4,), dtype=np.float32),
+    }
+    mlx_layer = jax_to_mlx.convert_config(jax_config).make()
+    with self.assertRaisesRegex(
+        ValueError, "parameter '(kernel|bias)' was loaded by both child 0 and"
+    ):
+      jax_to_mlx.load_linen_params(mlx_layer, params, jax_config)
+    # Negative control: a single shared child owns both parameters.
+    single_config = jax_combinators.Serial.Config(
+        [jax_dense.Dense.Config(4)], share_scope=True
+    )
+    jax_to_mlx.load_linen_params(
+        jax_to_mlx.convert_config(single_config).make(), params, single_config
+    )
+
+  def test_combinator_load_errors(self):
+    identity = jax_simple.Identity.Config()
+    serial = jax_combinators.Serial.Config([identity])
+    parallel = jax_combinators.Parallel.Config([identity])
+    residual = jax_combinators.Residual.Config([identity])
+    residual_with_shortcut = jax_combinators.Residual.Config(
+        [identity], shortcut_layers=[identity]
+    )
+    repeat = jax_combinators.Repeat.Config(
+        jax_dense.Dense.Config(4), num_repeats=2
+    )
+    stacked_dense = {
+        'kernel': np.zeros((2, 4, 4), np.float32),
+        'bias': np.zeros((2, 4), np.float32),
+    }
+    extra = np.zeros((4,), np.float32)
+    cases = (
+        (
+            jax_combinators.Serial.Config(
+                [identity, identity], share_scope=[True]
+            ),
+            {},
+            (
+                'share_scope must be a bool or a sequence of the same length'
+                ' as layers: 1 != 2'
+            ),
+        ),
+        (
+            serial,
+            {'extra': extra},
+            r"Unexpected Serial parameters \['extra'\]",
+        ),
+        (
+            parallel,
+            {'extra': extra},
+            r"Unexpected Parallel parameters \['extra'\]",
+        ),
+        (
+            residual,
+            {'shortcut_layer': {'extra': extra}},
+            r"Unexpected Residual parameters \['shortcut_layer'\]",
+        ),
+        (
+            residual_with_shortcut,
+            {'shortcut_layer': {'extra': extra}},
+            r"Unexpected Residual shortcut_layer parameters \['extra'\]",
+        ),
+        (
+            serial,
+            extra,
+            'Expected Serial parameters to be a Mapping, got ndarray',
+        ),
+        (
+            residual,
+            extra,
+            'Expected Residual parameters to be a Mapping, got ndarray',
+        ),
+        (
+            repeat,
+            extra,
+            'Expected Repeat parameters to be a Mapping, got ndarray',
+        ),
+        (
+            repeat,
+            {'wrong': stacked_dense},
+            (
+                r"Unexpected Repeat parameters \['wrong'\]; expected"
+                r" \['child_layer'\]"
+            ),
+        ),
+        (
+            repeat,
+            {'child_layer': stacked_dense, 'extra': extra},
+            r"Unexpected Repeat parameters \['extra'\]",
+        ),
+        (
+            repeat,
+            {'child_layer': extra},
+            (
+                "Expected Repeat parameter scope 'child_layer' to be a Mapping,"
+                ' got ndarray'
+            ),
+        ),
+        (
+            repeat,
+            {'child_layer': {**stacked_dense, 'kernel': np.zeros((3, 4, 4))}},
+            r'leading dim 2, got shape \(3, 4, 4\)',
+        ),
+        (
+            repeat,
+            {'child_layer': {**stacked_dense, 'kernel': np.float32(0.0)}},
+            r'leading dim 2, got shape \(\)',
+        ),
+    )
+    for jax_config, params, regex in cases:
+      with self.subTest(regex):
+        with self.assertRaisesRegex(ValueError, regex):
+          jax_to_mlx.load_linen_params(
+              jax_to_mlx.convert_config(jax_config).make(), params, jax_config
+          )
+    # Negative control: the stacked parameters as Linen creates them load.
+    jax_to_mlx.load_linen_params(
+        jax_to_mlx.convert_config(repeat).make(),
+        {'child_layer': stacked_dense},
+        repeat,
     )
 
 
