@@ -23,6 +23,7 @@ from sequence_layers.mlx._src.combinators import *
 from sequence_layers.mlx._src.conditioning import *
 from sequence_layers.mlx._src.convolution import *
 from sequence_layers.mlx._src.dense import *
+from sequence_layers.mlx._src.dsp import *
 from sequence_layers.mlx._src.normalization import *
 from sequence_layers.mlx._src.position import *
 from sequence_layers.mlx._src.simple import *

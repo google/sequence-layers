@@ -17,7 +17,7 @@ import abc
 import dataclasses
 import fractions
 import math
-from typing import Callable, Literal
+from typing import Callable, Literal, override
 
 import flax.linen as nn
 import jax
@@ -27,6 +27,7 @@ from sequence_layers.jax import convolution
 from sequence_layers.jax import signal
 from sequence_layers.jax import utils
 from sequence_layers.jax._src import types
+from sequence_layers.specs._src import dsp as spec
 
 __all__ = (
     # go/keep-sorted start
@@ -52,11 +53,15 @@ _DEFAULT_FFT_PADDING = 'right'
 FFTPaddingString = Literal['center', 'right']
 
 
-class Frame(types.PreservesType, types.SequenceLayer):
+class Frame(
+    types.PreservesType,
+    types.SequenceLayer,
+    spec.Frame[types.Sequence, types.ChannelSpec],
+):
   """Produce a sequence of overlapping frames of the input sequence."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.Frame.Config):
     """Config for Frame layer."""
 
     # The length of frames to generate.
@@ -77,6 +82,7 @@ class Frame(types.PreservesType, types.SequenceLayer):
     # An optional name for the layer.
     name: str | None = None
 
+    @override
     def __post_init__(self):
       super().__post_init__()
       if self.frame_length <= 0:
@@ -96,6 +102,7 @@ class Frame(types.PreservesType, types.SequenceLayer):
             f'{self.padding=} must sum to {self.frame_length - 1=}'
         )
 
+    @override
     def make(self) -> 'Frame':
       return Frame(self, name=self.name)
 
@@ -112,6 +119,7 @@ class Frame(types.PreservesType, types.SequenceLayer):
       )
 
   @property
+  @override
   def supports_step(self) -> bool:
     if isinstance(self.config.padding, str):
       return self.config.padding in (
@@ -127,14 +135,17 @@ class Frame(types.PreservesType, types.SequenceLayer):
       return past_pad + future_pad == self.config.frame_length - 1
 
   @property
+  @override
   def block_size(self) -> int:
     return self.config.frame_step
 
   @property
+  @override
   def output_ratio(self) -> fractions.Fraction:
     return fractions.Fraction(1, self.config.frame_step)
 
   @property
+  @override
   def input_latency(self) -> int:
     if not isinstance(self.config.padding, str):
       past_pad, _ = self.config.padding
@@ -165,6 +176,7 @@ class Frame(types.PreservesType, types.SequenceLayer):
         return 0
 
   @property
+  @override
   def output_latency(self) -> int:
     """Returns the output latency of this layer.
 
@@ -183,6 +195,7 @@ class Frame(types.PreservesType, types.SequenceLayer):
         return super().output_latency
 
   @property
+  @override
   def receptive_field_per_step(self) -> dict[int, types.ReceptiveField]:
     return convolution.conv_receptive_field_per_step(
         self.config.frame_length, self.config.frame_step, 1, self.config.padding
@@ -218,6 +231,7 @@ class Frame(types.PreservesType, types.SequenceLayer):
             f'Unsupported padding mode: {self.config.padding}'
         )
 
+  @override
   def get_initial_state(
       self,
       batch_size: int,
@@ -266,6 +280,7 @@ class Frame(types.PreservesType, types.SequenceLayer):
         mask,
     )
 
+  @override
   @nn.nowrap
   def get_output_shape(
       self,
@@ -275,6 +290,7 @@ class Frame(types.PreservesType, types.SequenceLayer):
   ) -> types.Shape:
     return (self.config.frame_length,) + tuple(input_shape)
 
+  @override
   @types.check_step
   def step(
       self,
@@ -319,6 +335,7 @@ class Frame(types.PreservesType, types.SequenceLayer):
     # Framing can leave unmasked values with non-zero values.
     return types.Sequence(values, mask), state
 
+  @override
   @types.check_layer
   def layer(
       self,
@@ -352,7 +369,11 @@ class Frame(types.PreservesType, types.SequenceLayer):
     return result_type(values, mask)
 
 
-class OverlapAdd(types.PreservesType, types.SequenceLayer):
+class OverlapAdd(
+    types.PreservesType,
+    types.SequenceLayer,
+    spec.OverlapAdd[types.Sequence, types.ChannelSpec],
+):
   """Overlap adds windows of [b, t, frame_length, ...].
 
   For a [b, ti, frame_length, ...] input signal, the resulting sequence has
@@ -365,7 +386,7 @@ class OverlapAdd(types.PreservesType, types.SequenceLayer):
   """
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.OverlapAdd.Config):
     """Config for OverlapAdd layer."""
 
     # The length of frames to overlap-add.
@@ -383,6 +404,7 @@ class OverlapAdd(types.PreservesType, types.SequenceLayer):
     # An optional name for the layer.
     name: str | None = None
 
+    @override
     def __post_init__(self):
       super().__post_init__()
       if self.frame_length <= 0:
@@ -404,6 +426,7 @@ class OverlapAdd(types.PreservesType, types.SequenceLayer):
       ):
         raise ValueError(f'Unsupported padding mode: {self.padding}')
 
+    @override
     def make(self) -> 'OverlapAdd':
       return OverlapAdd(self, name=self.name)
 
@@ -423,14 +446,17 @@ class OverlapAdd(types.PreservesType, types.SequenceLayer):
       raise ValueError('frame_length must be at least frame_step.')
 
   @property
+  @override
   def supports_step(self) -> bool:
     return self.config.padding == types.PaddingMode.CAUSAL.value
 
   @property
+  @override
   def output_ratio(self) -> fractions.Fraction:
     return fractions.Fraction(self.config.frame_step)
 
   @property
+  @override
   def receptive_field_per_step(self) -> dict[int, types.ReceptiveField]:
     return convolution.transpose_conv_receptive_field_per_step(
         self.config.frame_length,
@@ -447,6 +473,7 @@ class OverlapAdd(types.PreservesType, types.SequenceLayer):
           f' {input_shape=}'
       )
 
+  @override
   @nn.nowrap
   def get_output_shape(
       self,
@@ -461,6 +488,7 @@ class OverlapAdd(types.PreservesType, types.SequenceLayer):
   def _buffer_width(self) -> int:
     return max(0, self.config.frame_length - self.config.frame_step)
 
+  @override
   def get_initial_state(
       self,
       batch_size: int,
@@ -479,6 +507,7 @@ class OverlapAdd(types.PreservesType, types.SequenceLayer):
     else:
       return ()
 
+  @override
   @types.check_layer
   def layer(
       self,
@@ -534,6 +563,7 @@ class OverlapAdd(types.PreservesType, types.SequenceLayer):
 
     return y
 
+  @override
   @types.check_step
   @nn.nowrap
   def step(
@@ -694,6 +724,7 @@ class FFTBase(types.Stateless, metaclass=abc.ABCMeta):
   def _get_fft_length(self, input_size: int) -> int:
     return self._fft_length or input_size
 
+  @override
   @nn.nowrap
   def get_output_shape(
       self,
@@ -714,6 +745,7 @@ class FFTBase(types.Stateless, metaclass=abc.ABCMeta):
     input_shape[axis] = self._get_output_length(input_shape[axis])
     return tuple(input_shape)
 
+  @override
   @types.check_layer
   def layer(
       self,
@@ -728,11 +760,15 @@ class FFTBase(types.Stateless, metaclass=abc.ABCMeta):
     return fft_fn(x, axis=axis)
 
 
-class FFT(types.PreservesType, FFTBase):
+class FFT(
+    types.PreservesType,
+    FFTBase,
+    spec.FFT[types.Sequence, types.ChannelSpec],
+):
   """A layer that applies an FFT to the channels dimension."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.FFT.Config):
     """Config for FFT."""
 
     fft_length: int | None = None
@@ -741,10 +777,12 @@ class FFT(types.PreservesType, FFTBase):
     # An optional name for the layer.
     name: str | None = None
 
+    @override
     def __post_init__(self):
       super().__post_init__()
       _validate(self.fft_length, self.padding)
 
+    @override
     def make(self) -> 'FFT':
       return FFT(self, name=self.name)
 
@@ -753,6 +791,7 @@ class FFT(types.PreservesType, FFTBase):
   def setup(self) -> None:
     _validate(self.config.fft_length, self.config.padding)
 
+  @override
   @nn.nowrap
   def get_output_dtype(
       self,
@@ -768,20 +807,25 @@ class FFT(types.PreservesType, FFTBase):
     return input_dtype
 
   @property
+  @override
   def _axis(self) -> int:
     return self.config.axis
 
   @property
+  @override
   def _fft_length(self) -> int | None:
     return self.config.fft_length
 
   @property
+  @override
   def _padding(self) -> str:
     return self.config.padding
 
+  @override
   def _get_output_length(self, input_size: int) -> int:
     return self.config.fft_length or input_size
 
+  @override
   def _get_fft_fn(self) -> Callable[..., types.Sequence]:
     def fft_fn(x, axis):
       required_length = self._get_output_length(x.shape[axis])
@@ -793,11 +837,15 @@ class FFT(types.PreservesType, FFTBase):
     return fft_fn
 
 
-class IFFT(types.PreservesType, FFTBase):
+class IFFT(
+    types.PreservesType,
+    FFTBase,
+    spec.IFFT[types.Sequence, types.ChannelSpec],
+):
   """A layer that applies an IFFT to the channels dimension."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.IFFT.Config):
     """Config for IFFT."""
 
     fft_length: int | None = None
@@ -807,6 +855,7 @@ class IFFT(types.PreservesType, FFTBase):
     # An optional name for the layer.
     name: str | None = None
 
+    @override
     def __post_init__(self):
       super().__post_init__()
       _validate(self.fft_length, self.padding)
@@ -815,6 +864,7 @@ class IFFT(types.PreservesType, FFTBase):
             f'frame_length must be positive, got: {self.frame_length}'
         )
 
+    @override
     def make(self) -> 'IFFT':
       return IFFT(self, name=self.name)
 
@@ -827,6 +877,7 @@ class IFFT(types.PreservesType, FFTBase):
           f'frame_length must be positive, got: {self.config.frame_length}'
       )
 
+  @override
   @nn.nowrap
   def get_output_dtype(
       self,
@@ -842,20 +893,25 @@ class IFFT(types.PreservesType, FFTBase):
     return input_dtype
 
   @property
+  @override
   def _axis(self) -> int:
     return self.config.axis
 
   @property
+  @override
   def _fft_length(self) -> int | None:
     return self.config.fft_length
 
   @property
+  @override
   def _padding(self) -> str:
     return self.config.padding
 
+  @override
   def _get_output_length(self, input_size: int) -> int:
     return self.config.frame_length or input_size
 
+  @override
   def _get_fft_fn(self) -> Callable[..., types.Sequence]:
     def ifft_fn(a, axis):
       a = a.apply_values(jnp.fft.ifft, axis=axis)
@@ -867,11 +923,11 @@ class IFFT(types.PreservesType, FFTBase):
     return ifft_fn
 
 
-class RFFT(FFTBase):
+class RFFT(FFTBase, spec.RFFT[types.Sequence, types.ChannelSpec]):
   """A layer that applies an RFFT to the channels dimension."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.RFFT.Config):
     """Config for RFFT."""
 
     fft_length: int | None = None
@@ -880,10 +936,12 @@ class RFFT(FFTBase):
     # An optional name for the layer.
     name: str | None = None
 
+    @override
     def __post_init__(self):
       super().__post_init__()
       _validate(self.fft_length, self.padding)
 
+    @override
     def make(self) -> 'RFFT':
       return RFFT(self, name=self.name)
 
@@ -893,23 +951,29 @@ class RFFT(FFTBase):
     _validate(self.config.fft_length, self.config.padding)
 
   @property
+  @override
   def _axis(self) -> int:
     return self.config.axis
 
   @property
+  @override
   def _fft_length(self) -> int | None:
     return self.config.fft_length
 
   @property
+  @override
   def _padding(self) -> str:
     return self.config.padding
 
+  @override
   def _get_fft_length(self, input_size: int) -> int:
     return self.config.fft_length or input_size
 
+  @override
   def _get_output_length(self, input_size: int) -> int:
     return self._get_fft_length(input_size) // 2 + 1
 
+  @override
   def _get_fft_fn(self) -> Callable[..., types.Sequence]:
 
     def rfft(a, axis=-1):
@@ -923,6 +987,7 @@ class RFFT(FFTBase):
 
     return rfft
 
+  @override
   @nn.nowrap
   def get_output_dtype(
       self,
@@ -1190,11 +1255,11 @@ class RDFT(FFTBase):
     return rdft_fn
 
 
-class IRFFT(FFTBase):
+class IRFFT(FFTBase, spec.IRFFT[types.Sequence, types.ChannelSpec]):
   """A layer that applies an IRFFT to the channels dimension."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.IRFFT.Config):
     """Config for IRFFT."""
 
     fft_length: int | None = None
@@ -1204,6 +1269,7 @@ class IRFFT(FFTBase):
     # An optional name for the layer.
     name: str | None = None
 
+    @override
     def __post_init__(self):
       super().__post_init__()
       _validate(self.fft_length, self.padding)
@@ -1212,20 +1278,24 @@ class IRFFT(FFTBase):
             f'frame_length must be positive, got: {self.frame_length}'
         )
 
+    @override
     def make(self) -> 'IRFFT':
       return IRFFT(self, name=self.name)
 
   config: Config
 
   @property
+  @override
   def _axis(self) -> int:
     return self.config.axis
 
   @property
+  @override
   def _fft_length(self) -> int | None:
     return self.config.fft_length
 
   @property
+  @override
   def _padding(self) -> str:
     return self.config.padding
 
@@ -1236,6 +1306,7 @@ class IRFFT(FFTBase):
           f'frame_length must be positive, got: {self.config.frame_length}'
       )
 
+  @override
   @nn.nowrap
   def get_output_dtype(
       self,
@@ -1251,6 +1322,7 @@ class IRFFT(FFTBase):
       case _:
         raise ValueError(f'Unsupported input dtype: {input_dtype}')
 
+  @override
   @nn.nowrap
   def _get_fft_length(self, input_size: int) -> int:
     if self.config.fft_length is not None:
@@ -1262,10 +1334,12 @@ class IRFFT(FFTBase):
       )
     return (input_size - 1) * 2
 
+  @override
   @nn.nowrap
   def _get_output_length(self, input_size: int) -> int:
     return self.config.frame_length or self._get_fft_length(input_size)
 
+  @override
   @nn.nowrap
   def _get_fft_fn(self) -> Callable[..., types.Sequence]:
     def irfft_fn(a, axis=-1):
@@ -1279,7 +1353,10 @@ class IRFFT(FFTBase):
     return irfft_fn
 
 
-class STFT(types.SequenceLayer):
+class STFT(
+    types.SequenceLayer,
+    spec.STFT[types.Sequence, types.ChannelSpec],
+):
   """Computes the Short-time Fourier Transform of input signals.
 
   When used with 'right' FFT padding, equivalent to tf.signal.stft.
@@ -1291,7 +1368,7 @@ class STFT(types.SequenceLayer):
   """
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.STFT.Config):
     """Config for STFT layer."""
 
     # The frame length of the STFT.
@@ -1322,6 +1399,7 @@ class STFT(types.SequenceLayer):
     # An optional name for the layer.
     name: str | None = None
 
+    @override
     def __post_init__(self):
       super().__post_init__()
       if self.frame_length <= 0:
@@ -1335,6 +1413,7 @@ class STFT(types.SequenceLayer):
           self, 'time_padding', types.validate_padding(self.time_padding)
       )
 
+    @override
     def make(self) -> 'STFT':
       return STFT(self, name=self.name)
 
@@ -1359,22 +1438,27 @@ class STFT(types.SequenceLayer):
       ).make()
 
   @property
+  @override
   def supports_step(self) -> bool:
     return self.framer.supports_step and self.fft.supports_step
 
   @property
+  @override
   def block_size(self) -> int:
     return self.framer.block_size
 
   @property
+  @override
   def output_ratio(self) -> fractions.Fraction:
     return self.framer.output_ratio
 
   @property
+  @override
   def input_latency(self) -> int:
     return self.framer.input_latency
 
   @property
+  @override
   def receptive_field_per_step(self) -> dict[int, types.ReceptiveField]:
     if self.config.window_fn:
       window = self.config.window_fn(self.config.frame_length)
@@ -1417,6 +1501,7 @@ class STFT(types.SequenceLayer):
       end = -np.inf
     return {0: (start, end)}
 
+  @override
   def get_initial_state(
       self,
       batch_size: int,
@@ -1429,6 +1514,7 @@ class STFT(types.SequenceLayer):
         batch_size, input_spec, training=training, constants=constants
     )
 
+  @override
   @nn.nowrap
   def get_output_shape(
       self,
@@ -1439,6 +1525,7 @@ class STFT(types.SequenceLayer):
     frame_shape = self.framer.get_output_shape(input_shape, constants=constants)
     return self.fft.get_output_shape(frame_shape, constants=constants)
 
+  @override
   @nn.nowrap
   def get_output_dtype(
       self,
@@ -1474,6 +1561,7 @@ class STFT(types.SequenceLayer):
       return x.apply_values_masked(lambda v: v * window)
     return x
 
+  @override
   @types.check_step
   def step(
       self,
@@ -1492,6 +1580,7 @@ class STFT(types.SequenceLayer):
       dft = dft.apply_values_masked(jnp.abs)
     return dft, state
 
+  @override
   @types.check_layer
   def layer(
       self,
@@ -1508,7 +1597,10 @@ class STFT(types.SequenceLayer):
     return dft
 
 
-class InverseSTFT(types.SequenceLayer):
+class InverseSTFT(
+    types.SequenceLayer,
+    spec.InverseSTFT[types.Sequence, types.ChannelSpec],
+):
   """Computes the inverse Short-time Fourier Transform of input signals.
 
   When used with 'right' FFT padding, equivalent to tf.signal.inverse_stft.
@@ -1520,7 +1612,7 @@ class InverseSTFT(types.SequenceLayer):
   """
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.InverseSTFT.Config):
     """Config for the InverseSTFT layer."""
 
     # The frame length of the inverse STFT.
@@ -1544,6 +1636,7 @@ class InverseSTFT(types.SequenceLayer):
     # An optional name for the layer.
     name: str | None = None
 
+    @override
     def __post_init__(self):
       super().__post_init__()
       if self.frame_length <= 0:
@@ -1565,6 +1658,7 @@ class InverseSTFT(types.SequenceLayer):
       ):
         raise ValueError(f'Unsupported padding mode: {self.time_padding}')
 
+    @override
     def make(self) -> 'InverseSTFT':
       return InverseSTFT(self, name=self.name)
 
@@ -1584,20 +1678,24 @@ class InverseSTFT(types.SequenceLayer):
     ).make()
 
   @property
+  @override
   def supports_step(self) -> bool:
     return self.overlap_add.supports_step and self.irfft.supports_step
 
   @property
+  @override
   def block_size(self) -> int:
     assert self.irfft.block_size == 1
     return self.overlap_add.block_size
 
   @property
+  @override
   def output_ratio(self) -> fractions.Fraction:
     assert self.irfft.output_ratio == 1
     return self.overlap_add.output_ratio
 
   @property
+  @override
   def receptive_field_per_step(self) -> dict[int, types.ReceptiveField]:
     fft_length = self.config.fft_length
     frame_length = self.config.frame_length
@@ -1668,6 +1766,7 @@ class InverseSTFT(types.SequenceLayer):
         rf_per_step[i] = None
     return rf_per_step
 
+  @override
   def get_initial_state(
       self,
       batch_size: int,
@@ -1688,6 +1787,7 @@ class InverseSTFT(types.SequenceLayer):
         batch_size, irfft_spec, training=training, constants=constants
     )
 
+  @override
   @nn.nowrap
   def get_output_shape(
       self,
@@ -1702,6 +1802,7 @@ class InverseSTFT(types.SequenceLayer):
     irfft_shape[0] = self.config.frame_length
     return self.overlap_add.get_output_shape(irfft_shape, constants=constants)
 
+  @override
   @nn.nowrap
   def get_output_dtype(
       self,
@@ -1744,6 +1845,7 @@ class InverseSTFT(types.SequenceLayer):
       irfft = irfft.apply_values_masked(lambda v: v * window)
     return irfft
 
+  @override
   @types.check_step
   def step(
       self,
@@ -1760,6 +1862,7 @@ class InverseSTFT(types.SequenceLayer):
     )
     return ola, state
 
+  @override
   @types.check_layer
   def layer(
       self,
@@ -1774,7 +1877,11 @@ class InverseSTFT(types.SequenceLayer):
     return ola
 
 
-class LinearToMelSpectrogram(types.PreservesType, types.Stateless):
+class LinearToMelSpectrogram(
+    types.PreservesType,
+    types.Stateless,
+    spec.LinearToMelSpectrogram[types.Sequence, types.ChannelSpec],
+):
   """Converts linear-scale spectrogram to a mel-scale spectrogram.
 
   The spectrogram magnitudes should be uncompressed, *not* log compressed.
@@ -1783,7 +1890,7 @@ class LinearToMelSpectrogram(types.PreservesType, types.Stateless):
   """
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.LinearToMelSpectrogram.Config):
     """Config for LinearToMelSpectrogram layer."""
 
     # The number of mel bins to compute.
@@ -1798,6 +1905,7 @@ class LinearToMelSpectrogram(types.PreservesType, types.Stateless):
     # An optional name for the layer.
     name: str | None = None
 
+    @override
     def __post_init__(self):
       super().__post_init__()
       if self.num_mel_bins <= 0:
@@ -1824,11 +1932,13 @@ class LinearToMelSpectrogram(types.PreservesType, types.Stateless):
             f' ({self.sample_rate / 2.0}), got {self.upper_edge_hertz}'
         )
 
+    @override
     def make(self) -> 'LinearToMelSpectrogram':
       return LinearToMelSpectrogram(self, name=self.name)
 
   config: Config
 
+  @override
   @nn.nowrap
   def get_output_shape(
       self,
@@ -1844,6 +1954,7 @@ class LinearToMelSpectrogram(types.PreservesType, types.Stateless):
       )
     return input_shape[:-1] + (self.config.num_mel_bins,)
 
+  @override
   @nn.nowrap
   def get_output_dtype(
       self,
@@ -1859,6 +1970,7 @@ class LinearToMelSpectrogram(types.PreservesType, types.Stateless):
       )
     return input_dtype
 
+  @override
   @types.check_layer
   def layer(
       self,
@@ -1888,7 +2000,12 @@ class LinearToMelSpectrogram(types.PreservesType, types.Stateless):
     )
 
 
-class Delay(types.PreservesShape, types.PreservesType, types.SequenceLayer):
+class Delay(
+    types.PreservesShape,
+    types.PreservesType,
+    types.SequenceLayer,
+    spec.Delay[types.Sequence, types.ChannelSpec],
+):
   """A layer that delays its input by `length` timesteps.
 
   In contrast to sl.Lookahead, which drops `length` timesteps from the start of
@@ -1897,7 +2014,7 @@ class Delay(types.PreservesShape, types.PreservesType, types.SequenceLayer):
   """
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.Delay.Config):
     """Config for Delay layer."""
 
     # The non-negative length of the delay to apply. A length of zero is a
@@ -1913,22 +2030,26 @@ class Delay(types.PreservesShape, types.PreservesType, types.SequenceLayer):
     # An optional name for the layer.
     name: str | None = None
 
+    @override
     def __post_init__(self):
       super().__post_init__()
       if self.length < 0:
         raise ValueError(f'Expected nonnegative delay length. Got: {self}')
 
+    @override
     def make(self) -> 'Delay':
       return Delay(self, name=self.name)
 
   config: Config
 
   @property
+  @override
   def input_latency(self) -> int:
     # The delay length is the amount of input latency we introduce.
     return self.config.length
 
   @property
+  @override
   def output_latency(self) -> int:
     # The current definitions of input and output latency are very confusing.
     # Output latency is defined as the number of output timesteps before the
@@ -1941,6 +2062,7 @@ class Delay(types.PreservesShape, types.PreservesType, types.SequenceLayer):
       return self.config.length
 
   @property
+  @override
   def receptive_field_per_step(self):
     if self.config.delay_layer_output:
       return {0: (-self.config.length, -self.config.length)}
@@ -1951,6 +2073,7 @@ class Delay(types.PreservesShape, types.PreservesType, types.SequenceLayer):
     if self.config.length < 0:
       raise ValueError(f'Expected nonnegative delay length. Got: {self.config}')
 
+  @override
   def get_initial_state(
       self,
       batch_size: int,
@@ -1970,6 +2093,7 @@ class Delay(types.PreservesShape, types.PreservesType, types.SequenceLayer):
         jnp.zeros((batch_size, self.config.length), types.MASK_DTYPE),
     )
 
+  @override
   @types.check_step
   def step(
       self,
@@ -1989,6 +2113,7 @@ class Delay(types.PreservesShape, types.PreservesType, types.SequenceLayer):
     state = types.Sequence(state_values, state_mask)
     return y, state
 
+  @override
   @types.check_layer
   def layer(
       self,
@@ -2003,7 +2128,12 @@ class Delay(types.PreservesShape, types.PreservesType, types.SequenceLayer):
       return x
 
 
-class Lookahead(types.PreservesShape, types.PreservesType, types.SequenceLayer):
+class Lookahead(
+    types.PreservesShape,
+    types.PreservesType,
+    types.SequenceLayer,
+    spec.Lookahead[types.Sequence, types.ChannelSpec],
+):
   """A layer that drops the first `length` timesteps from its input.
 
   In contrast to sl.Delay, which inserts `length` invalid timesteps at the start
@@ -2012,7 +2142,7 @@ class Lookahead(types.PreservesShape, types.PreservesType, types.SequenceLayer):
   """
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.Lookahead.Config):
     """Config for Lookahead layer."""
 
     # The non-negative length of the lookahead to apply. A length of zero is a
@@ -2024,25 +2154,30 @@ class Lookahead(types.PreservesShape, types.PreservesType, types.SequenceLayer):
     # An optional name for the layer.
     name: str | None = None
 
+    @override
     def __post_init__(self):
       super().__post_init__()
       if self.length < 0:
         raise ValueError(f'Expected nonnegative lookahead length. Got: {self}')
 
+    @override
     def make(self) -> 'Lookahead':
       return Lookahead(self, name=self.name)
 
   config: Config
 
   @property
+  @override
   def input_latency(self) -> int:
     return 0
 
   @property
+  @override
   def output_latency(self) -> int:
     return self.config.length
 
   @property
+  @override
   def receptive_field_per_step(self) -> dict[int, types.ReceptiveField]:
     return {0: (self.config.length, self.config.length)}
 
@@ -2052,6 +2187,7 @@ class Lookahead(types.PreservesShape, types.PreservesType, types.SequenceLayer):
           f'Expected nonnegative lookahead length. Got: {self.config}'
       )
 
+  @override
   def get_initial_state(
       self,
       batch_size: int,
@@ -2065,6 +2201,7 @@ class Lookahead(types.PreservesShape, types.PreservesType, types.SequenceLayer):
       return ()
     return jnp.full((batch_size,), jnp.array(self.config.length + 1, jnp.int32))
 
+  @override
   @types.check_step
   def step(
       self,
@@ -2086,6 +2223,7 @@ class Lookahead(types.PreservesShape, types.PreservesType, types.SequenceLayer):
     state = countdown[:, -1]
     return y, state
 
+  @override
   @types.check_layer
   def layer(
       self,
@@ -2104,11 +2242,16 @@ class Lookahead(types.PreservesShape, types.PreservesType, types.SequenceLayer):
       return x
 
 
-class Window(types.PreservesShape, types.PreservesType, types.Stateless):
+class Window(
+    types.PreservesShape,
+    types.PreservesType,
+    types.Stateless,
+    spec.Window[types.Sequence, types.ChannelSpec],
+):
   """Applies a window function as in the STFT/InverseSTFT."""
 
   @dataclasses.dataclass(frozen=True, slots=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(types.SequenceLayerConfig, spec.Window.Config):
     """Config of this layer."""
 
     # The axis onto which the window is applied.
@@ -2118,6 +2261,7 @@ class Window(types.PreservesShape, types.PreservesType, types.Stateless):
     # An optional name for the layer.
     name: str | None = None
 
+    @override
     def make(self) -> 'Window':
       return Window(self, name=self.name)
 
@@ -2141,6 +2285,7 @@ class Window(types.PreservesShape, types.PreservesType, types.Stateless):
   def _get_axis(self, x: types.Sequence) -> int:
     return self._validate_axis(x.shape)
 
+  @override
   @nn.nowrap
   def get_output_shape(
       self,
@@ -2158,6 +2303,7 @@ class Window(types.PreservesShape, types.PreservesType, types.Stateless):
       )
     return input_shape
 
+  @override
   @nn.nowrap
   def get_output_dtype(
       self,
@@ -2172,6 +2318,7 @@ class Window(types.PreservesShape, types.PreservesType, types.Stateless):
       )
     return input_dtype
 
+  @override
   @types.check_layer
   def layer(
       self,
@@ -2185,7 +2332,9 @@ class Window(types.PreservesShape, types.PreservesType, types.Stateless):
     if self.config.window_fn is None:
       return x
 
-    window = self.config.window_fn(x.shape[axis], dtype=x.dtype)
+    window = jnp.asarray(
+        self.config.window_fn(x.shape[axis], dtype=x.dtype), x.dtype
+    )
     shape_broadcast: list[None | slice] = [jnp.newaxis] * x.ndim
     shape_broadcast[axis] = slice(None, None)
 

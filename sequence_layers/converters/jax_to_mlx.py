@@ -19,7 +19,7 @@
 
 Each ported module registers its config converters (`register_config_converter`)
 and parameter loaders (`register_converter`) here. Covered modules:
-`combinators`, `conditioning`, `convolution`, `dense`, `normalization`,
+`combinators`, `conditioning`, `convolution`, `dense`, `dsp`, `normalization`,
 `position`, and `simple`.
 
 Handles the structural differences between Linen (JAX/Flax) and MLX:
@@ -48,15 +48,19 @@ from sequence_layers.jax import combinators as jax_combinators
 from sequence_layers.jax import conditioning as jax_conditioning
 from sequence_layers.jax import convolution as jax_convolution
 from sequence_layers.jax import dense as jax_dense
+from sequence_layers.jax import dsp as jax_dsp
 from sequence_layers.jax import normalization as jax_normalization
 from sequence_layers.jax import position as jax_position
+from sequence_layers.jax import signal as jax_signal
 from sequence_layers.jax import simple as jax_simple
 from sequence_layers.jax import utils as jax_utils
 from sequence_layers.mlx import initializers as mlx_initializers
+from sequence_layers.mlx import signal as mlx_signal
 from sequence_layers.mlx._src import combinators as mlx_combinators
 from sequence_layers.mlx._src import conditioning as mlx_conditioning
 from sequence_layers.mlx._src import convolution as mlx_convolution
 from sequence_layers.mlx._src import dense as mlx_dense
+from sequence_layers.mlx._src import dsp as mlx_dsp
 from sequence_layers.mlx._src import normalization as mlx_normalization
 from sequence_layers.mlx._src import position as mlx_position
 from sequence_layers.mlx._src import simple as mlx_simple
@@ -363,6 +367,9 @@ def _convert_value(value: Any) -> Any:
   if isinstance(value, Mapping):
     return {k: _convert_value(v) for k, v in value.items()}
   if callable(value):
+    target_fn = value.func if isinstance(value, functools.partial) else value
+    if getattr(target_fn, '__module__', None) == jax_signal.__name__:
+      return _map_window_fn(value)
     return map_activation(value)
   return value
 
@@ -635,6 +642,7 @@ def load_linen_params(
               mlx_combinators.ParallelChannels,
               mlx_combinators.Residual,
               mlx_combinators.Repeat,
+              *(getattr(mlx_dsp, name) for name in mlx_dsp.__all__),
           ),
       ):
         input_spec = None
@@ -1843,3 +1851,67 @@ def _register_combinators() -> None:
 
 
 _register_combinators()
+
+
+# ---------------------------------------------------------------------------
+# dsp
+# ---------------------------------------------------------------------------
+
+
+def _map_window_fn(fn: Callable[..., Any]) -> Callable[..., Any]:
+  """Maps a `sequence_layers.jax.signal` window function to `mlx.signal`."""
+  if isinstance(fn, functools.partial):
+    return functools.partial(
+        _map_window_fn(fn.func),
+        *(_convert_value(a) for a in fn.args),
+        **{
+            k: to_mx_dtype(v) if _is_dtype_field(k) else _convert_value(v)
+            for k, v in fn.keywords.items()
+        },
+    )
+  if fn is jax_signal.hann_window:
+    return mlx_signal.hann_window
+  if fn is jax_signal.hamming_window:
+    return mlx_signal.hamming_window
+  if (
+      getattr(fn, '__module__', None) == jax_signal.__name__
+      and getattr(fn, '__qualname__', None)
+      == 'inverse_stft_window_fn.<locals>.inverse_stft_window_fn_inner'
+  ):
+    nonlocals = inspect.getclosurevars(fn).nonlocals
+    return mlx_signal.inverse_stft_window_fn(
+        int(nonlocals['frame_step']),
+        _map_window_fn(nonlocals['forward_window_fn']),
+    )
+  raise ValueError(
+      f'Unsupported JAX window_fn {fn!r}: expected hann_window,'
+      ' hamming_window, or inverse_stft_window_fn.'
+  )
+
+
+def _register_dsp() -> None:
+  """Registers config and parameterless converters for ported DSP layers."""
+  entries = (
+      (jax_dsp.Delay.Config, mlx_dsp.Delay.Config),
+      (jax_dsp.FFT.Config, mlx_dsp.FFT.Config),
+      (jax_dsp.Frame.Config, mlx_dsp.Frame.Config),
+      (jax_dsp.IFFT.Config, mlx_dsp.IFFT.Config),
+      (jax_dsp.IRFFT.Config, mlx_dsp.IRFFT.Config),
+      (jax_dsp.InverseSTFT.Config, mlx_dsp.InverseSTFT.Config),
+      (
+          jax_dsp.LinearToMelSpectrogram.Config,
+          mlx_dsp.LinearToMelSpectrogram.Config,
+      ),
+      (jax_dsp.Lookahead.Config, mlx_dsp.Lookahead.Config),
+      (jax_dsp.OverlapAdd.Config, mlx_dsp.OverlapAdd.Config),
+      (jax_dsp.RFFT.Config, mlx_dsp.RFFT.Config),
+      (jax_dsp.STFT.Config, mlx_dsp.STFT.Config),
+      (jax_dsp.Window.Config, mlx_dsp.Window.Config),
+  )
+  for jax_cls, mlx_cls in entries:
+    register_config_converter(jax_cls, _dataclass_converter(mlx_cls))
+    register_converter(jax_cls, {})
+    register_converter(mlx_cls, {})
+
+
+_register_dsp()

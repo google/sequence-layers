@@ -22,6 +22,7 @@ import jax.numpy as jnp
 import numpy as np
 from sequence_layers.jax import dsp
 from sequence_layers.jax import test_utils
+from sequence_layers.specs._src import dsp_fft_behaviors as spec
 
 
 def _pad_or_truncate_for_fft(values, padding, axis, required_input_length):
@@ -47,147 +48,16 @@ def _pad_or_truncate_for_fft(values, padding, axis, required_input_length):
   return jax.lax.slice_in_dim(values, left, required_input_length, axis=axis)
 
 
-class FFTTest(test_utils.SequenceLayerTest, parameterized.TestCase):
-
-  @parameterized.parameters(
-      itertools.product(
-          (((2, 3, 32), -1), ((2, 3, 5, 32), -1), ((2, 3, 5, 32), -2)),
-          (31, 32, 33),
-          ('center', 'right'),
-      )
-  )
-  def test_fft(self, shape_axis, fft_length, padding):
-    shape, axis = shape_axis
-    key = jax.random.PRNGKey(1234)
-    x = test_utils.random_sequence(*shape, dtype=jnp.complex64, low_length=1)
-    l = dsp.FFT.Config(
-        fft_length, axis=axis, padding=padding, name='fft'
-    ).make()
-    l = self.init_and_bind_layer(key, l, x)
-    self.assertEqual(l.block_size, 1)
-    self.assertEqual(l.output_ratio, 1)
-    self.assertEqual(l.name, 'fft')
-    channel_shape = list(shape[2:])
-    channel_shape[axis] = fft_length
-    self.assertEqual(l.get_output_shape_for_sequence(x), tuple(channel_shape))
-    y = self.verify_contract(l, x, training=False)
-    self.assertEmpty(l.variables)
-
-    # Check that the result is the same as manually padding/truncating followed
-    # by the FFT.
-    def apply_fft(values):
-      values = _pad_or_truncate_for_fft(values, padding, axis, fft_length)
-      return np.fft.fft(values, n=fft_length, axis=axis)
-
-    y_expected = x.apply_values(apply_fft).mask_invalid()
-    self.assertSequencesClose(y, y_expected, atol=1e-5, rtol=1e-5)
-    self.assertEqual(y.shape[axis], fft_length)
+class FFTTest(test_utils.SequenceLayerTest, spec.FFTTest):
+  pass
 
 
-class IFFTTest(test_utils.SequenceLayerTest, parameterized.TestCase):
-
-  @parameterized.parameters(
-      itertools.product(
-          (((2, 3, 32), -1), ((2, 3, 5, 32), -1), ((2, 3, 5, 32), -2)),
-          (31, 32, 33, None),
-          ('center', 'right'),
-      )
-  )
-  def test_ifft(self, shape_axis, frame_length, padding):
-    shape, axis = shape_axis
-    key = jax.random.PRNGKey(1234)
-
-    # The length of the input sequence.
-    fft_length = shape[axis]
-
-    x = test_utils.random_sequence(*shape, dtype=jnp.complex64)
-    l = dsp.IFFT.Config(
-        fft_length,
-        frame_length=frame_length,
-        axis=axis,
-        padding=padding,
-        name='ifft',
-    ).make()
-
-    # If frame_length is not provided, it should be infered from the input
-    # length by IFFT to be the same as fft_length.
-    if frame_length is None:
-      frame_length = fft_length
-
-    l = self.init_and_bind_layer(key, l, x)
-    self.assertEqual(l.block_size, 1)
-    self.assertEqual(l.output_ratio, 1)
-    self.assertEqual(l.name, 'ifft')
-    channel_shape = list(shape[2:])
-    channel_shape[axis] = frame_length
-    self.assertEqual(l.get_output_shape_for_sequence(x), tuple(channel_shape))
-    y = self.verify_contract(l, x, training=False)
-    self.assertEmpty(l.variables)
-
-    # Check that the result is the same as manually padding/truncating followed
-    # by the IFFT.
-    def apply_fft(values):
-      values = np.fft.ifft(values, n=fft_length, axis=axis)
-      return _pad_or_truncate_for_fft(values, padding, axis, frame_length)
-
-    y_expected = x.apply_values(apply_fft).mask_invalid()
-    self.assertSequencesClose(y, y_expected, atol=1e-5, rtol=1e-5)
-    self.assertEqual(y.shape[axis], frame_length)
+class IFFTTest(test_utils.SequenceLayerTest, spec.IFFTTest):
+  pass
 
 
-class RFFTTest(test_utils.SequenceLayerTest, parameterized.TestCase):
-
-  def run_rfft_test(self, shape_axis, fft_length, padding, dtype):
-    shape, axis = shape_axis
-    key = jax.random.PRNGKey(1234)
-    x = test_utils.random_sequence(*shape, dtype=dtype)
-    l = dsp.RFFT.Config(
-        fft_length, axis=axis, padding=padding, name='rfft'
-    ).make()
-    l = self.init_and_bind_layer(key, l, x)
-
-    self.assertEqual(l.block_size, 1)
-    self.assertEqual(l.output_ratio, 1)
-    self.assertEqual(l.name, 'rfft')
-
-    channel_shape = list(shape[2:])
-    channel_shape[axis] = fft_length // 2 + 1
-    self.assertEqual(l.get_output_shape_for_sequence(x), tuple(channel_shape))
-    y = self.verify_contract(l, x, training=False)
-    self.assertEmpty(l.variables)
-
-    # Check that the result is the same as manually padding/truncating followed
-    # by the RFFT.
-    def apply_fft(values):
-      values = _pad_or_truncate_for_fft(values, padding, axis, fft_length)
-      return np.fft.rfft(values, n=fft_length, axis=axis)
-
-    y_expected = x.apply_values(apply_fft).mask_invalid()
-    self.assertSequencesClose(y, y_expected, atol=1e-5, rtol=1e-5)
-    self.assertEqual(y.shape[axis], fft_length // 2 + 1)
-
-  @parameterized.parameters(
-      itertools.product(
-          (((2, 3, 32), -1), ((2, 3, 5, 32), -1), ((2, 3, 5, 32), -2)),
-          (31, 32, 33),
-          ('center', 'right'),
-      )
-  )
-  def test_rfft(self, shape_axis, fft_length, padding):
-    self.run_rfft_test(
-        shape_axis=shape_axis,
-        fft_length=fft_length,
-        padding=padding,
-        dtype=jnp.float32,
-    )
-
-  def test_rfft_bfloat16(self):
-    self.run_rfft_test(
-        shape_axis=((2, 3, 32), -1),
-        fft_length=31,
-        padding='center',
-        dtype=jnp.bfloat16,
-    )
+class RFFTTest(test_utils.SequenceLayerTest, spec.RFFTTest):
+  pass
 
 
 class DFTTest(test_utils.SequenceLayerTest, parameterized.TestCase):
@@ -408,124 +278,12 @@ class RDFTTest(test_utils.SequenceLayerTest, parameterized.TestCase):
       l.get_output_dtype(jnp.complex64)
 
 
-class IRFFTTest(test_utils.SequenceLayerTest, parameterized.TestCase):
-
-  @parameterized.parameters(
-      itertools.product(
-          (((2, 3, 17), -1), ((2, 3, 5, 17), -1), ((2, 3, 5, 17), -2)),
-          (31, 32, 33, None),
-          (32, None),
-          ('center', 'right'),
-      )
-  )
-  def test_irfft(self, shape_axis, frame_length, fft_length, padding):
-    shape, axis = shape_axis
-    key = jax.random.PRNGKey(1234)
-
-    x = test_utils.random_sequence(*shape, dtype=jnp.complex64)
-    l = dsp.IRFFT.Config(
-        fft_length,
-        frame_length=frame_length,
-        axis=axis,
-        padding=padding,
-        name='irfft',
-    ).make()
-    l = self.init_and_bind_layer(key, l, x)
-
-    # If frame_length or fft_length are not provided, they are infered from the
-    # input shape.
-    if fft_length is None:
-      fft_length = 2 * (shape[axis] - 1)
-
-    if frame_length is None:
-      frame_length = fft_length
-
-    self.assertEqual(l.block_size, 1)
-    self.assertEqual(l.output_ratio, 1)
-    self.assertEqual(l.name, 'irfft')
-    channel_shape = list(shape[2:])
-    channel_shape[axis] = frame_length
-    self.assertEqual(l.get_output_shape_for_sequence(x), tuple(channel_shape))
-    y = self.verify_contract(l, x, training=False)
-    self.assertEmpty(l.variables)
-
-    # Check that the result is the same as manually padding/truncating followed
-    # by the IRFFT.
-    def apply_fft(values):
-      values = np.fft.irfft(values, n=fft_length, axis=axis)
-      return _pad_or_truncate_for_fft(values, padding, axis, frame_length)
-
-    y_expected = x.apply_values(apply_fft).mask_invalid()
-    self.assertSequencesClose(y, y_expected, atol=1e-5, rtol=1e-5)
-    self.assertEqual(y.shape[axis], frame_length)
+class IRFFTTest(test_utils.SequenceLayerTest, spec.IRFFTTest):
+  pass
 
 
-class FFTInverseTTest(test_utils.SequenceLayerTest, parameterized.TestCase):
-  """Tests that the FFT/IFFT and RFFT/IRFFT are inverses of each other."""
-
-  @parameterized.parameters(
-      itertools.product(
-          (((2, 3, 31), -1), ((2, 3, 5, 32), -1), ((2, 3, 5, 33), -2)),
-          (31, 32, 33),
-          (
-              (dsp.RFFT.Config, dsp.IRFFT.Config, jnp.float32),
-              (dsp.FFT.Config, dsp.IFFT.Config, jnp.complex64),
-          ),
-          ('center', 'right'),
-      )
-  )
-  def test_fft_inverse(self, shape_axis, fft_length, fft_config_dtype, padding):
-    shape, axis = shape_axis
-
-    forward_config_fn, backward_config_fn, dtype = fft_config_dtype
-
-    x = test_utils.random_sequence(*shape, dtype=dtype)
-
-    # The input length is necessary for the backward transfrom.
-    frame_length = x.shape[axis]
-
-    forward = (
-        forward_config_fn(
-            fft_length,
-            axis=axis,
-            padding=padding,
-            name='forward',
-        )
-        .make()
-        .bind({})
-    )
-    backward = (
-        backward_config_fn(
-            fft_length,
-            frame_length=frame_length,
-            axis=axis,
-            padding=padding,
-            name='backward',
-        )
-        .make()
-        .bind({})
-    )
-
-    # Shortcuts.
-    forward_fn = lambda x: forward(x, training=False)
-    backward_fn = lambda x: backward(x, training=False)
-
-    # Depending on the padding parameters, there may be no inverse.
-    # In that case the backward transform should be the pseudo-inverse.
-    # For a general test, we test the pseudo-inverse properties. Let A and B
-    # be the forward and backward transforms. They should satisfy:
-    # 1) A B A = A
-    # 2) B A B = B
-
-    y_a = forward_fn(x)
-    y_ba = backward_fn(y_a)
-    y_aba = forward_fn(y_ba)
-    y_baba = backward_fn(y_aba)
-
-    # 1) A B A = A applied to x.
-    self.assertSequencesClose(y_a, y_aba, atol=1e-5, rtol=1e-3)
-    # 2) B A B = B applied to A x.
-    self.assertSequencesClose(y_ba, y_baba, atol=1e-5, rtol=1e-3)
+class FFTInverseTTest(test_utils.SequenceLayerTest, spec.FFTInverseTTest):
+  pass
 
 
 if __name__ == '__main__':

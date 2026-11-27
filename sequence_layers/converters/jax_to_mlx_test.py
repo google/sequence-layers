@@ -18,6 +18,7 @@ from collections.abc import Mapping
 import dataclasses
 import functools
 import math
+import re
 from typing import Any, cast, override
 
 from absl.testing import absltest
@@ -35,17 +36,21 @@ from sequence_layers.jax import combinators as jax_combinators
 from sequence_layers.jax import conditioning as jax_conditioning
 from sequence_layers.jax import convolution as jax_convolution
 from sequence_layers.jax import dense as jax_dense
+from sequence_layers.jax import dsp as jax_dsp
 from sequence_layers.jax import normalization as jax_normalization
 from sequence_layers.jax import position as jax_position
+from sequence_layers.jax import signal as jax_signal
 from sequence_layers.jax import simple as jax_simple
 from sequence_layers.jax import utils as jax_utils
 from sequence_layers.jax._src import types as jax_types
 from sequence_layers.mlx import initializers as mlx_initializers
+from sequence_layers.mlx import signal as mlx_signal
 from sequence_layers.mlx import test_utils as mlx_test_utils
 from sequence_layers.mlx._src import combinators as mlx_combinators
 from sequence_layers.mlx._src import conditioning as mlx_conditioning
 from sequence_layers.mlx._src import convolution as mlx_convolution
 from sequence_layers.mlx._src import dense as mlx_dense
+from sequence_layers.mlx._src import dsp as mlx_dsp
 from sequence_layers.mlx._src import normalization as mlx_normalization
 from sequence_layers.mlx._src import position as mlx_position
 from sequence_layers.mlx._src import simple as mlx_simple
@@ -796,6 +801,159 @@ _COMBINATORS_CONVERSION_CASES = {
     ),
 }
 
+_DSP_CONVERSION_CASES = {
+    'Delay': (
+        jax_dsp.Delay.Config(length=3, delay_layer_output=False, name='del'),
+        mlx_dsp.Delay.Config(length=3, delay_layer_output=False, name='del'),
+    ),
+    'FFT': (
+        jax_dsp.FFT.Config(
+            fft_length=16, axis=-1, padding='center', name='fft'
+        ),
+        mlx_dsp.FFT.Config(
+            fft_length=16, axis=-1, padding='center', name='fft'
+        ),
+    ),
+    'Frame': (
+        jax_dsp.Frame.Config(
+            frame_length=8,
+            frame_step=4,
+            padding=(4, 3),
+            explicit_padding_is_same_like=True,
+            name='fr',
+        ),
+        mlx_dsp.Frame.Config(
+            frame_length=8,
+            frame_step=4,
+            padding=(4, 3),
+            explicit_padding_is_same_like=True,
+            name='fr',
+        ),
+    ),
+    'IFFT': (
+        jax_dsp.IFFT.Config(
+            fft_length=16,
+            frame_length=12,
+            axis=-1,
+            padding='right',
+            name='ifft',
+        ),
+        mlx_dsp.IFFT.Config(
+            fft_length=16,
+            frame_length=12,
+            axis=-1,
+            padding='right',
+            name='ifft',
+        ),
+    ),
+    'IRFFT': (
+        jax_dsp.IRFFT.Config(
+            fft_length=16,
+            frame_length=12,
+            axis=-1,
+            padding='center',
+            name='irfft',
+        ),
+        mlx_dsp.IRFFT.Config(
+            fft_length=16,
+            frame_length=12,
+            axis=-1,
+            padding='center',
+            name='irfft',
+        ),
+    ),
+    'InverseSTFT': (
+        jax_dsp.InverseSTFT.Config(
+            frame_length=8,
+            frame_step=4,
+            fft_length=8,
+            window_fn=jax_signal.hamming_window,
+            time_padding='causal',
+            fft_padding='right',
+            name='istft',
+        ),
+        mlx_dsp.InverseSTFT.Config(
+            frame_length=8,
+            frame_step=4,
+            fft_length=8,
+            window_fn=mlx_signal.hamming_window,
+            time_padding='causal',
+            fft_padding='right',
+            name='istft',
+        ),
+    ),
+    'LinearToMelSpectrogram': (
+        jax_dsp.LinearToMelSpectrogram.Config(
+            num_mel_bins=16,
+            sample_rate=16000.0,
+            lower_edge_hertz=80.0,
+            upper_edge_hertz=7600.0,
+            name='mel',
+        ),
+        mlx_dsp.LinearToMelSpectrogram.Config(
+            num_mel_bins=16,
+            sample_rate=16000.0,
+            lower_edge_hertz=80.0,
+            upper_edge_hertz=7600.0,
+            name='mel',
+        ),
+    ),
+    'Lookahead': (
+        jax_dsp.Lookahead.Config(
+            length=2, preserve_length_in_layer=True, name='look'
+        ),
+        mlx_dsp.Lookahead.Config(
+            length=2, preserve_length_in_layer=True, name='look'
+        ),
+    ),
+    'OverlapAdd': (
+        jax_dsp.OverlapAdd.Config(
+            frame_length=8, frame_step=4, padding='causal', name='ola'
+        ),
+        mlx_dsp.OverlapAdd.Config(
+            frame_length=8, frame_step=4, padding='causal', name='ola'
+        ),
+    ),
+    'RFFT': (
+        jax_dsp.RFFT.Config(
+            fft_length=16, axis=-1, padding='right', name='rfft'
+        ),
+        mlx_dsp.RFFT.Config(
+            fft_length=16, axis=-1, padding='right', name='rfft'
+        ),
+    ),
+    'STFT': (
+        jax_dsp.STFT.Config(
+            frame_length=960,
+            frame_step=480,
+            fft_length=960,
+            window_fn=jax_signal.hann_window,
+            time_padding='reverse_causal',
+            fft_padding='right',
+            output_magnitude=True,
+            name='stft',
+        ),
+        mlx_dsp.STFT.Config(
+            frame_length=960,
+            frame_step=480,
+            fft_length=960,
+            window_fn=mlx_signal.hann_window,
+            time_padding='reverse_causal',
+            fft_padding='right',
+            output_magnitude=True,
+            name='stft',
+        ),
+    ),
+    'Window': (
+        jax_dsp.Window.Config(
+            axis=-1, window_fn=jax_signal.hamming_window, name='win'
+        ),
+        mlx_dsp.Window.Config(
+            axis=-1, window_fn=mlx_signal.hamming_window, name='win'
+        ),
+    ),
+}
+
 _CONVERSION_CASES = (
     _SIMPLE_CONVERSION_CASES
     | _CONV_CONVERSION_CASES
@@ -804,6 +962,7 @@ _CONVERSION_CASES = (
     | _POSITION_CONVERSION_CASES
     | _CONDITIONING_CONVERSION_CASES
     | _COMBINATORS_CONVERSION_CASES
+    | _DSP_CONVERSION_CASES
 )
 
 
@@ -833,6 +992,80 @@ class ConvertConfigTest(parameterized.TestCase):
         if hasattr(getattr(mlx_combinators, name), 'Config')
     ]
     self.assertSameElements(_COMBINATORS_CONVERSION_CASES, configurable)
+
+  def test_cases_cover_every_dsp_layer(self):
+    self.assertSameElements(_DSP_CONVERSION_CASES, mlx_dsp.__all__)
+
+  def test_dsp_inverse_stft_window_fn_conversion(self):
+    jax_config = jax_dsp.InverseSTFT.Config(
+        frame_length=960,
+        frame_step=480,
+        fft_length=960,
+        window_fn=jax_signal.inverse_stft_window_fn(
+            480, jax_signal.hann_window
+        ),
+        time_padding='causal',
+    )
+    mlx_config = jax_to_mlx.convert_config(jax_config)
+    self.assertIsInstance(mlx_config, mlx_dsp.InverseSTFT.Config)
+    assert mlx_config.window_fn is not None
+    np.testing.assert_allclose(
+        mlx_config.window_fn(960, dtype=mx.float32),
+        mlx_signal.inverse_stft_window_fn(480, mlx_signal.hann_window)(
+            960, dtype=mx.float32
+        ),
+        atol=1e-6,
+    )
+
+  def test_dsp_partial_window_fn_conversion(self):
+    cases = (
+        (
+            'hann_periodic',
+            functools.partial(jax_signal.hann_window, periodic=False),
+            mlx_signal.hann_window,
+            {'periodic': False},
+            1e-6,
+        ),
+        (
+            'hamming_jnp_dtype',
+            functools.partial(
+                jax_signal.hamming_window, periodic=False, dtype=jnp.float16
+            ),
+            mlx_signal.hamming_window,
+            {'periodic': False, 'dtype': mx.float16},
+            1e-3,
+        ),
+        (
+            'hann_str_dtype',
+            functools.partial(jax_signal.hann_window, dtype='float16'),
+            mlx_signal.hann_window,
+            {'dtype': mx.float16},
+            1e-3,
+        ),
+    )
+    for name, jax_fn, expected_fn, expected_kw, atol in cases:
+      with self.subTest(name):
+        mlx_cfg = jax_to_mlx.convert_config(
+            jax_dsp.Window.Config(axis=-1, window_fn=jax_fn)
+        )
+        self.assertIsInstance(mlx_cfg.window_fn, functools.partial)
+        self.assertIs(mlx_cfg.window_fn.func, expected_fn)
+        self.assertEqual(mlx_cfg.window_fn.keywords, expected_kw)
+        np.testing.assert_allclose(mlx_cfg.window_fn(16), jax_fn(16), atol=atol)
+
+  def test_dsp_unsupported_window_fn_raises(self):
+    for name, bad_fn in (
+        ('get_window_fn', jax_signal.get_window_fn('hann')),
+        (
+            'partial_get_window_fn',
+            functools.partial(jax_signal.get_window_fn('hann'), periodic=False),
+        ),
+    ):
+      with self.subTest(name):
+        with self.assertRaisesRegex(ValueError, 'Unsupported JAX window_fn'):
+          jax_to_mlx.convert_config(
+              jax_dsp.Window.Config(axis=-1, window_fn=bad_fn)
+          )
 
   @parameterized.named_parameters(
       (name, jax_config, expected)
@@ -1056,18 +1289,31 @@ class ConvertConfigTest(parameterized.TestCase):
     self.assertIs(jax_to_mlx.convert_config(FakeJaxConfig()), expected)
 
   @parameterized.named_parameters(
-      ('gelu', jax_simple.Gelu.Config(in_at_least_fp32=True), 'Gelu'),
-      ('softmax', jax_simple.Softmax.Config(in_at_least_fp32=True), 'Softmax'),
+      (
+          'gelu',
+          jax_simple.Gelu.Config(in_at_least_fp32=True),
+          'Gelu.Config.in_at_least_fp32',
+      ),
+      (
+          'softmax',
+          jax_simple.Softmax.Config(in_at_least_fp32=True),
+          'Softmax.Config.in_at_least_fp32',
+      ),
       (
           'gated_linear_unit',
           jax_simple.GatedLinearUnit.Config(in_at_least_fp32=True),
-          'GatedLinearUnit',
+          'GatedLinearUnit.Config.in_at_least_fp32',
+      ),
+      (
+          'stft_use_dft_matrix',
+          jax_dsp.STFT.Config(
+              frame_length=8, frame_step=4, fft_length=8, use_dft_matrix=True
+          ),
+          'STFT.Config.use_dft_matrix',
       ),
   )
-  def test_non_default_jax_only_field_raises(self, jax_config, layer_name):
-    with self.assertRaisesRegex(
-        ValueError, rf'{layer_name}\.Config\.in_at_least_fp32=True'
-    ):
+  def test_non_default_jax_only_field_raises(self, jax_config, field):
+    with self.assertRaisesRegex(ValueError, rf'{re.escape(field)}=True'):
       jax_to_mlx.convert_config(jax_config)
 
   def test_default_jax_only_field_converts(self):
@@ -4509,6 +4755,184 @@ class CrossBackendEquivalenceTest(parameterized.TestCase):
         {'child_layer': stacked_dense},
         repeat,
     )
+
+  @parameterized.named_parameters(
+      (
+          'stft_960_480_reverse_causal',
+          jax_dsp.STFT.Config(
+              frame_length=960,
+              frame_step=480,
+              fft_length=960,
+              window_fn=jax_signal.hann_window,
+              time_padding='reverse_causal',
+              fft_padding='right',
+              output_magnitude=False,
+          ),
+          (2, 1920),
+          False,
+      ),
+      (
+          'inverse_stft_960_480_causal_inv_hann',
+          jax_dsp.InverseSTFT.Config(
+              frame_length=960,
+              frame_step=480,
+              fft_length=960,
+              window_fn=jax_signal.inverse_stft_window_fn(
+                  480, jax_signal.hann_window
+              ),
+              time_padding='causal',
+              fft_padding='right',
+          ),
+          (2, 5, 481),
+          True,
+      ),
+      (
+          'window_hamming',
+          jax_dsp.Window.Config(axis=-1, window_fn=jax_signal.hamming_window),
+          (2, 6, 8),
+          False,
+      ),
+      (
+          'window_partial_hamming_symmetric',
+          jax_dsp.Window.Config(
+              axis=-1,
+              window_fn=functools.partial(
+                  jax_signal.hamming_window, periodic=False
+              ),
+          ),
+          (2, 6, 8),
+          False,
+      ),
+      (
+          'stft_partial_hann_symmetric_fp16_window',
+          jax_dsp.STFT.Config(
+              frame_length=16,
+              frame_step=8,
+              fft_length=16,
+              window_fn=functools.partial(
+                  jax_signal.hann_window, periodic=False, dtype=jnp.float16
+              ),
+              time_padding='causal',
+              output_magnitude=False,
+          ),
+          (2, 32),
+          False,
+      ),
+      (
+          'frame_explicit_same_like',
+          jax_dsp.Frame.Config(
+              frame_length=8,
+              frame_step=4,
+              padding=(4, 3),
+              explicit_padding_is_same_like=True,
+          ),
+          (2, 16, 3),
+          False,
+      ),
+      (
+          'fft_center',
+          jax_dsp.FFT.Config(fft_length=16, axis=-1, padding='center'),
+          (2, 4, 12),
+          True,
+      ),
+      (
+          'stft_inverse_stft_roundtrip',
+          jax_combinators.Serial.Config([
+              jax_dsp.STFT.Config(
+                  frame_length=8,
+                  frame_step=4,
+                  fft_length=8,
+                  time_padding='semicausal',
+                  output_magnitude=False,
+              ),
+              jax_dsp.InverseSTFT.Config(
+                  frame_length=8,
+                  frame_step=4,
+                  fft_length=8,
+                  time_padding='causal',
+              ),
+          ]),
+          (2, 16),
+          False,
+      ),
+      (
+          'mel_spectrogram_and_window_pipeline',
+          jax_combinators.Serial.Config([
+              jax_dsp.STFT.Config(
+                  frame_length=16,
+                  frame_step=8,
+                  fft_length=16,
+                  window_fn=jax_signal.hamming_window,
+                  time_padding='causal',
+                  output_magnitude=True,
+              ),
+              jax_dsp.LinearToMelSpectrogram.Config(
+                  num_mel_bins=6,
+                  sample_rate=16000.0,
+                  lower_edge_hertz=80.0,
+                  upper_edge_hertz=7600.0,
+              ),
+          ]),
+          (2, 32),
+          False,
+      ),
+  )
+  def test_dsp_layer_equivalence(self, jax_config, x_shape, is_complex):
+    rng = np.random.default_rng(42)
+    if is_complex:
+      values = (
+          rng.standard_normal(x_shape) + 1j * rng.standard_normal(x_shape)
+      ).astype(np.complex64)
+    else:
+      values = rng.standard_normal(x_shape).astype(np.float32)
+    mask = np.ones(x_shape[:2], dtype=bool)
+    mask[1, -1] = False
+
+    jax_x = _jax_sequence(values, mask)
+    mlx_x = mlx_types.Sequence(mx.array(values), mx.array(mask))
+
+    jax_layer = jax_config.make()
+    variables = jax_layer.init(jax.random.PRNGKey(0), jax_x, training=False)
+    jax_bound = jax_layer.bind(variables)
+    jax_y = jax_bound.layer(jax_x, training=False).mask_invalid()
+
+    mlx_layer = jax_to_mlx.convert_config(jax_config).make()
+    jax_to_mlx.load_linen_params(
+        mlx_layer, variables.get('params', {}), jax_config
+    )
+    self.assertEqual(mlx_layer.input_latency, jax_bound.input_latency)
+    self.assertEqual(mlx_layer.output_latency, jax_bound.output_latency)
+    self.assertEqual(mlx_layer.block_size, jax_bound.block_size)
+    self.assertEqual(mlx_layer.output_ratio, jax_bound.output_ratio)
+
+    mlx_y = mlx_layer.layer(mlx_x, training=False).mask_invalid()
+    np.testing.assert_array_equal(np.array(mlx_y.mask), np.asarray(jax_y.mask))
+    np.testing.assert_allclose(
+        np.array(mlx_y.values), np.asarray(jax_y.values), rtol=1e-4, atol=1e-4
+    )
+    if mlx_layer.supports_step:
+      x_step = mlx_x
+      if mlx_layer.input_latency:
+        x_step = x_step.pad_time(0, mlx_layer.input_latency, valid=False)
+      rem = x_step.shape[1] % mlx_layer.block_size
+      if rem:
+        x_step = x_step.pad_time(0, mlx_layer.block_size - rem, valid=False)
+      mlx_y_step, _ = mlx_test_utils._step_by_step(  # pylint: disable=protected-access
+          mlx_layer, x_step, block_size=mlx_layer.block_size
+      )
+      out_lat = mlx_layer.output_latency
+      mlx_y_step = mlx_y_step[
+          :, out_lat : out_lat + jax_y.shape[1]
+      ].mask_invalid()
+      np.testing.assert_array_equal(
+          np.array(mlx_y_step.mask), np.asarray(jax_y.mask)
+      )
+      np.testing.assert_allclose(
+          np.array(mlx_y_step.values),
+          np.asarray(jax_y.values),
+          rtol=1e-4,
+          atol=1e-4,
+      )
 
 
 class LambdaParityTest(parameterized.TestCase):
