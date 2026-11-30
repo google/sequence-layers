@@ -131,6 +131,94 @@ class ConditioningTest(test_utils.SequenceLayerTest, spec.ConditioningTest):
         types.ChannelSpec((4,), jnp.bfloat16),
     )
 
+  @parameterized.product(
+      masked_conditioning=(False, True),
+      proj_comb=(
+          (IDENTITY, ADD),
+          (LINEAR, ADD),
+          (LINEAR_AFFINE, AFFINE),
+      ),
+  )
+  def test_batch_broadcast_sequence_non_streaming(
+      self, masked_conditioning, proj_comb
+  ):
+    projection, combination = proj_comb
+    key = jax.random.PRNGKey(1234)
+    x = test_utils.random_sequence(2, 6, 4, low_length=3)
+    c = test_utils.random_sequence(1, 6, 4, low_length=4)
+    if masked_conditioning:
+      c = c.mask_invalid()
+    constants = {'test': c}
+    l = conditioning.Conditioning.Config(
+        'test',
+        projection,
+        combination,
+        streaming=False,
+        name='conditioning',
+    ).make()
+    l = self.init_and_bind_layer(key, l, x, constants=constants)
+    y = self.verify_contract(
+        l,
+        x,
+        training=False,
+        pad_constants=True,
+        constants=constants,
+        test_batching=False,
+    )
+    y_dyn, _, _ = test_utils.utils.step_by_step_dynamic(
+        l, x, training=False, constants=constants
+    )
+    self.assertSequencesClose(y, y_dyn.mask_invalid())
+
+    if projection == IDENTITY and combination == ADD:
+      s = utils.PositionCounterState(
+          position=jnp.array([1, 3], dtype=jnp.int32)
+      )
+      y_het, s_next = l.step(x[:, :2], s, training=False, constants=constants)
+      self.assertAllEqual(s_next.position, jnp.array([3, 5], dtype=jnp.int32))
+      expected_vals = jnp.stack(
+          [
+              x.values[0, :2] + c.values[0, 1:3],
+              x.values[1, :2] + c.values[0, 3:5],
+          ],
+          axis=0,
+      )
+      expected_mask = jnp.stack(
+          [
+              jnp.logical_and(x.mask[0, :2], c.mask[0, 1:3]),
+              jnp.logical_and(x.mask[1, :2], c.mask[0, 3:5]),
+          ],
+          axis=0,
+      )
+      self.assertSequencesClose(
+          y_het.mask_invalid(),
+          types.Sequence(expected_vals, expected_mask).mask_invalid(),
+      )
+
+  @parameterized.parameters(
+      ((2, 4, 3), (3, 4, 3)),
+      ((1, 4, 3), (2, 4, 3)),
+  )
+  def test_incompatible_sequence_batch_size_raises(self, x_shape, c_shape):
+    key = jax.random.PRNGKey(1234)
+    x = test_utils.random_sequence(*x_shape)
+    c_valid = test_utils.random_sequence(1, x_shape[1], c_shape[2])
+    c_bad = test_utils.random_sequence(*c_shape)
+    l = conditioning.Conditioning.Config(
+        'test', IDENTITY, ADD, streaming=False, name='conditioning'
+    ).make()
+    l = self.init_and_bind_layer(key, l, x, constants={'test': c_valid})
+    with self.assertRaises(ValueError):
+      l.layer(x, training=False, constants={'test': c_bad})
+    state = l.get_initial_state(
+        x_shape[0],
+        x.channel_spec,
+        training=False,
+        constants={'test': c_bad},
+    )
+    with self.assertRaises(ValueError):
+      l.step(x[:, :1], state, training=False, constants={'test': c_bad})
+
 
 class NoiseConditioningTest(test_utils.SequenceLayerTest):
 

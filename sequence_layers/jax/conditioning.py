@@ -580,16 +580,26 @@ class Conditioning(
   ) -> tuple[types.Sequence, types.State]:
     conditioning = _get_conditioning(self, self._conditioning_name, constants)
     conditioning_batch_shape = conditioning.shape[:1]
+    utils.assert_is_compatible_with(x.shape[:1], conditioning_batch_shape)
     if not isinstance(conditioning, types.Sequence):
       conditioning = _tensor_to_fake_sequence(conditioning)
     elif not self.config.streaming:
+      if conditioning.shape[0] != x.shape[0]:
+        batch_size = x.shape[0]
+        conditioning = type(conditioning)(
+            jnp.broadcast_to(
+                conditioning.values, (batch_size,) + conditioning.shape[1:]
+            ),
+            jnp.broadcast_to(
+                conditioning.mask, (batch_size, conditioning.shape[1])
+            ),
+        )
       # If not streaming, time slice the conditioning.
       step_size = x.shape[1]
       conditioning = utils.batched_time_slice(
           conditioning, state.position, step_size
       )
       _, state = state.advance_steps(step_size)
-    utils.assert_is_compatible_with(x.shape[:1], conditioning_batch_shape)
     conditioned_x = self._project_and_combine(x, conditioning, training)
     return conditioned_x, state
 
