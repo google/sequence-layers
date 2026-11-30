@@ -247,17 +247,16 @@ class Frame(
     match self.config.padding:
       case (
           types.PaddingMode.CAUSAL_VALID.value
-          | types.PaddingMode.REVERSE_CAUSAL_VALID.value
           | types.PaddingMode.SEMICAUSAL_FULL.value
       ):
-        # For CAUSAL_VALID and REVERSE_CAUSAL_VALID, since the mask calculation
-        # is a windowed logical-AND, we have to prepend the mask with valid
-        # samples, otherwise the first output timesteps that touch this padding
-        # become invalid.
+        # For CAUSAL_VALID, since the mask calculation is a windowed
+        # logical-AND, we have to prepend the mask with valid samples, otherwise
+        # the first output timesteps that touch this padding become invalid.
         mask = jnp.ones((batch_size, buffer_width), dtype=types.MASK_DTYPE)
       case (
           types.PaddingMode.CAUSAL.value
           | types.PaddingMode.REVERSE_CAUSAL.value
+          | types.PaddingMode.REVERSE_CAUSAL_VALID.value
           | types.PaddingMode.SEMICAUSAL.value
       ):
         mask = jnp.zeros((batch_size, buffer_width), dtype=types.MASK_DTYPE)

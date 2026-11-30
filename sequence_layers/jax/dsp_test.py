@@ -13,7 +13,10 @@
 # limitations under the License.
 """DSP tests."""
 
+import jax.numpy as jnp
+from sequence_layers.jax import dsp
 from sequence_layers.jax import test_utils
+from sequence_layers.jax._src import types
 from sequence_layers.specs._src import dsp_behaviors as spec
 
 
@@ -22,7 +25,35 @@ class ModuleSpecTest(test_utils.SequenceLayerTest, spec.ModuleSpecTest):
 
 
 class FrameTest(test_utils.SequenceLayerTest, spec.FrameTest):
-  pass
+
+  def test_frame_reverse_causal_valid_initial_state_and_preroll_mask(self):
+    l = (
+        dsp.Frame.Config(
+            frame_length=3, frame_step=1, padding='reverse_causal_valid'
+        )
+        .make()
+        .bind({})
+    )
+    state = l.get_initial_state(
+        2, types.ShapeDType((1,), jnp.float32), training=False
+    )
+    self.assertFalse(bool(jnp.any(state.mask)))
+
+    x = types.Sequence(
+        jnp.ones((2, 4, 1), dtype=jnp.float32),
+        jnp.ones((2, 4), dtype=jnp.bool_),
+    )
+    y0, state = l.step(x[:, 0:1], state, training=False)
+    y1, state = l.step(x[:, 1:2], state, training=False)
+    y2, state = l.step(x[:, 2:3], state, training=False)
+    self.assertFalse(bool(jnp.any(y0.mask)))
+    self.assertFalse(bool(jnp.any(y1.mask)))
+    self.assertTrue(bool(jnp.all(y2.mask)))
+    self.verify_contract(
+        l,
+        test_utils.random_sequence(2, 9, 1, random_mask=True),
+        training=False,
+    )
 
 
 class OverlapAddTest(test_utils.SequenceLayerTest, spec.OverlapAddTest):
