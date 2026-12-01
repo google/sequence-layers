@@ -198,6 +198,37 @@ class InverseSTFTTest(test_utils.SequenceLayerTest, spec.InverseSTFTTest):
     y_tfs = types.Sequence(y_tfs.numpy(), y.mask).mask_invalid().values
     self.assertAllClose(y.values, y_tfs)
 
+  def test_inverse_stft_get_window_fn_receptive_field(self):
+    istft = (
+        dsp.InverseSTFT.Config(
+            fft_length=7,
+            frame_length=7,
+            frame_step=4,
+            window_fn=signal.get_window_fn('hann'),
+        )
+        .make()
+        .bind({})
+    )
+    istft_ref = (
+        dsp.InverseSTFT.Config(
+            fft_length=7,
+            frame_length=7,
+            frame_step=4,
+            window_fn=signal.hann_window,
+        )
+        .make()
+        .bind({})
+    )
+    self.assertEqual(
+        istft.receptive_field_per_step, istft_ref.receptive_field_per_step
+    )
+    self.assertEqual(
+        istft.receptive_field_per_step,
+        {0: (-1, -1), 1: (-1, 0), 2: (-1, 0), 3: (0, 0)},
+    )
+    x = test_utils.random_sequence(2, 8, 4, dtype=jnp.complex64, low_length=2)
+    self.verify_contract(istft, x, training=False, atol=1e-5, rtol=1e-5)
+
 
 class STFTPerfectReconstructionTest(
     test_utils.SequenceLayerTest, spec.STFTPerfectReconstructionTest

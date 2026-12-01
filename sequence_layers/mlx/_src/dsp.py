@@ -1546,7 +1546,7 @@ class InverseSTFT(
       pad_right = 0
 
     if self.config.window_fn is not None:
-      window = np.asarray(self.config.window_fn(frame_length, dtype=mx.int32))
+      window = np.asarray(self.config.window_fn(frame_length, dtype=mx.float32))
       if pad_amount > 0:
         window = np.array([
             v if pad_left <= idx < pad_left + fft_length else 0

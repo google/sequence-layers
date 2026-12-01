@@ -59,7 +59,27 @@ class STFTTest(test_utils.SequenceLayerTest, dsp_stft_spec.STFTTest):
 class InverseSTFTTest(
     test_utils.SequenceLayerTest, dsp_stft_spec.InverseSTFTTest
 ):
-  pass
+
+  def test_inverse_stft_float_window_fn_receptive_field(self):
+    # A window_fn that honors `dtype` with values in [0, 1) must not be
+    # truncated to all-zero int32 during receptive_field_per_step.
+    def fractional_hann(n: int, dtype=mx.float32) -> mx.array:
+      idx = mx.arange(n, dtype=mx.float32)
+      w = 0.5 - 0.5 * mx.cos(2.0 * 3.14159265 * idx / float(n))
+      return (0.9 * w).astype(dtype)
+
+    istft = sl.InverseSTFT.Config(
+        fft_length=7,
+        frame_length=7,
+        frame_step=4,
+        window_fn=fractional_hann,
+    ).make()
+    self.assertEqual(
+        istft.receptive_field_per_step,
+        {0: (-1, -1), 1: (-1, 0), 2: (-1, 0), 3: (0, 0)},
+    )
+    x = self.random_sequence(2, 8, 4, dtype=mx.complex64, low_length=2)
+    self.verify_contract(istft, x, training=False, atol=1e-5, rtol=1e-5)
 
 
 class STFTPerfectReconstructionTest(

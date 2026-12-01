@@ -1718,7 +1718,7 @@ class InverseSTFT(
       pad_right = 0
 
     if self.config.window_fn:
-      window = self.config.window_fn(frame_length, dtype=jnp.int32)
+      window = self.config.window_fn(frame_length, dtype=jnp.float32)
       if pad_amount > 0:
         window = np.array([
             v if pad_left <= i < pad_left + fft_length else 0
