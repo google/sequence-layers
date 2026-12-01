@@ -14,13 +14,16 @@
 """Conditioning layers."""
 
 import abc
+from collections.abc import Callable
 import dataclasses
 from typing import cast, override
 
 import flax.linen as nn
 import jax
+from jax.experimental import checkify
 import jax.numpy as jnp
 from sequence_layers.jax import dense
+from sequence_layers.jax import meta
 from sequence_layers.jax import simple
 from sequence_layers.jax import utils
 from sequence_layers.jax._src import types
@@ -30,8 +33,85 @@ __all__ = (
     # go/keep-sorted start
     'Conditioning',
     'NoiseConditioning',
+    'SequenceConditioning',
     # go/keep-sorted end
 )
+
+
+# Projection from [in_features] to [out_features].
+# Kernel matrix is [in_features, out_features].
+linear_conditioning_default_kernel_init = nn.linear.default_kernel_init
+
+# Projection from [in_features] to [2, out_features].
+# Kernel matrix is [in_features, 2, out_features].
+linear_affine_conditioning_default_kernel_init = nn.initializers.lecun_normal(
+    in_axis=-3, out_axis=-1, batch_axis=-2
+)
+
+
+def _get_conditioning_kernel_init(
+    kernel_init: nn.initializers.Initializer,
+    input_channel_shape: types.Shape,
+    output_proj_shape: types.Shape,
+    is_affine: bool = False,
+) -> nn.initializers.Initializer:
+  """Returns an initializer tailored to input and output shapes if default."""
+  if kernel_init in (
+      linear_conditioning_default_kernel_init,
+      linear_affine_conditioning_default_kernel_init,
+      nn.linear.default_kernel_init,
+  ):
+    num_in = len(input_channel_shape) if input_channel_shape else 1
+    num_out = len(output_proj_shape) if output_proj_shape else 1
+    in_axis = (
+        tuple(range(-num_out - num_in, -num_out))
+        if num_in > 1
+        else -num_out - 1
+    )
+    if is_affine:
+      batch_axis = -num_out
+      num_proj_out = num_out - 1
+      out_axis = (
+          tuple(range(-num_proj_out, 0))
+          if num_proj_out > 1
+          else (-1 if num_proj_out == 1 else ())
+      )
+    else:
+      batch_axis = ()
+      out_axis = tuple(range(-num_out, 0)) if num_out > 1 else -1
+    return nn.initializers.lecun_normal(
+        in_axis=in_axis, out_axis=out_axis, batch_axis=batch_axis
+    )
+  return kernel_init
+
+
+def _get_sequence_conditioning_kernel_init(
+    kernel_init: nn.initializers.Initializer | None,
+    input_c_channel_shape: types.Shape,
+    projection_channel_shape: types.Shape,
+    is_affine: bool = False,
+) -> nn.initializers.Initializer:
+  """Returns a sequence initializer tailored to shapes if None."""
+  if kernel_init is not None:
+    return kernel_init
+  num_in = len(input_c_channel_shape)
+  num_out = len(projection_channel_shape)
+  # Axis 0 is num_steps; for LINEAR_AFFINE, axis 1 + num_in is the stacked 2.
+  out_start = 1 + num_in + (1 if is_affine else 0)
+  batch_axis = (0, 1 + num_in) if is_affine else 0
+  in_axis = (
+      tuple(range(1, 1 + num_in)) if num_in > 1 else (1 if num_in == 1 else ())
+  )
+  out_axis = (
+      tuple(range(out_start, out_start + num_out))
+      if num_out > 1
+      else (out_start if num_out == 1 else ())
+  )
+  return nn.initializers.lecun_normal(
+      in_axis=in_axis,
+      out_axis=out_axis,
+      batch_axis=batch_axis,
+  )
 
 
 def _get_conditioning(
@@ -68,6 +148,15 @@ def _get_conditioning(
     )
 
   return cast(jax.Array | types.Sequence, conditioning)
+
+
+@checkify.checkify
+def _check_step_bounds(start_time, end_time, num_steps):
+  """Check that step indices are within range."""
+  checkify.check(start_time >= 0, 'Out of range step index (< 0).')
+  checkify.check(
+      end_time <= num_steps, 'Out of range step index (> num_steps).'
+  )
 
 
 class BaseConditioning(types.SequenceLayer, metaclass=abc.ABCMeta):
@@ -161,6 +250,11 @@ class BaseConditioning(types.SequenceLayer, metaclass=abc.ABCMeta):
   @property
   @abc.abstractmethod
   def _bias_sharding(self) -> types.Sharding | None:
+    pass
+
+  @property
+  @abc.abstractmethod
+  def _use_bias(self) -> bool:
     pass
 
   def _validate(self):
@@ -300,30 +394,45 @@ class BaseConditioning(types.SequenceLayer, metaclass=abc.ABCMeta):
       case self.Projection.IDENTITY:
         return conditioning
       case self.Projection.LINEAR:
+        kernel_init = _get_conditioning_kernel_init(
+            self._kernel_init,
+            conditioning.channel_shape,
+            projection_channel_shape,
+        )
         return (
             dense.DenseShaped.Config(
                 projection_channel_shape,
+                use_bias=self._use_bias,
                 param_dtype=self._param_dtype,
                 compute_dtype=self._compute_dtype,
-                kernel_init=self._kernel_init,
+                kernel_init=kernel_init,
                 kernel_sharding=self._kernel_sharding,
                 bias_init=self._bias_init,
                 bias_sharding=self._bias_sharding,
+                projectable=True,
                 name='dense',
             )
             .make()
             .layer(conditioning, training=training)
         )
       case self.Projection.LINEAR_AFFINE:
+        kernel_init = _get_conditioning_kernel_init(
+            self._kernel_init,
+            conditioning.channel_shape,
+            (2,) + projection_channel_shape,
+            is_affine=True,
+        )
         return (
             dense.DenseShaped.Config(
                 (2,) + projection_channel_shape,
+                use_bias=self._use_bias,
                 param_dtype=self._param_dtype,
                 compute_dtype=self._compute_dtype,
-                kernel_init=self._kernel_init,
+                kernel_init=kernel_init,
                 kernel_sharding=self._kernel_sharding,
                 bias_init=self._bias_init,
                 bias_sharding=self._bias_sharding,
+                projectable=True,
                 name='dense',
             )
             .make()
@@ -426,12 +535,16 @@ class Conditioning(
     # If true, the conditioning sequence is expected to be streamed at the same
     # block_size as the input sequence.
     streaming: bool = False
+    # Whether to use a bias in the projection.
+    use_bias: bool = True
     # The dtype of the layer's computations.
     compute_dtype: types.DType | None = None
     # The dtype of the layer's parameters.
     param_dtype: types.DType = jnp.float32
     # Initializer for the kernel.
-    kernel_init: nn.initializers.Initializer = nn.linear.default_kernel_init
+    kernel_init: nn.initializers.Initializer = (
+        linear_conditioning_default_kernel_init
+    )
     # Optional sharding for the kernel. Any axes that are present in the input
     # spec are marked as FANIN.
     kernel_sharding: types.Sharding | None = None
@@ -486,6 +599,11 @@ class Conditioning(
 
   @property
   @override
+  def _use_bias(self) -> bool:
+    return self.config.use_bias
+
+  @property
+  @override
   def _compute_dtype(self) -> types.DType | None:
     return self.config.compute_dtype
 
@@ -502,6 +620,14 @@ class Conditioning(
   @property
   @override
   def _kernel_init(self) -> nn.initializers.Initializer:
+    if (
+        self.config.kernel_init in (
+            linear_conditioning_default_kernel_init,
+            nn.linear.default_kernel_init,
+        )
+        and self._projection == self.Projection.LINEAR_AFFINE
+    ):
+      return linear_affine_conditioning_default_kernel_init
     return self.config.kernel_init
 
   @property
@@ -564,7 +690,7 @@ class Conditioning(
     except ValueError as e:
       raise ValueError(
           f'Conditioning(name={self.name}, '
-          f'conditioning_name={self._conditioning_name}): imcompatible shapes'
+          f'conditioning_name={self._conditioning_name}): incompatible shapes'
       ) from e
     return self._project_and_combine(x, conditioning, training)
 
@@ -694,6 +820,10 @@ class NoiseConditioning(BaseConditioning):
     return self.config.combination
 
   @property
+  def _use_bias(self) -> bool:
+    return True
+
+  @property
   def _compute_dtype(self) -> types.DType | None:
     return self.config.compute_dtype
 
@@ -803,3 +933,409 @@ class NoiseConditioning(BaseConditioning):
       state, samples = jax.vmap(_sample_one)(jnp.asarray(state))
     conditioning = types.Sequence(samples, x.mask).mask_invalid()
     return self._project_and_combine(x, conditioning, training), state
+
+
+class SequenceConditioning(BaseConditioning):
+  """Conditions sequence x on sequence/array c with step-dependent projections.
+
+  This layer behaves similarly to other time-varying layers in time_varying.py,
+  using step-dependent parameters up to num_steps.
+
+  Conditioning is done in a time-synchronized way:
+    - If c is a sequence, it must have a matching time dimension (T_c == T_x),
+      and each time step x[t] is conditioned on c[t] using the step-dependent
+      projection W[t], b[t].
+    - If c is an array shaped [B, C] (static conditioning), c is broadcast
+      across all time steps of x, while still being projected using the
+      step-dependent projection parameters W[t], b[t] at each time step t.
+  """
+
+  @dataclasses.dataclass(frozen=True)
+  class Config(types.SequenceLayerConfig):
+    """Config for SequenceConditioning."""
+
+    # The name of the conditioning sequence or array in the constants
+    # dictionary.
+    conditioning_name: str
+    # The number of valid timesteps for the SequenceConditioning layer.
+    num_steps: int
+    # The type of projection to perform to project the conditioning before
+    # combination.
+    projection: BaseConditioning.Projection
+    # The type of combination to perform between the projected conditioning and
+    # the input sequence.
+    combination: BaseConditioning.Combination
+    # If projection is LINEAR or LINEAR_AFFINE, the channel shape to project the
+    # conditioning to. If unspecified, projects to the input sequence's channel
+    # shape.
+    projection_channel_shape: types.Shape | None = None
+    # If true, the conditioning sequence is expected to be streamed at the same
+    # block_size as the input sequence.
+    streaming: bool = False
+    # Whether to use a bias in the projection.
+    use_bias: bool = True
+    # An optional activation to apply after the projection.
+    activation: Callable[[jax.Array], jax.Array] | None = None
+    # The dtype of the layer's computations.
+    compute_dtype: types.DType | None = None
+    # The dtype of the layer's parameters.
+    param_dtype: types.DType = jnp.float32
+    # Precision config to use for numerical operations.
+    precision: nn.linear.PrecisionLike = None
+    # Initializer for the kernel. If None, defaults to lecun_normal over the
+    # conditioning input and output channel dimensions.
+    kernel_init: nn.initializers.Initializer | None = None
+    # Optional sharding for the kernel.
+    kernel_sharding: types.Sharding | None = None
+    # Initializer for the bias, if used and not gated by another config option.
+    bias_init: nn.initializers.Initializer = nn.initializers.zeros_init()
+    # Optional sharding for the bias.
+    bias_sharding: types.Sharding | None = None
+    # An offset to add to the affine scale when `combination` is AFFINE or
+    # AFFINE_SCALE. Typically 1.0 is used with parameter initializations near 0.
+    affine_scale_offset: complex = 1.0
+    # An optional name for the layer.
+    name: str | None = None
+    # Whether the kernel is projectable.
+    projectable: bool = True
+
+    def __post_init__(self):
+      super().__post_init__()
+      if self.projection_channel_shape is not None:
+        object.__setattr__(
+            self,
+            'projection_channel_shape',
+            tuple(self.projection_channel_shape),
+        )
+
+    def make(self) -> 'SequenceConditioning':
+      return SequenceConditioning(self, name=self.name)
+
+  config: Config
+
+  @property
+  def receptive_field_per_step(self) -> dict[int, types.ReceptiveField]:
+    return {0: (0, 0)}
+
+  @property
+  def _conditioning_name(self) -> str:
+    return self.config.conditioning_name
+
+  @property
+  def _projection(self) -> BaseConditioning.Projection:
+    return self.config.projection
+
+  @property
+  def _projection_channel_shape(self) -> types.Shape | None:
+    return self.config.projection_channel_shape
+
+  @property
+  def _combination(self) -> BaseConditioning.Combination:
+    return self.config.combination
+
+  @property
+  def _use_bias(self) -> bool:
+    return self.config.use_bias
+
+  def _get_conditioning_channel_shape(
+      self,
+      constants: types.Constants | None,
+  ) -> types.Shape:
+    conditioning = _get_conditioning(self, self._conditioning_name, constants)
+    if isinstance(conditioning, types.Sequence):
+      return conditioning.channel_shape
+    else:
+      return conditioning.shape[1:]
+
+  @property
+  def _compute_dtype(self) -> types.DType | None:
+    return self.config.compute_dtype
+
+  @property
+  def _param_dtype(self) -> types.DType:
+    return self.config.param_dtype
+
+  @property
+  def affine_scale_offset(self) -> complex:
+    return self.config.affine_scale_offset
+
+  @property
+  def _kernel_init(self) -> nn.initializers.Initializer:
+    return self.config.kernel_init or nn.linear.default_kernel_init
+
+  @property
+  def _kernel_sharding(self) -> types.Sharding | None:
+    return self.config.kernel_sharding
+
+  @property
+  def _bias_init(self) -> nn.initializers.Initializer:
+    return self.config.bias_init
+
+  @property
+  def _bias_sharding(self) -> types.Sharding | None:
+    return self.config.bias_sharding
+
+  def _get_conditioning_dtype(
+      self,
+      input_dtype: types.DType,
+      constants: types.Constants | None,
+  ) -> types.DType:
+    if constants is None or self._conditioning_name not in constants:
+      return input_dtype
+    return _get_conditioning(self, self._conditioning_name, constants).dtype
+
+  def get_initial_state(
+      self,
+      batch_size: int,
+      input_spec: types.ChannelSpec,
+      *,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> types.State:
+    del batch_size, input_spec, training, constants
+    # TODO(b/338656992): Support continuous batching by removing the unbatched
+    # state.
+    return jnp.array(0, dtype=jnp.int32)
+
+  @types.check_layer
+  def layer(
+      self,
+      x: types.Sequence,
+      *,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> types.Sequence:
+    del training
+    num_steps = self.config.num_steps
+    time_delta = x.shape[1]
+    _check_step_bounds(0, time_delta, num_steps)
+
+    cond_input = _get_conditioning(self, self._conditioning_name, constants)
+    if not isinstance(cond_input, types.Sequence):
+      cond_seq = _tensor_to_fake_sequence(cond_input)
+    else:
+      if cond_input.shape[1] == 1 and time_delta > 1:
+        raise ValueError(
+            f'SequenceConditioning(name={self.name}, '
+            f'conditioning_name={self._conditioning_name}): a conditioning '
+            'sequence must match the input time dimension; pass static '
+            'conditioning as a [batch, channels] array instead of a 1-step '
+            f'sequence. Got {cond_input.shape=}, {x.shape=}.'
+        )
+      cond_seq = cond_input
+
+    broadcasted_shape = jnp.broadcast_shapes(x.shape[:2], cond_seq.shape[:2])
+    try:
+      utils.assert_is_compatible_with(x.shape[:2], broadcasted_shape)
+    except ValueError as e:
+      raise ValueError(
+          f'SequenceConditioning(name={self.name}, '
+          f'conditioning_name={self._conditioning_name}): incompatible shapes'
+      ) from e
+
+    # Project conditioning with step-dependent weights starting at step 0.
+    projected_c = self._project_step(
+        x, cond_seq, start_time=0, time_delta=time_delta
+    )
+
+    # Combine x with projected conditioning.
+    conditioned_x = self._combine(x, projected_c)
+
+    # Invalidate out-of-range steps with NaNs.
+    steps_valid = jnp.arange(time_delta) < num_steps
+    steps_valid = steps_valid.reshape(
+        (1,) + steps_valid.shape + (1,) * (conditioned_x.ndim - 2)
+    )
+    # Emit NaN only on valid timesteps past num_steps; keep invalid padded
+    # timesteps at 0 so downstream layers do not produce 0 * NaN = NaN
+    # gradients.
+    out_of_bounds = jnp.where(
+        conditioned_x.expanded_mask(),
+        jnp.full_like(conditioned_x.values, jnp.nan),
+        jnp.zeros_like(conditioned_x.values),
+    )
+    ret_values = jnp.where(steps_valid, conditioned_x.values, out_of_bounds)
+    return types.Sequence(ret_values, conditioned_x.mask)
+
+  @types.check_step
+  @nn.compact
+  def step(
+      self,
+      x: types.Sequence,
+      state: types.State,
+      *,
+      training: bool,
+      constants: types.Constants | None = None,
+  ) -> tuple[types.Sequence, types.State]:
+    del training
+
+    num_steps = self.config.num_steps
+    time_delta = x.shape[1]
+    start_time = state
+    end_time = start_time + time_delta
+    _check_step_bounds(start_time, end_time, num_steps)
+
+    cond_input = _get_conditioning(self, self._conditioning_name, constants)
+    cond_batch_shape = cond_input.shape[:1]
+    utils.assert_is_compatible_with(x.shape[:1], cond_batch_shape)
+
+    if not isinstance(cond_input, types.Sequence):
+      cond_seq = _tensor_to_fake_sequence(cond_input)
+    elif not self.config.streaming:
+      # If not streaming, time slice the conditioning.
+      time_index = jnp.full([cond_input.shape[0]], start_time, dtype=jnp.int32)
+      cond_seq = utils.batched_time_slice(cond_input, time_index, time_delta)
+    else:
+      cond_seq = cond_input
+
+    # Project conditioning with step-dependent weights.
+    projected_c = self._project_step(
+        x, cond_seq, start_time=start_time, time_delta=time_delta
+    )
+
+    # Combine x with projected conditioning.
+    conditioned_x = self._combine(x, projected_c)
+
+    # Invalidate out-of-range steps with NaNs.
+    steps_valid = (start_time + jnp.arange(time_delta)) < num_steps
+    steps_valid = steps_valid.reshape(
+        (1,) + steps_valid.shape + (1,) * (conditioned_x.ndim - 2)
+    )
+    # Emit NaN only on valid timesteps past num_steps; keep invalid padded
+    # timesteps at 0 so downstream layers do not produce 0 * NaN = NaN
+    # gradients.
+    out_of_bounds = jnp.where(
+        conditioned_x.expanded_mask(),
+        jnp.full_like(conditioned_x.values, jnp.nan),
+        jnp.zeros_like(conditioned_x.values),
+    )
+    ret_values = jnp.where(steps_valid, conditioned_x.values, out_of_bounds)
+    conditioned_x = types.Sequence(ret_values, conditioned_x.mask)
+
+    next_state = state + time_delta
+    return conditioned_x, next_state
+
+  @nn.compact
+  def _project_step(
+      self,
+      x: types.Sequence,
+      c: types.Sequence,
+      start_time: types.State,
+      time_delta: int,
+  ) -> types.Sequence:
+    self._validate()
+    if self._projection == self.Projection.IDENTITY:
+      return c
+
+    input_c_channel_shape = c.channel_shape
+    projection_channel_shape = self._projection_channel_shape
+    if projection_channel_shape is None:
+      projection_channel_shape = x.channel_shape
+
+    output_proj_shape = (
+        (2,) + projection_channel_shape
+        if self._projection == self.Projection.LINEAR_AFFINE
+        else projection_channel_shape
+    )
+
+    num_steps = self.config.num_steps
+    kernel_shape = (num_steps, *input_c_channel_shape, *output_proj_shape)
+    kernel_axes_types = (
+        (meta.AxisType.CHANNEL,)
+        + (meta.AxisType.FANIN,) * len(input_c_channel_shape)
+        + (None,) * len(output_proj_shape)
+    )
+    kernel_init = _get_sequence_conditioning_kernel_init(
+        self.config.kernel_init,
+        input_c_channel_shape,
+        projection_channel_shape,
+        is_affine=self._projection == self.Projection.LINEAR_AFFINE,
+    )
+    kernel_init = utils.shard_initializer(
+        kernel_init,
+        self._kernel_sharding,
+        axes_types=kernel_axes_types,
+        projectable=self.config.projectable,
+    )
+    kernel = self.param('kernel', kernel_init, kernel_shape, self._param_dtype)
+
+    if self.config.use_bias:
+      bias_shape = (num_steps, *output_proj_shape)
+      bias_init = utils.shard_initializer(self._bias_init, self._bias_sharding)
+      bias = self.param('bias', bias_init, bias_shape, self._param_dtype)
+    else:
+      bias = None
+
+    # Slice step kernel and bias.
+    slice_size = min(num_steps, time_delta)
+    step_kernel = jax.lax.dynamic_slice_in_dim(
+        kernel, start_index=start_time, slice_size=slice_size, axis=0
+    )
+    if pad_amount := max(0, time_delta - step_kernel.shape[0]):
+      step_kernel = jnp.pad(
+          step_kernel,
+          ((0, pad_amount),)
+          + ((0, 0),) * (len(input_c_channel_shape) + len(output_proj_shape)),
+      )
+
+    if bias is not None:
+      step_bias = jax.lax.dynamic_slice_in_dim(
+          bias, start_index=start_time, slice_size=slice_size, axis=0
+      )
+      if pad_amount:
+        step_bias = jnp.pad(
+            step_bias,
+            ((0, pad_amount),) + ((0, 0),) * len(output_proj_shape),
+        )
+    else:
+      step_bias = None
+
+    c_values = c.values
+    if c_values.shape[1] == 1 and time_delta != 1:
+      c_values = jnp.broadcast_to(
+          c_values, (c_values.shape[0], time_delta) + input_c_channel_shape
+      )
+
+    c_values, step_kernel, step_bias = nn.dtypes.promote_dtype(
+        c_values, step_kernel, step_bias, dtype=self._compute_dtype
+    )
+
+    input_einsum_dims = ''.join(
+        [chr(ord('a') + i) for i in range(len(input_c_channel_shape))]
+    )
+    output_einsum_dims = ''.join([
+        chr(ord('a') + i + len(input_c_channel_shape))
+        for i in range(len(output_proj_shape))
+    ])
+    input_weight_dims = input_einsum_dims
+    output_weight_dims = output_einsum_dims
+    if not input_weight_dims:
+      input_weight_dims = 'I'
+      step_kernel = jnp.expand_dims(step_kernel, axis=1)
+      c_values = jnp.expand_dims(c_values, axis=-1)
+    if not output_weight_dims:
+      output_weight_dims = 'O'
+      step_kernel = jnp.expand_dims(step_kernel, axis=-1)
+
+    equation = f'BT{input_weight_dims},T{input_weight_dims}{output_weight_dims}->BT{output_weight_dims}'
+    ret = jnp.einsum(
+        equation, c_values, step_kernel, precision=self.config.precision
+    )
+    if not output_einsum_dims:
+      ret = jnp.squeeze(ret, axis=-1)
+
+    if step_bias is not None:
+      step_bias_reshaped = jnp.reshape(
+          step_bias.astype(ret.dtype), (1, time_delta) + output_proj_shape
+      )
+      ret = ret + step_bias_reshaped
+
+    if self.config.activation is not None:
+      ret = self.config.activation(ret)
+
+    out_mask = (
+        jnp.broadcast_to(c.mask, (c.mask.shape[0], time_delta))
+        if c.mask.shape[1] == 1 and time_delta != 1
+        else c.mask
+    )
+    return types.Sequence(ret, out_mask)

@@ -14,15 +14,18 @@
 """Conditioning tests."""
 
 from typing import Any, override
+from unittest import mock
 
 from absl.testing import parameterized
 import chex
 import flax
+import flax.linen as nn
 import jax
 import jax.numpy as jnp
 import numpy as np
 from sequence_layers.jax import combinators
 from sequence_layers.jax import conditioning
+from sequence_layers.jax import meta
 from sequence_layers.jax import simple
 from sequence_layers.jax import test_utils
 from sequence_layers.jax import utils
@@ -218,6 +221,441 @@ class ConditioningTest(test_utils.SequenceLayerTest, spec.ConditioningTest):
     )
     with self.assertRaises(ValueError):
       l.step(x[:, :1], state, training=False, constants={'test': c_bad})
+
+  @parameterized.parameters(
+      (LINEAR, ADD),
+      (LINEAR_AFFINE, AFFINE),
+  )
+  def test_kernel_init(self, projection, combination):
+    key = jax.random.PRNGKey(1234)
+    input_dim, cond_dim = 256, 128
+    layer = conditioning.Conditioning.Config(
+        conditioning_name='cond',
+        projection=projection,
+        combination=combination,
+    ).make()
+    x = test_utils.random_sequence(2, 4, input_dim)
+    c = test_utils.random_sequence(2, 4, cond_dim)
+    layer = self.init_and_bind_layer(key, layer, x, constants={'cond': c})
+    kernel_boxed = layer.variables['params']['dense']['kernel']
+    if hasattr(kernel_boxed, 'axes_types'):
+      expected_axes_types = (
+          (meta.AxisType.FANIN, None)
+          if projection == LINEAR
+          else (meta.AxisType.FANIN, None, None)
+      )
+      self.assertEqual(kernel_boxed.axes_types, expected_axes_types)
+    kernel = flax.core.meta.unbox(kernel_boxed)
+    expected_var = 1.0 / cond_dim
+    self.assertAlmostEqual(
+        float(jnp.var(kernel)), expected_var, delta=expected_var * 0.1
+    )
+
+
+class SequenceConditioningTest(test_utils.SequenceLayerTest):
+
+  @parameterized.parameters(
+      (IDENTITY, ADD, (4,), (4,)),
+      (IDENTITY, CONCAT, (4,), (4,)),
+      (LINEAR, ADD, (4,), (6,)),
+      (LINEAR, MUL, (4,), (6,)),
+      (LINEAR, AFFINE_SHIFT, (4,), (6,)),
+      (LINEAR, AFFINE_SCALE, (4,), (6,)),
+      (LINEAR, CONCAT, (4,), (6,)),
+      (LINEAR, CONCAT_BEFORE, (4,), (6,)),
+      (LINEAR_AFFINE, AFFINE, (4,), (6,)),
+  )
+  def test_conditioning_sequence(
+      self,
+      projection,
+      combination,
+      input_channel_shape,
+      condition_channel_shape,
+  ):
+    key = jax.random.PRNGKey(1234)
+    batch_size, time_len, num_steps = 2, 4, 8
+
+    layer = conditioning.SequenceConditioning.Config(
+        conditioning_name='cond',
+        num_steps=num_steps,
+        projection=projection,
+        combination=combination,
+    ).make()
+
+    x = test_utils.random_sequence(batch_size, time_len, *input_channel_shape)
+    c = test_utils.random_sequence(
+        batch_size, time_len, *condition_channel_shape
+    )
+    constants = {'cond': c}
+
+    layer = self.init_and_bind_layer(key, layer, x, constants=constants)
+    self.verify_contract(
+        layer,
+        x,
+        constants=constants,
+        pad_constants=True,
+        training=False,
+    )
+
+  @parameterized.parameters(
+      (IDENTITY, ADD, (4,), (4,)),
+      (LINEAR, ADD, (4,), (6,)),
+      (LINEAR_AFFINE, AFFINE, (4,), (6,)),
+  )
+  def test_conditioning_sequence_streaming(
+      self,
+      projection,
+      combination,
+      input_channel_shape,
+      condition_channel_shape,
+  ):
+    key = jax.random.PRNGKey(1234)
+    batch_size, time_len, num_steps = 2, 4, 8
+
+    layer = conditioning.SequenceConditioning.Config(
+        conditioning_name='cond',
+        num_steps=num_steps,
+        projection=projection,
+        combination=combination,
+        streaming=True,
+    ).make()
+
+    x = test_utils.random_sequence(batch_size, time_len, *input_channel_shape)
+    c = test_utils.random_sequence(
+        batch_size, time_len, *condition_channel_shape
+    )
+    constants = {'cond': c}
+
+    layer = self.init_and_bind_layer(key, layer, x, constants=constants)
+    self.verify_contract(
+        layer,
+        x,
+        constants=constants,
+        stream_constants=True,
+        pad_constants=True,
+        training=False,
+    )
+
+  @parameterized.parameters(
+      (IDENTITY, ADD, (4,), (4,)),
+      (LINEAR, ADD, (4,), (6,)),
+      (LINEAR_AFFINE, AFFINE, (4,), (6,)),
+  )
+  def test_conditioning_tensor(
+      self,
+      projection,
+      combination,
+      input_channel_shape,
+      condition_channel_shape,
+  ):
+    key = jax.random.PRNGKey(1234)
+    batch_size, time_len, num_steps = 2, 4, 8
+
+    layer = conditioning.SequenceConditioning.Config(
+        conditioning_name='cond',
+        num_steps=num_steps,
+        projection=projection,
+        combination=combination,
+    ).make()
+
+    x = test_utils.random_sequence(batch_size, time_len, *input_channel_shape)
+    c = jax.random.normal(
+        key, (batch_size, *condition_channel_shape), dtype=jnp.float32
+    )
+    constants = {'cond': c}
+
+    layer = self.init_and_bind_layer(key, layer, x, constants=constants)
+    self.verify_contract(
+        layer,
+        x,
+        constants=constants,
+        training=False,
+    )
+
+  def test_step_dependent_computation(self):
+    key = jax.random.PRNGKey(1234)
+    batch_size = 2
+    seqlen = 4
+    num_steps = 6
+    x_dim = 3
+    c_dim = 5
+
+    layer = conditioning.SequenceConditioning.Config(
+        conditioning_name='cond',
+        num_steps=num_steps,
+        projection=LINEAR_AFFINE,
+        combination=AFFINE,
+        name='seq_cond',
+    ).make()
+
+    x = test_utils.random_sequence(batch_size, seqlen, x_dim)
+    c = test_utils.random_sequence(batch_size, seqlen, c_dim)
+    constants = {'cond': c}
+
+    layer = self.init_and_bind_layer(key, layer, x, constants=constants)
+    y = layer.layer(x, training=False, constants=constants)
+
+    params = flax.core.meta.unbox(layer.variables)['params']
+    kernel = params['kernel']
+    bias = params['bias']
+
+    # Compute expected output step-by-step
+    ys = []
+    for t in range(seqlen):
+      x_t = x[:, t : t + 1]
+      c_t = c[:, t : t + 1]
+      w_t = kernel[t]  # [c_dim, 2, x_dim]
+      b_t = bias[t]  # [2, x_dim]
+
+      # c_t.values: [B, 1, c_dim]
+      # proj: [B, 1, 2, x_dim]
+      proj = (
+          jnp.einsum('bti,ioj->btoj', c_t.values, w_t)
+          + b_t[jnp.newaxis, jnp.newaxis]
+      )
+      scale = proj[:, :, 0, :] + 1.0
+      shift = proj[:, :, 1, :]
+      y_t_val = x_t.values * scale + shift
+      ys.append(x_t.apply_values(lambda _, v=y_t_val: v))
+
+    expected = types.Sequence.concatenate_sequences(ys).mask_invalid()
+    self.assertSequencesClose(y, expected)
+
+  def test_out_of_range(self):
+    key = jax.random.PRNGKey(1234)
+    num_steps = 6
+    x_dim = 4
+    c_dim = 3
+    # Include one out of range step. All timesteps are valid so the out of
+    # range step is NaN (invalid out of range steps are zeroed instead).
+    x = test_utils.random_sequence(2, num_steps + 1, x_dim)
+    x = types.Sequence(x.values, jnp.ones_like(x.mask))
+    c = test_utils.random_sequence(2, num_steps + 1, c_dim)
+    c = types.Sequence(c.values, jnp.ones_like(c.mask))
+    constants = {'cond': c}
+
+    layer = conditioning.SequenceConditioning.Config(
+        conditioning_name='cond',
+        num_steps=num_steps,
+        projection=LINEAR,
+        combination=ADD,
+    ).make()
+    layer = self.init_and_bind_layer(key, layer, x, constants=constants)
+
+    y = layer.layer(x, training=False, constants=constants)
+    y_step, _, _ = utils.step_by_step_dynamic(
+        layer, x, training=False, constants=constants
+    )
+
+    # The final step is all NaN since it's out of range.
+    self.assertAllEqual(jnp.isnan(y.values[0, -1, :]), True)
+    self.assertAllEqual(jnp.isnan(y_step.values[0, -1, :]), True)
+
+    # Steps in range are not NaN.
+    self.assertAllEqual(jnp.isnan(y.values[0, :-1, :]), False)
+    self.assertAllEqual(jnp.isnan(y_step.values[0, :-1, :]), False)
+
+  def test_zero_init_affine(self):
+    key = jax.random.PRNGKey(1234)
+    num_steps = 8
+    x = test_utils.random_sequence(2, 4, 5)
+    c = jax.random.normal(key, (2, 3))
+    constants = {'cond': c}
+
+    layer = conditioning.SequenceConditioning.Config(
+        conditioning_name='cond',
+        num_steps=num_steps,
+        projection=LINEAR_AFFINE,
+        combination=AFFINE,
+        kernel_init=nn.initializers.zeros_init(),
+        bias_init=nn.initializers.zeros_init(),
+        affine_scale_offset=1.0,
+    ).make()
+    layer = self.init_and_bind_layer(key, layer, x, constants=constants)
+    y = layer.layer(x, training=False, constants=constants)
+    self.assertSequencesClose(y, x)
+
+  @parameterized.product(
+      test_utils.standard_dtype_configs(param=True, input=True, compute=False),
+      proj_comb=(
+          (LINEAR, ADD),
+          (LINEAR_AFFINE, AFFINE),
+      ),
+  )
+  def test_dtypes(self, param_dtype, input_dtype, proj_comb):
+    projection, combination = proj_comb
+    key = jax.random.PRNGKey(1234)
+    batch_size, time_len = 2, 4
+    num_steps = 8
+    x_dim, c_dim = 4, 6
+    x = test_utils.random_sequence(
+        batch_size, time_len, x_dim, dtype=input_dtype
+    )
+    c = jax.random.normal(key, (batch_size, c_dim), dtype=input_dtype)
+    constants = {'cond': c}
+
+    layer = conditioning.SequenceConditioning.Config(
+        conditioning_name='cond',
+        num_steps=num_steps,
+        projection=projection,
+        combination=combination,
+        param_dtype=param_dtype,
+    ).make()
+    layer = self.init_and_bind_layer(key, layer, x, constants=constants)
+
+    self.verify_contract(
+        layer,
+        x,
+        constants=constants,
+        training=False,
+        **test_utils.get_grad_tols(layer, x, param_dtype, input_dtype),
+    )
+
+  @parameterized.parameters(
+      (LINEAR, ADD),
+      (LINEAR_AFFINE, AFFINE),
+  )
+  def test_kernel_init(self, projection, combination):
+    key = jax.random.PRNGKey(1234)
+    num_steps, input_dim, cond_dim = 16, 256, 128
+    layer = conditioning.SequenceConditioning.Config(
+        conditioning_name='cond',
+        num_steps=num_steps,
+        projection=projection,
+        combination=combination,
+    ).make()
+    x = test_utils.random_sequence(2, 4, input_dim)
+    c = test_utils.random_sequence(2, 4, cond_dim)
+    layer = self.init_and_bind_layer(key, layer, x, constants={'cond': c})
+    kernel_boxed = layer.variables['params']['kernel']
+    if hasattr(kernel_boxed, 'axes_types'):
+      expected_axes_types = (
+          (meta.AxisType.CHANNEL, meta.AxisType.FANIN, None)
+          if projection == LINEAR
+          else (meta.AxisType.CHANNEL, meta.AxisType.FANIN, None, None)
+      )
+      self.assertEqual(kernel_boxed.axes_types, expected_axes_types)
+    if hasattr(kernel_boxed, 'projectable'):
+      self.assertTrue(kernel_boxed.projectable)
+    kernel = flax.core.meta.unbox(kernel_boxed)
+    expected_var = 1.0 / cond_dim
+    self.assertAlmostEqual(
+        float(jnp.var(kernel)), expected_var, delta=expected_var * 0.1
+    )
+
+  def test_out_of_bounds_padding_finite_grads(self):
+    num_steps, seq_len, x_dim, c_dim = 4, 6, 5, 3
+    key = jax.random.PRNGKey(1234)
+    x = types.Sequence.from_lengths(
+        jax.random.normal(key, (2, seq_len, x_dim)), jnp.array([2, 4])
+    ).mask_invalid()
+    c = jax.random.normal(key, (2, c_dim))
+    constants = {'cond': c}
+    layer = conditioning.SequenceConditioning.Config(
+        conditioning_name='cond',
+        num_steps=num_steps,
+        projection=LINEAR,
+        combination=ADD,
+    ).make()
+    layer = self.init_and_bind_layer(key, layer, x, constants=constants)
+
+    y = layer.layer(x, training=False, constants=constants)
+    y_step, _, _ = utils.step_by_step_static(
+        layer, x, training=False, constants=constants
+    )
+    # Padded timesteps past num_steps are 0 rather than NaN.
+    self.assertAllEqual(jnp.isfinite(y.values), True)
+    self.assertAllEqual(jnp.isfinite(y_step.values), True)
+
+    variables = layer.variables
+
+    def loss(params):
+      out = layer.apply(
+          {**variables, 'params': params},
+          x,
+          training=False,
+          constants=constants,
+          method=layer.layer,
+      )
+      assert isinstance(out, types.Sequence)
+      return jnp.sum(out.mask_invalid().values)
+
+    grads = jax.grad(loss)(variables['params'])
+    for leaf in jax.tree.leaves(grads):
+      self.assertAllEqual(jnp.isfinite(leaf), True)
+
+    # Valid timesteps past num_steps still emit NaN.
+    x_valid_oob = types.Sequence.from_lengths(
+        jnp.ones((1, seq_len, x_dim)), jnp.array([5])
+    ).mask_invalid()
+    y_valid_oob = layer.layer(
+        x_valid_oob, training=False, constants={'cond': c[:1]}
+    )
+    self.assertAllEqual(jnp.isnan(y_valid_oob.values[0, :num_steps]), False)
+    self.assertAllEqual(jnp.isnan(y_valid_oob.values[0, 4]), True)
+    self.assertAllEqual(y_valid_oob.values[0, 5], 0.0)
+
+  def test_rejects_one_step_conditioning_sequence(self):
+    key = jax.random.PRNGKey(1234)
+    layer = conditioning.SequenceConditioning.Config(
+        conditioning_name='cond',
+        num_steps=8,
+        projection=LINEAR,
+        combination=ADD,
+    ).make()
+    x = test_utils.random_sequence(2, 4, 4)
+    c = test_utils.random_sequence(2, 1, 6)
+    with self.assertRaisesRegex(ValueError, 'must match the input time'):
+      self.init_and_bind_layer(key, layer, x, constants={'cond': c})
+
+  def test_empty_batch(self):
+    key = jax.random.PRNGKey(1234)
+    num_steps, time_len, x_dim, c_dim = 8, 4, 4, 6
+    layer = conditioning.SequenceConditioning.Config(
+        conditioning_name='cond',
+        num_steps=num_steps,
+        projection=LINEAR,
+        combination=ADD,
+    ).make()
+    x = types.MaskedSequence(
+        jnp.zeros((0, time_len, x_dim), dtype=jnp.float32),
+        jnp.ones((0, time_len), dtype=jnp.bool_),
+    )
+    c = types.MaskedSequence(
+        jnp.zeros((0, time_len, c_dim), dtype=jnp.float32),
+        jnp.ones((0, time_len), dtype=jnp.bool_),
+    )
+    constants = {'cond': c}
+    layer = self.init_and_bind_layer(key, layer, x, constants=constants)
+    y_layer = layer.layer(x, training=False, constants=constants)
+    y_step, _, _ = utils.step_by_step_dynamic(
+        layer, x, training=False, constants=constants
+    )
+    self.assertEqual(y_layer.shape, (0, time_len, x_dim))
+    self.assertEqual(y_step.shape, (0, time_len, x_dim))
+
+  def test_projectable(self):
+    key = jax.random.PRNGKey(1234)
+    num_steps, input_dim, cond_dim = 16, 256, 128
+    config = conditioning.SequenceConditioning.Config(
+        conditioning_name='cond',
+        num_steps=num_steps,
+        projection=LINEAR,
+        combination=ADD,
+        use_bias=False,
+        projectable=False,
+    )
+    self.assertIsInstance(hash(config), int)
+    config = config.copy()
+    layer = config.make()
+    x = test_utils.random_sequence(2, 4, input_dim)
+    c = test_utils.random_sequence(2, 4, cond_dim)
+    with mock.patch.object(utils, 'shard_initializer') as mock_shard:
+      mock_shard.side_effect = lambda init, sharding, **kwargs: init
+      layer.init(key, x, training=False, constants={'cond': c})
+      mock_shard.assert_called_once()
+      _, kwargs = mock_shard.call_args
+      self.assertFalse(kwargs['projectable'])
 
 
 class NoiseConditioningTest(test_utils.SequenceLayerTest):
