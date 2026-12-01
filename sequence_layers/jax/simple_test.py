@@ -17,6 +17,7 @@ import dataclasses
 import functools
 import itertools
 import math
+from unittest import mock
 
 from absl.testing import parameterized
 import chex
@@ -2017,6 +2018,29 @@ class AffineTest(test_utils.SequenceLayerTest):
     self.assertEqual(config_list.shape, (4, 3))
     self.assertIsNotNone(hash(config_list))
     self.assertEqual(config_list.copy(name='affine').name, 'affine')
+
+  def test_init_kwargs(self):
+    key = jax.random.PRNGKey(1234)
+    x = test_utils.random_sequence(2, 4, 5)
+    config = simple.Affine.Config(
+        use_scale=True,
+        use_bias=True,
+        scale_init_kwargs=flax.core.FrozenDict({
+            'tag_scale': 'scale_val',
+        }),
+        bias_init_kwargs=flax.core.FrozenDict({
+            'tag_bias': 'bias_val',
+        }),
+    )
+    config.copy()
+    layer = config.make()
+    with mock.patch.object(utils, 'shard_initializer') as mock_shard:
+      mock_shard.side_effect = lambda init, sharding, **kwargs: init
+      layer.init(key, x, training=False)
+      self.assertEqual(mock_shard.call_count, 2)
+      scale_call, bias_call = mock_shard.call_args_list
+      self.assertEqual(scale_call.kwargs['tag_scale'], 'scale_val')
+      self.assertEqual(bias_call.kwargs['tag_bias'], 'bias_val')
 
 
 class PointwiseMathTest(test_utils.SequenceLayerTest, spec.PointwiseMathTest):

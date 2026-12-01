@@ -13,9 +13,11 @@
 # limitations under the License.
 """Time-varying layers."""
 
+from collections.abc import Callable, Sequence as TypingSequence
 import dataclasses
-from typing import Callable, Sequence as TypingSequence
+from typing import Any
 
+import flax
 import flax.linen as nn
 import jax
 from jax.experimental import checkify
@@ -99,6 +101,9 @@ class SequenceEmbedding(types.SequenceLayer):
     # An optional name for the layer.
     name: str | None = None
     projectable: bool = True
+    # Extra kwargs to pass to `utils.shard_initializer` when creating the
+    # embedding initializer.
+    embedding_init_kwargs: flax.core.FrozenDict[str, Any] | None = None
 
     def __post_init__(self):
       super().__post_init__()
@@ -150,9 +155,12 @@ class SequenceEmbedding(types.SequenceLayer):
         utils.shard_initializer(
             self.config.embedding_init,
             self.config.embedding_sharding,
-            projectable=self.config.projectable,
-            axes_types=(meta.AxisType.CHANNEL, meta.AxisType.FANIN),
-            labels=frozenset([meta.IS_EMBEDDING]),
+            **{
+                'projectable': self.config.projectable,
+                'axes_types': (meta.AxisType.CHANNEL, meta.AxisType.FANIN),
+                'labels': frozenset([meta.IS_EMBEDDING]),
+                **(self.config.embedding_init_kwargs or {}),
+            },
         ),
         (
             num_embeddings,
@@ -324,6 +332,13 @@ class SequenceDense(types.SequenceLayer):
     bias_sharding: types.Sharding | None = None
     # An optional name for the layer.
     name: str | None = None
+    projectable: bool = True
+    # Extra kwargs to pass to `utils.shard_initializer` when creating the
+    # kernel initializer.
+    kernel_init_kwargs: flax.core.FrozenDict[str, Any] | None = None
+    # Extra kwargs to pass to `utils.shard_initializer` when creating the
+    # bias initializer.
+    bias_init_kwargs: flax.core.FrozenDict[str, Any] | None = None
 
     def __post_init__(self):
       super().__post_init__()
@@ -426,8 +441,11 @@ class SequenceDense(types.SequenceLayer):
     kernel_init = utils.shard_initializer(
         self.config.kernel_init,
         self.config.kernel_sharding,
-        projectable=True,
-        axes_types=(meta.AxisType.CHANNEL, meta.AxisType.FANIN, None),
+        **{
+            'projectable': self.config.projectable,
+            'axes_types': (meta.AxisType.CHANNEL, meta.AxisType.FANIN, None),
+            **(self.config.kernel_init_kwargs or {}),
+        },
     )
     kernel = self.param(
         'kernel', kernel_init, kernel_shape, self.config.param_dtype
@@ -435,7 +453,9 @@ class SequenceDense(types.SequenceLayer):
     if self.config.use_bias:
       bias_shape = (num_steps, self.config.features)
       bias_init = utils.shard_initializer(
-          self.config.bias_init, self.config.bias_sharding
+          self.config.bias_init,
+          self.config.bias_sharding,
+          **(self.config.bias_init_kwargs or {}),
       )
       bias = self.param('bias', bias_init, bias_shape, self.config.param_dtype)
     else:
@@ -1083,6 +1103,12 @@ class SequenceAffine(
     param_dtype: types.DType = jnp.float32
     # An optional name for the layer.
     name: str | None = None
+    # Extra kwargs to pass to `utils.shard_initializer` when creating the
+    # scale initializer.
+    scale_init_kwargs: flax.core.FrozenDict[str, Any] | None = None
+    # Extra kwargs to pass to `utils.shard_initializer` when creating the
+    # bias initializer.
+    bias_init_kwargs: flax.core.FrozenDict[str, Any] | None = None
 
     def __post_init__(self):
       super().__post_init__()
@@ -1164,7 +1190,9 @@ class SequenceAffine(
 
     if self.config.use_scale:
       scale_init = utils.shard_initializer(
-          self.config.scale_init, self.config.sharding
+          self.config.scale_init,
+          self.config.sharding,
+          **(self.config.scale_init_kwargs or {}),
       )
       scale = self.param(
           'scale', scale_init, param_shape, self.config.param_dtype
@@ -1184,7 +1212,9 @@ class SequenceAffine(
 
     if self.config.use_bias:
       bias_init = utils.shard_initializer(
-          self.config.bias_init, self.config.sharding
+          self.config.bias_init,
+          self.config.sharding,
+          **(self.config.bias_init_kwargs or {}),
       )
       bias = self.param('bias', bias_init, param_shape, self.config.param_dtype)
       step_bias = jax.lax.dynamic_slice_in_dim(

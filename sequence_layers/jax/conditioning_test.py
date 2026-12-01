@@ -634,7 +634,7 @@ class SequenceConditioningTest(test_utils.SequenceLayerTest):
     self.assertEqual(y_layer.shape, (0, time_len, x_dim))
     self.assertEqual(y_step.shape, (0, time_len, x_dim))
 
-  def test_projectable(self):
+  def test_kernel_init_kwargs(self):
     key = jax.random.PRNGKey(1234)
     num_steps, input_dim, cond_dim = 16, 256, 128
     config = conditioning.SequenceConditioning.Config(
@@ -644,6 +644,10 @@ class SequenceConditioningTest(test_utils.SequenceLayerTest):
         combination=ADD,
         use_bias=False,
         projectable=False,
+        kernel_init_kwargs=flax.core.FrozenDict({
+            'tag_a': 'custom_val',
+            'tag_b': 123,
+        }),
     )
     self.assertIsInstance(hash(config), int)
     config = config.copy()
@@ -656,6 +660,8 @@ class SequenceConditioningTest(test_utils.SequenceLayerTest):
       mock_shard.assert_called_once()
       _, kwargs = mock_shard.call_args
       self.assertFalse(kwargs['projectable'])
+      self.assertEqual(kwargs['tag_a'], 'custom_val')
+      self.assertEqual(kwargs['tag_b'], 123)
 
 
 class NoiseConditioningTest(test_utils.SequenceLayerTest):

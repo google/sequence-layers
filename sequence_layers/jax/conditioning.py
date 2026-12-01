@@ -16,8 +16,9 @@
 import abc
 from collections.abc import Callable
 import dataclasses
-from typing import cast, override
+from typing import Any, cast, override
 
+import flax
 import flax.linen as nn
 import jax
 from jax.experimental import checkify
@@ -998,6 +999,9 @@ class SequenceConditioning(BaseConditioning):
     name: str | None = None
     # Whether the kernel is projectable.
     projectable: bool = True
+    # Extra kwargs to pass to `utils.shard_initializer` when creating the
+    # kernel initializer.
+    kernel_init_kwargs: flax.core.FrozenDict[str, Any] | None = None
 
     def __post_init__(self):
       super().__post_init__()
@@ -1254,8 +1258,11 @@ class SequenceConditioning(BaseConditioning):
     kernel_init = utils.shard_initializer(
         kernel_init,
         self._kernel_sharding,
-        axes_types=kernel_axes_types,
-        projectable=self.config.projectable,
+        **{
+            'axes_types': kernel_axes_types,
+            'projectable': self.config.projectable,
+            **(self.config.kernel_init_kwargs or {}),
+        },
     )
     kernel = self.param('kernel', kernel_init, kernel_shape, self._param_dtype)
 

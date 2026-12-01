@@ -14,6 +14,7 @@
 """Dense tests."""
 
 from typing import Any, override
+from unittest import mock
 
 from absl.testing import parameterized
 import chex
@@ -24,8 +25,10 @@ import jax.numpy as jnp
 import numpy as np
 import sequence_layers.jax as sl
 from sequence_layers.jax import dense
+from sequence_layers.jax import meta
 from sequence_layers.jax import normalization
 from sequence_layers.jax import test_utils
+from sequence_layers.jax import utils
 from sequence_layers.jax._src import types
 from sequence_layers.specs._src import dense_behaviors as spec
 
@@ -86,6 +89,79 @@ class DenseTest(test_utils.SequenceLayerTest, spec.DenseTest):
     np.testing.assert_allclose(
         variables['params']['kernel_constraint']['scale'], [2.0, 2.0, 2.0]
     )
+
+  def test_init_kwargs(self):
+    key = jax.random.PRNGKey(1234)
+    input_dim, output_dim = 128, 256
+    config = dense.Dense.Config(
+        features=output_dim,
+        projectable=False,
+        kernel_init_kwargs=flax.core.FrozenDict({
+            'tag_k': 'val_k',
+        }),
+        bias_init_kwargs=flax.core.FrozenDict({
+            'tag_b': 'val_b',
+        }),
+    )
+    # Ensure config copy works with FrozenDict init kwargs.
+    config.copy()
+    layer = config.make()
+    x = test_utils.random_sequence(2, 4, input_dim)
+    with mock.patch.object(utils, 'shard_initializer') as mock_shard:
+      mock_shard.side_effect = lambda init, sharding, **kwargs: init
+      layer.init(key, x, training=False)
+      self.assertEqual(mock_shard.call_count, 2)
+      kernel_call, bias_call = mock_shard.call_args_list
+      self.assertFalse(kernel_call.kwargs['projectable'])
+      self.assertEqual(kernel_call.kwargs['tag_k'], 'val_k')
+      self.assertEqual(bias_call.kwargs['tag_b'], 'val_b')
+
+  def test_init_kwargs_preserves_projectable_default(self):
+    key = jax.random.PRNGKey(1234)
+    input_dim, output_dim = 128, 256
+    config = dense.Dense.Config(
+        features=output_dim,
+        kernel_init_kwargs=flax.core.FrozenDict({
+            'tag_k': 'val_k',
+        }),
+    )
+    config.copy()
+    layer = config.make()
+    x = test_utils.random_sequence(2, 4, input_dim)
+    with mock.patch.object(utils, 'shard_initializer') as mock_shard:
+      mock_shard.side_effect = lambda init, sharding, **kwargs: init
+      layer.init(key, x, training=False)
+      kernel_call = mock_shard.call_args_list[0]
+      self.assertTrue(kernel_call.kwargs['projectable'])
+      self.assertEqual(kernel_call.kwargs['tag_k'], 'val_k')
+
+  def test_init_kwargs_override_defaults_and_metadata(self):
+    key = jax.random.PRNGKey(1234)
+    input_dim, output_dim = 8, 16
+    config = dense.Dense.Config(
+        features=output_dim,
+        projectable=True,
+        kernel_sharding=('data', 'model'),
+        kernel_init_kwargs=flax.core.FrozenDict({
+            'projectable': False,
+        }),
+    )
+    layer = config.make()
+    x = test_utils.random_sequence(2, 4, input_dim)
+    variables = layer.init(key, x, training=False)
+    kernel = variables['params']['kernel']
+    self.assertIsInstance(kernel, meta.Partitioned)
+    self.assertIsInstance(kernel.value, jax.Array)
+    self.assertEqual(
+        kernel.get_partition_spec(),
+        jax.sharding.PartitionSpec('data', 'model'),
+    )
+    if hasattr(kernel, 'projectable'):
+      self.assertFalse(getattr(kernel, 'projectable'))
+    if hasattr(kernel, 'axes_types'):
+      self.assertEqual(
+          getattr(kernel, 'axes_types'), (meta.AxisType.FANIN, None)
+      )
 
 
 class DenseShapedTest(test_utils.SequenceLayerTest):
@@ -199,6 +275,30 @@ class DenseShapedTest(test_utils.SequenceLayerTest):
         flax.core.meta.unbox(l.variables), {'params': params}
     )
 
+  def test_init_kwargs(self):
+    key = jax.random.PRNGKey(1234)
+    config = dense.DenseShaped.Config(
+        output_shape=(16, 32),
+        projectable=False,
+        kernel_init_kwargs=flax.core.FrozenDict({
+            'tag_k': 'val_k',
+        }),
+        bias_init_kwargs=flax.core.FrozenDict({
+            'tag_b': 'val_b',
+        }),
+    )
+    config.copy()
+    layer = config.make()
+    x = test_utils.random_sequence(2, 4, 8)
+    with mock.patch.object(utils, 'shard_initializer') as mock_shard:
+      mock_shard.side_effect = lambda init, sharding, **kwargs: init
+      layer.init(key, x, training=False)
+      self.assertEqual(mock_shard.call_count, 2)
+      kernel_call, bias_call = mock_shard.call_args_list
+      self.assertFalse(kernel_call.kwargs['projectable'])
+      self.assertEqual(kernel_call.kwargs['tag_k'], 'val_k')
+      self.assertEqual(bias_call.kwargs['tag_b'], 'val_b')
+
 
 class EinsumDenseTest(test_utils.SequenceLayerTest, spec.EinsumDenseTest):
 
@@ -233,6 +333,32 @@ class EinsumDenseTest(test_utils.SequenceLayerTest, spec.EinsumDenseTest):
         lambda v: jnp.einsum('abc,cd->abd', v, kernel) * 3
     ).mask_invalid()
     self.assertSequencesClose(y, y_expected)
+
+  def test_init_kwargs(self):
+    key = jax.random.PRNGKey(1234)
+    config = dense.EinsumDense.Config(
+        equation='...ab,bc->...ac',
+        output_shape=[None, 16],
+        bias_axes='c',
+        projectable=False,
+        kernel_init_kwargs=flax.core.FrozenDict({
+            'tag_k': 'val_k',
+        }),
+        bias_init_kwargs=flax.core.FrozenDict({
+            'tag_b': 'val_b',
+        }),
+    )
+    config.copy()
+    layer = config.make()
+    x = test_utils.random_sequence(2, 4, 8, 12)
+    with mock.patch.object(utils, 'shard_initializer') as mock_shard:
+      mock_shard.side_effect = lambda init, sharding, **kwargs: init
+      layer.init(key, x, training=False)
+      self.assertEqual(mock_shard.call_count, 2)
+      kernel_call, bias_call = mock_shard.call_args_list
+      self.assertFalse(kernel_call.kwargs['projectable'])
+      self.assertEqual(kernel_call.kwargs['tag_k'], 'val_k')
+      self.assertEqual(bias_call.kwargs['tag_b'], 'val_b')
 
 
 if __name__ == '__main__':

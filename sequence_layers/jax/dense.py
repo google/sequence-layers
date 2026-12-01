@@ -13,10 +13,12 @@
 # limitations under the License.
 """Dense layers."""
 
+from collections.abc import Callable
 import dataclasses
 import typing
-from typing import Callable, override
+from typing import Any, override
 
+import flax
 import flax.linen as nn
 import jax
 import jax.numpy as jnp
@@ -90,6 +92,12 @@ class Dense(
     # An optional name for the layer.
     name: str | None = None
     projectable: bool = True
+    # Extra kwargs to pass to `utils.shard_initializer` when creating the
+    # kernel initializer.
+    kernel_init_kwargs: flax.core.FrozenDict[str, Any] | None = None
+    # Extra kwargs to pass to `utils.shard_initializer` when creating the
+    # bias initializer.
+    bias_init_kwargs: flax.core.FrozenDict[str, Any] | None = None
     # Optional quantization provider for quantization aware training.
     quantization_provider: types.QuantizationProviderT | None = None
 
@@ -162,13 +170,18 @@ class Dense(
     kernel_init = utils.shard_initializer(
         self.config.kernel_init,
         self.config.kernel_sharding,
-        projectable=self.config.projectable,
-        axes_types=(meta.AxisType.FANIN, None),
+        **{
+            'projectable': self.config.projectable,
+            'axes_types': (meta.AxisType.FANIN, None),
+            **(self.config.kernel_init_kwargs or {}),
+        },
     )
     bias_init = None
     if self.config.use_bias:
       bias_init = utils.shard_initializer(
-          self.config.bias_init, self.config.bias_sharding
+          self.config.bias_init,
+          self.config.bias_sharding,
+          **(self.config.bias_init_kwargs or {}),
       )
 
     return apply_fn(
@@ -223,6 +236,12 @@ class DenseShaped(types.Stateless, utils.EinsumCommon):
     # An optional name for the layer.
     name: str | None = None
     projectable: bool = True
+    # Extra kwargs to pass to `utils.shard_initializer` when creating the
+    # kernel initializer.
+    kernel_init_kwargs: flax.core.FrozenDict[str, Any] | None = None
+    # Extra kwargs to pass to `utils.shard_initializer` when creating the
+    # bias initializer.
+    bias_init_kwargs: flax.core.FrozenDict[str, Any] | None = None
     # Optional callable that returns a jnp.einsum-compatible function to use
     # instead of jnp.einsum. For example, to enable quantization aware training.
     einsum_factory: types.EinsumFactoryT | None = None
@@ -313,13 +332,18 @@ class DenseShaped(types.Stateless, utils.EinsumCommon):
     kernel_init = utils.shard_initializer(
         self.config.kernel_init,
         self.config.kernel_sharding,
-        projectable=self.config.projectable,
-        axes_types=axes_types,
+        **{
+            'projectable': self.config.projectable,
+            'axes_types': axes_types,
+            **(self.config.kernel_init_kwargs or {}),
+        },
     )
     bias_init = None
     if self.config.use_bias:
       bias_init = utils.shard_initializer(
-          self.config.bias_init, self.config.bias_sharding
+          self.config.bias_init,
+          self.config.bias_sharding,
+          **(self.config.bias_init_kwargs or {}),
       )
 
     return apply_fn(
@@ -400,6 +424,13 @@ class EinsumDense(
     bias_sharding: types.Sharding | None = None
     # An optional name for the layer.
     name: str | None = None
+    projectable: bool = True
+    # Extra kwargs to pass to `utils.shard_initializer` when creating the
+    # kernel initializer.
+    kernel_init_kwargs: flax.core.FrozenDict[str, Any] | None = None
+    # Extra kwargs to pass to `utils.shard_initializer` when creating the
+    # bias initializer.
+    bias_init_kwargs: flax.core.FrozenDict[str, Any] | None = None
     # Optional callable that returns a jnp.einsum-compatible function to use
     # instead of jnp.einsum. For example, to enable quantization aware training.
     einsum_factory: types.EinsumFactoryT | None = None
@@ -549,13 +580,18 @@ class EinsumDense(
     kernel_init = utils.shard_initializer(
         self.config.kernel_init,
         self.config.kernel_sharding,
-        projectable=True,
-        axes_types=tuple(axes_types),
+        **{
+            'projectable': self.config.projectable,
+            'axes_types': tuple(axes_types),
+            **(self.config.kernel_init_kwargs or {}),
+        },
     )
     bias_init = None
     if bias_shape is not None:
       bias_init = utils.shard_initializer(
-          self.config.bias_init, self.config.bias_sharding
+          self.config.bias_init,
+          self.config.bias_sharding,
+          **(self.config.bias_init_kwargs or {}),
       )
 
     return apply_fn(

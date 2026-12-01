@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+from unittest import mock
 from absl.testing import parameterized
 import chex
 import flax
@@ -276,6 +277,33 @@ class SequenceEmbeddingTest(test_utils.SequenceLayerTest):
             }
         },
     )
+
+  def test_embedding_init_kwargs(self):
+    key = jax.random.PRNGKey(1234)
+    num_steps, dim, num_embeddings = 16, 32, 10
+    config = time_varying.SequenceEmbedding.Config(
+        dimension=dim,
+        num_embeddings_per_step=num_embeddings,
+        num_steps=num_steps,
+        projectable=False,
+        embedding_init_kwargs=flax.core.FrozenDict({
+            'tag_a': 'custom_val',
+            'tag_b': 123,
+        }),
+    )
+    config.copy()
+    layer = config.make()
+    x = test_utils.random_sequence(
+        2, 4, dtype=jnp.int32, low=0, high=num_embeddings - 1
+    )
+    with mock.patch.object(utils, 'shard_initializer') as mock_shard:
+      mock_shard.side_effect = lambda init, sharding, **kwargs: init
+      layer.init(key, x, training=False)
+      mock_shard.assert_called_once()
+      _, kwargs = mock_shard.call_args
+      self.assertFalse(kwargs['projectable'])
+      self.assertEqual(kwargs['tag_a'], 'custom_val')
+      self.assertEqual(kwargs['tag_b'], 123)
 
 
 class SequenceDenseTest(test_utils.SequenceLayerTest):
@@ -553,6 +581,32 @@ class SequenceDenseTest(test_utils.SequenceLayerTest):
     self.assertAllEqual(
         y_valid_oob.values[0, 5], jnp.zeros_like(y_valid_oob.values[0, 5])
     )
+
+  def test_init_kwargs(self):
+    key = jax.random.PRNGKey(1234)
+    num_steps, input_dim, output_dim = 16, 128, 256
+    config = time_varying.SequenceDense.Config(
+        features=output_dim,
+        num_steps=num_steps,
+        projectable=False,
+        kernel_init_kwargs=flax.core.FrozenDict({
+            'tag_k': 'val_k',
+        }),
+        bias_init_kwargs=flax.core.FrozenDict({
+            'tag_b': 'val_b',
+        }),
+    )
+    config.copy()
+    layer = config.make()
+    x = test_utils.random_sequence(2, 4, input_dim)
+    with mock.patch.object(utils, 'shard_initializer') as mock_shard:
+      mock_shard.side_effect = lambda init, sharding, **kwargs: init
+      layer.init(key, x, training=False)
+      self.assertEqual(mock_shard.call_count, 2)
+      kernel_call, bias_call = mock_shard.call_args_list
+      self.assertFalse(kernel_call.kwargs['projectable'])
+      self.assertEqual(kernel_call.kwargs['tag_k'], 'val_k')
+      self.assertEqual(bias_call.kwargs['tag_b'], 'val_b')
 
 
 class MaskedDenseTest(test_utils.SequenceLayerTest):
@@ -1254,6 +1308,31 @@ class SequenceAffineTest(test_utils.SequenceLayerTest):
     self.assertAllEqual(
         y_valid_oob.values[0, 5], jnp.zeros_like(y_valid_oob.values[0, 5])
     )
+
+  def test_init_kwargs(self):
+    key = jax.random.PRNGKey(1234)
+    num_steps = 8
+    x = test_utils.random_sequence(2, 4, 5)
+    config = time_varying.SequenceAffine.Config(
+        num_steps=num_steps,
+        use_scale=True,
+        use_bias=True,
+        scale_init_kwargs=flax.core.FrozenDict({
+            'tag_scale': 'scale_val',
+        }),
+        bias_init_kwargs=flax.core.FrozenDict({
+            'tag_bias': 'bias_val',
+        }),
+    )
+    config.copy()
+    layer = config.make()
+    with mock.patch.object(utils, 'shard_initializer') as mock_shard:
+      mock_shard.side_effect = lambda init, sharding, **kwargs: init
+      layer.init(key, x, training=False)
+      self.assertEqual(mock_shard.call_count, 2)
+      scale_call, bias_call = mock_shard.call_args_list
+      self.assertEqual(scale_call.kwargs['tag_scale'], 'scale_val')
+      self.assertEqual(bias_call.kwargs['tag_bias'], 'bias_val')
 
 
 if __name__ == '__main__':

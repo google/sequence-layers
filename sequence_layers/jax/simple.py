@@ -24,6 +24,7 @@ from typing import Any, Callable, Sequence as TypingSequence
 
 from absl import logging
 import einops
+import flax
 import flax.core
 import flax.linen as nn
 import jax
@@ -227,6 +228,12 @@ class Affine(types.PreservesType, types.Stateless):
     scale_sharding: types.Sharding | None = None
     # Optional sharding for the bias.
     bias_sharding: types.Sharding | None = None
+    # Extra kwargs to pass to `utils.shard_initializer` when creating the
+    # scale initializer.
+    scale_init_kwargs: flax.core.FrozenDict[str, Any] | None = None
+    # Extra kwargs to pass to `utils.shard_initializer` when creating the
+    # bias initializer.
+    bias_init_kwargs: flax.core.FrozenDict[str, Any] | None = None
 
     # An optional name for the layer.
     name: str | None = None
@@ -243,14 +250,18 @@ class Affine(types.PreservesType, types.Stateless):
     cfg = self.config
     if cfg.use_scale:
       scale_init = utils.shard_initializer(
-          self.config.scale_init, self.config.scale_sharding
+          self.config.scale_init,
+          self.config.scale_sharding,
+          **(self.config.scale_init_kwargs or {}),
       )
       self.scale = self.param(
           'scale', scale_init, self.config.shape, cfg.param_dtype
       )
     if cfg.use_bias:
       bias_init = utils.shard_initializer(
-          self.config.bias_init, self.config.bias_sharding
+          self.config.bias_init,
+          self.config.bias_sharding,
+          **(self.config.bias_init_kwargs or {}),
       )
       self.bias = self.param(
           'bias', bias_init, self.config.shape, cfg.param_dtype
