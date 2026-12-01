@@ -151,7 +151,6 @@ class IFFTTest(SpectralLayerTest):
     )
     self.assert_spectral_layer(
         self.sl.IFFT.Config(
-            fft_length,
             frame_length=frame_length,
             axis=axis,
             padding=padding,
@@ -272,11 +271,9 @@ class FFTInverseTTest(test_utils_spec.SequenceLayerTest):
     shape, axis = shape_axis
     if mode == 'rfft':
       fwd_cls = self.sl.RFFT.Config
-      bwd_cls = self.sl.IRFFT.Config
       dtype = self.xp.float32
     else:
       fwd_cls = self.sl.FFT.Config
-      bwd_cls = self.sl.IFFT.Config
       dtype = self.xp.complex64
 
     x = self.random_sequence(*shape, dtype=dtype)
@@ -286,16 +283,22 @@ class FFTInverseTTest(test_utils_spec.SequenceLayerTest):
         x,
     )
     y_a = forward.layer(x, training=False)
-    backward = self.init_layer(
-        bwd_cls(
-            fft_length,
-            frame_length=frame_length,
-            axis=axis,
-            padding=padding,
-            name='backward',
-        ).make(),
-        y_a,
-    )
+    if mode == 'rfft':
+      bwd_config = self.sl.IRFFT.Config(
+          fft_length,
+          frame_length=frame_length,
+          axis=axis,
+          padding=padding,
+          name='backward',
+      )
+    else:
+      bwd_config = self.sl.IFFT.Config(
+          frame_length=frame_length,
+          axis=axis,
+          padding=padding,
+          name='backward',
+      )
+    backward = self.init_layer(bwd_config.make(), y_a)
     y_ba = backward.layer(y_a, training=False)
     y_aba = forward.layer(y_ba, training=False)
     y_baba = backward.layer(y_aba, training=False)

@@ -1023,7 +1023,6 @@ class IFFT(
   class Config(types.SequenceLayerConfig, spec.IFFT.Config):
     """Configuration for IFFT."""
 
-    fft_length: int | None = None
     # Output length along axis after padding or trimming; None keeps input size.
     frame_length: int | None = None
     axis: int = -1
@@ -1033,7 +1032,7 @@ class IFFT(
 
     def __post_init__(self) -> None:
       super().__post_init__()
-      _validate_fft_params(self.fft_length, self.padding)
+      _validate_fft_params(None, self.padding)
       if self.frame_length is not None and self.frame_length <= 0:
         raise ValueError(
             f'frame_length must be positive, got: {self.frame_length}'

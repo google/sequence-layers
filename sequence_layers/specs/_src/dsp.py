@@ -173,7 +173,6 @@ class IFFT[
   class Config(types_spec.SequenceLayerConfig):
     """Configuration for IFFT."""
 
-    fft_length: int | None = None
     # Output length along axis after padding or trimming; None keeps input size.
     frame_length: int | None = None
     axis: int = -1

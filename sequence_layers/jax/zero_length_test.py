@@ -481,7 +481,7 @@ def _make_all_layer_cases() -> tuple[_ZeroLengthCase, ...]:
       ),
       _ZeroLengthCase(
           'IFFT',
-          sl.IFFT.Config(8),
+          sl.IFFT.Config(frame_length=8),
           input_spec=sl.ShapeDType((2, 8, 8), jnp.complex64),
       ),
       _ZeroLengthCase(

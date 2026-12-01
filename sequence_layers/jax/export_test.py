@@ -254,7 +254,7 @@ class ExportTest(test_utils.SequenceLayerTest):
       [sl.GroupNormalization.Config(num_groups=2, cumulative=True)],
       [sl.GRU.Config(8)],
       # IFFT and IRFFT are not supported.
-      # [sl.IFFT.Config(8), sl.ShapeDType((1, 5, 8), jnp.complex64)],
+      # [sl.IFFT.Config(), sl.ShapeDType((1, 5, 8), jnp.complex64)],
       # [sl.IRFFT.Config(8), sl.ShapeDType((1, 5, 8), jnp.complex64)],
       [sl.Identity.Config()],
       # IRFFT is not supported.

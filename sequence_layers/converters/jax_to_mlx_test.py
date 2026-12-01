@@ -834,14 +834,12 @@ _DSP_CONVERSION_CASES = {
     ),
     'IFFT': (
         jax_dsp.IFFT.Config(
-            fft_length=16,
             frame_length=12,
             axis=-1,
             padding='right',
             name='ifft',
         ),
         mlx_dsp.IFFT.Config(
-            fft_length=16,
             frame_length=12,
             axis=-1,
             padding='right',

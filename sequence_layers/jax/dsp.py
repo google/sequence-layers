@@ -702,9 +702,8 @@ class FFTBase(types.Stateless, metaclass=abc.ABCMeta):
     pass
 
   @property
-  @abc.abstractmethod
   def _fft_length(self) -> int | None:
-    pass
+    return None
 
   @property
   @abc.abstractmethod
@@ -847,7 +846,6 @@ class IFFT(
   class Config(types.SequenceLayerConfig, spec.IFFT.Config):
     """Config for IFFT."""
 
-    fft_length: int | None = None
     frame_length: int | None = None
     axis: int = -1
     padding: FFTPaddingString = _DEFAULT_FFT_PADDING
@@ -857,7 +855,7 @@ class IFFT(
     @override
     def __post_init__(self):
       super().__post_init__()
-      _validate(self.fft_length, self.padding)
+      _validate(None, self.padding)
       if self.frame_length is not None and self.frame_length <= 0:
         raise ValueError(
             f'frame_length must be positive, got: {self.frame_length}'
@@ -870,7 +868,7 @@ class IFFT(
   config: Config
 
   def setup(self) -> None:
-    _validate(self.config.fft_length, self.config.padding)
+    _validate(None, self.config.padding)
     if self.config.frame_length is not None and self.config.frame_length <= 0:
       raise ValueError(
           f'frame_length must be positive, got: {self.config.frame_length}'
@@ -895,11 +893,6 @@ class IFFT(
   @override
   def _axis(self) -> int:
     return self.config.axis
-
-  @property
-  @override
-  def _fft_length(self) -> int | None:
-    return self.config.fft_length
 
   @property
   @override
