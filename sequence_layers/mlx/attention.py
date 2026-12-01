@@ -1931,13 +1931,11 @@ class LocalDotProductSelfAttention(DotProductSelfAttention):
     def make(self) -> 'LocalDotProductSelfAttention':
       return LocalDotProductSelfAttention.from_config(self)
 
-  def __init__(self, *, block_size_config: int = 1, **kwargs):
+  def __init__(self, **kwargs):
     super().__init__(**kwargs)
-    self._block_size_config = block_size_config
-
-  @property
-  def block_size(self):
-    return self._block_size_config
+    # NOTE: `config.block_size` is the local-attention block width used by the
+    # JAX implementation. It is not the layer's step granularity, so this
+    # layer keeps the base-class `block_size` of 1 (as the JAX layer does).
 
   @classmethod
   def from_config(cls, config):
@@ -1981,7 +1979,6 @@ class DeferredLocalDotProductSelfAttention(types.Emitting):
         max_past_horizon=self._config.max_past_horizon,
         max_future_horizon=self._config.max_future_horizon,
         use_bias=self._config.use_bias,
-        block_size_config=self._config.block_size,
         query_scale=getattr(self._config, 'query_scale', None),
         per_dim_scale=getattr(self._config, 'per_dim_scale', False),
         compute_dtype=compute_dtype,
@@ -2009,10 +2006,6 @@ class DeferredLocalDotProductSelfAttention(types.Emitting):
     mph = self._config.max_past_horizon
     mfh = self._config.max_future_horizon
     return mph >= 0 and mfh >= 0
-
-  @property
-  def block_size(self):
-    return self._config.block_size
 
   @property
   def input_latency(self):

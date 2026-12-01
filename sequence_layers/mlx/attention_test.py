@@ -532,7 +532,6 @@ class LocalDotProductSelfAttentionTest(parameterized.TestCase):
         num_heads=4,
         units_per_head=4,
         max_past_horizon=8,
-        block_size_config=2,
     )
     test_utils.verify_contract(self, layer, (16,), atol=1e-4, rtol=1e-4)
     # Also test with time > max_past_horizon to exercise ring buffer wrap.
@@ -546,9 +545,8 @@ class LocalDotProductSelfAttentionTest(parameterized.TestCase):
         num_heads=2,
         units_per_head=4,
         max_past_horizon=4,
-        block_size_config=4,
     )
-    self.assertEqual(layer.block_size, 4)
+    self.assertEqual(layer.block_size, 1)
 
   def test_with_future_horizon(self):
     layer = attention.LocalDotProductSelfAttention(
@@ -557,7 +555,6 @@ class LocalDotProductSelfAttentionTest(parameterized.TestCase):
         units_per_head=4,
         max_past_horizon=4,
         max_future_horizon=2,
-        block_size_config=1,
     )
     self.assertEqual(layer.input_latency, 2)
     test_utils.verify_contract(
@@ -570,7 +567,6 @@ class LocalDotProductSelfAttentionTest(parameterized.TestCase):
         num_heads=2,
         units_per_head=4,
         max_past_horizon=8,
-        block_size_config=1,
         attention_logits_soft_cap=50.0,
     )
     test_utils.verify_contract(self, layer, (8,), atol=1e-4, rtol=1e-4)
@@ -584,7 +580,6 @@ class LocalDotProductSelfAttentionTest(parameterized.TestCase):
         num_heads=2,
         units_per_head=4,
         max_past_horizon=8,
-        block_size_config=1,
         query_network=rope,
         key_network=position.ApplyRotaryPositionalEncoding(
             max_wavelength=10000.0, axis=-1
@@ -598,7 +593,6 @@ class LocalDotProductSelfAttentionTest(parameterized.TestCase):
         num_heads=4,
         units_per_head=8,
         max_past_horizon=8,
-        block_size_config=2,
     )
     self.assertEqual(layer.get_output_shape((16,)), (4, 8))
 
@@ -619,7 +613,7 @@ class LocalDotProductSelfAttentionTest(parameterized.TestCase):
         mlx_layer,
         attention.DeferredLocalDotProductSelfAttention,
     )
-    self.assertEqual(mlx_layer.block_size, 2)
+    self.assertEqual(mlx_layer.block_size, 1)
 
     x = test_utils.random_sequence(1, 8, 8)
     y = mlx_layer.layer(x)
