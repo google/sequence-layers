@@ -24,7 +24,7 @@ from sequence_layers.jax._src import types
 from sequence_layers.jax.attention import common
 
 
-class GmmAttention(types.PreservesType, types.Emitting):
+class GmmAttention(types.Emitting):
   """A multi-headed Gaussian-mixture attention layer.
 
   Uses GMMs to model the probability distribution of where to focus attention
@@ -147,14 +147,37 @@ class GmmAttention(types.PreservesType, types.Emitting):
       training: bool,
       constants: types.Constants | None = None,
   ) -> types.State:
+    if not utils.is_floating(input_spec.dtype):
+      raise ValueError(
+          f'{type(self).__name__} requires a floating-point input dtype, got'
+          f' {input_spec.dtype=}.'
+      )
     if self.config.monotonic:
+      position_dtype = self._mlp_output.get_output_dtype(
+          self._mlp_hidden.get_output_dtype(
+              input_spec.dtype, constants=constants
+          ),
+          constants=constants,
+      )
       # Start from zero positions.
       return jnp.zeros(
           [batch_size, 1, self.config.num_heads, self.config.num_components],
-          input_spec.dtype,
+          position_dtype,
       )
     else:
       return ()
+
+  @nn.nowrap
+  def _get_param_dtype(self) -> types.DType:
+    if (
+        self.scope is not None
+        and not self.is_initializing()
+        and self.scope.variables()
+    ):
+      leaves = jax.tree_util.tree_leaves(self.scope.variables())
+      if leaves:
+        return utils.get_promoted_dtype(*(v.dtype for v in leaves))
+    return jnp.float32
 
   @nn.nowrap
   def get_output_dtype(
@@ -163,13 +186,24 @@ class GmmAttention(types.PreservesType, types.Emitting):
       *,
       constants: types.Constants | None = None,
   ) -> types.DType:
-    del constants
     if not utils.is_floating(input_dtype):
       raise ValueError(
           f'{type(self).__name__} requires a floating-point input dtype, got'
           f' {input_dtype=}.'
       )
-    return input_dtype
+    source_dtype = (
+        common.get_source(self, self.config.source_name, constants).dtype
+        if constants is not None and self.config.source_name in constants
+        else None
+    )
+    if source_dtype is not None and not utils.is_floating(source_dtype):
+      raise ValueError(
+          f'{type(self).__name__} requires a floating-point source dtype, got'
+          f' {source_dtype=}.'
+      )
+    return utils.get_promoted_dtype(
+        input_dtype, source_dtype, self._get_param_dtype()
+    )
 
   @nn.nowrap
   def get_output_shape(
@@ -284,6 +318,8 @@ class GmmAttention(types.PreservesType, types.Emitting):
     if query.values.ndim != 3:
       raise ValueError(f'Expected [b, 1, d] inputs, got: {query.values.shape}.')
 
+    query = query.mask_invalid()
+    source = source.mask_invalid()
     query_time = query.values.shape[1]
     if self.config.monotonic:
       assert (
@@ -315,7 +351,12 @@ class GmmAttention(types.PreservesType, types.Emitting):
     # attention_weights: [b, query_time, num_heads, source_time]
     # new_position: [b, q, num_heads, num_components]
     attention_weights, new_position = self._eval_gmm_pdfs(
-        source, prior_logits, offset_logits, scale_logits, prev_position
+        source,
+        prior_logits,
+        offset_logits,
+        scale_logits,
+        prev_position,
+        query_mask=query.mask,
     )
 
     # Expand source mask for broadcasting to
@@ -359,6 +400,7 @@ class GmmAttention(types.PreservesType, types.Emitting):
       scale_logits: jax.Array,
       prev_position: types.State,
       normalize=True,
+      query_mask: jax.Array | None = None,
   ) -> tuple[jax.Array, jax.Array]:
     """Evaluate the location GMMs on all encoder positions.
 
@@ -373,6 +415,8 @@ class GmmAttention(types.PreservesType, types.Emitting):
       scale_logits: [b, query_time, num_heads, num_components].
       prev_position: [b, 1, num_heads, num_components].
       normalize: Whether to normalize the attention probabilities.
+      query_mask: Optional [b, query_time] boolean mask for gating monotonic
+        position updates on valid query timesteps.
 
     Returns:
       attention_weights: Shaped [b, query_time, num_heads, source_time],
@@ -416,6 +460,12 @@ class GmmAttention(types.PreservesType, types.Emitting):
           [None, 1, self.config.num_heads, self.config.num_components],
       )
       new_position = prev_position + position_offset
+      if query_mask is not None:
+        new_position = jnp.where(
+            query_mask[:, :, jnp.newaxis, jnp.newaxis],
+            new_position,
+            prev_position,
+        )
       utils.assert_is_compatible_with(
           new_position.shape,
           [None, 1, self.config.num_heads, self.config.num_components],

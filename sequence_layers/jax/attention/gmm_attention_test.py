@@ -73,7 +73,9 @@ class GmmAttentionTest(test_utils.SequenceLayerTest):
     )
 
     for time in [11, 12]:
-      x = test_utils.random_sequence(batch_size, time, channels)
+      x = test_utils.random_sequence(
+          batch_size, time, channels, random_mask=True
+      )
       self.assertEqual(
           l.get_output_shape_for_sequence(x, constants=constants),
           (num_heads, source_channels),
@@ -83,6 +85,7 @@ class GmmAttentionTest(test_utils.SequenceLayerTest):
           x,
           training=False,
           constants=constants,
+          pad_constants=True,
           atol=1e-5,
           rtol=1e-5,
           grad_atol=1e-5,
@@ -196,6 +199,158 @@ class GmmAttentionTest(test_utils.SequenceLayerTest):
       self.assertTrue(getattr(hidden_kernel, 'projectable'))
       self.assertTrue(getattr(output_kernel, 'projectable'))
       self.assertFalse(getattr(output_bias, 'projectable'))
+
+  @parameterized.product(
+      input_dtype=(jnp.bfloat16, jnp.float16),
+      monotonic=(True, False),
+  )
+  def test_low_precision_inputs(self, input_dtype, monotonic):
+    key = jax.random.PRNGKey(1234)
+    batch_size, time, channels = 2, 6, 3
+    source_time, source_channels = 7, 4
+    source_name = 'source'
+    layer = gmm_attention.GmmAttention.Config(
+        source_name=source_name,
+        num_heads=2,
+        units_per_head=4,
+        num_components=3,
+        monotonic=monotonic,
+        precision=jax.lax.Precision.HIGHEST,
+    ).make()
+    self.assertEqual(layer.get_output_dtype(input_dtype), jnp.float32)
+
+    source = test_utils.random_sequence(
+        batch_size,
+        source_time,
+        source_channels,
+        dtype=input_dtype,
+        random_mask=True,
+    )
+    constants = {source_name: source}
+    x = test_utils.random_sequence(
+        batch_size, time, channels, dtype=input_dtype, random_mask=True
+    )
+    bound = self.init_and_bind_layer(key, layer, x, constants=constants)
+    self.assertEqual(
+        bound.get_output_dtype(input_dtype, constants=constants), jnp.float32
+    )
+    self.verify_contract(
+        bound,
+        x,
+        training=False,
+        constants=constants,
+        pad_constants=True,
+        atol=1e-2,
+        rtol=1e-2,
+        grad_atol=5e-2,
+        grad_rtol=5e-2,
+    )
+
+    low_prec_vars = test_utils.cast_from_to(
+        bound.variables, jnp.float32, input_dtype
+    )
+    bound_low = layer.bind(low_prec_vars)
+    self.assertEqual(
+        bound_low.get_output_dtype(input_dtype, constants=constants),
+        input_dtype,
+    )
+    y_low = bound_low.layer(x, training=False, constants=constants)
+    self.assertEqual(y_low.dtype, input_dtype)
+
+  @parameterized.parameters(True, False)
+  def test_masked_source_nan_and_inf_do_not_leak(self, monotonic):
+    key = jax.random.PRNGKey(42)
+    source_name = 'source'
+    layer = gmm_attention.GmmAttention.Config(
+        source_name=source_name,
+        num_heads=2,
+        units_per_head=3,
+        num_components=2,
+        monotonic=monotonic,
+    ).make()
+
+    q = test_utils.random_sequence(2, 4, 3, random_mask=False)
+    src_clean = test_utils.random_sequence(
+        2, 5, 4, random_lengths=False
+    ).pad_time(0, 2, valid=False)
+    bound = self.init_and_bind_layer(
+        key, layer, q, constants={source_name: src_clean}
+    )
+    y_clean = bound.layer(
+        q, training=False, constants={source_name: src_clean}
+    ).mask_invalid()
+
+    for bad_val in (jnp.nan, jnp.inf):
+      src_bad = src_clean.mask_invalid(bad_val)
+      y_layer = bound.layer(
+          q, training=False, constants={source_name: src_bad}
+      ).mask_invalid()
+      self.assertFalse(bool(jnp.isnan(y_layer.values).any()))
+      self.assertFalse(bool(jnp.isinf(y_layer.values).any()))
+      self.assertSequencesClose(y_clean, y_layer)
+
+      state = bound.get_initial_state(
+          2, q.channel_spec, training=False, constants={source_name: src_bad}
+      )
+      y_step, _ = bound.step(
+          q[:, :1], state, training=False, constants={source_name: src_bad}
+      )
+      y_step = y_step.mask_invalid()
+      self.assertFalse(bool(jnp.isnan(y_step.values).any()))
+      self.assertFalse(bool(jnp.isinf(y_step.values).any()))
+
+  def test_monotonic_state_unchanged_on_invalid_query_steps(self):
+    key = jax.random.PRNGKey(7)
+    source_name = 'source'
+    layer = gmm_attention.GmmAttention.Config(
+        source_name=source_name,
+        num_heads=2,
+        units_per_head=3,
+        num_components=2,
+        monotonic=True,
+        init_offset_bias=1.0,
+    ).make()
+
+    src = test_utils.random_sequence(1, 6, 3, random_lengths=False)
+    constants = {source_name: src}
+    q_valid = test_utils.random_sequence(1, 2, 2, random_lengths=False)
+    bound = self.init_and_bind_layer(key, layer, q_valid, constants=constants)
+
+    # Compact valid queries [q0, q1] vs queries with invalid holes
+    # [q0, hole, hole, q1].
+    y_compact = bound.layer(q_valid, training=False, constants=constants)
+
+    q_hole_0 = q_valid[:, :1]
+    q_hole_invalid = (
+        test_utils.random_sequence(1, 0, 2, random_lengths=False)
+        .pad_time(0, 2, valid=False)
+        .mask_invalid(jnp.nan)
+    )
+    q_hole_1 = q_valid[:, 1:2]
+    q_with_holes = q_hole_0.concatenate(q_hole_invalid).concatenate(q_hole_1)
+
+    s0 = bound.get_initial_state(
+        1, q_valid.channel_spec, training=False, constants=constants
+    )
+    y0, s1 = bound.step(q_hole_0, s0, training=False, constants=constants)
+    _, s2 = bound.step(
+        q_hole_invalid[:, :1], s1, training=False, constants=constants
+    )
+    _, s3 = bound.step(
+        q_hole_invalid[:, 1:2], s2, training=False, constants=constants
+    )
+    self.assertAllEqual(s1, s2)
+    self.assertAllEqual(s1, s3)
+    y1, _ = bound.step(q_hole_1, s3, training=False, constants=constants)
+
+    self.assertAllClose(y0.values, y_compact.values[:, :1])
+    self.assertAllClose(y1.values, y_compact.values[:, 1:2])
+
+    y_holes_layer = bound.layer(
+        q_with_holes, training=False, constants=constants
+    )
+    self.assertAllClose(y_holes_layer.values[:, :1], y_compact.values[:, :1])
+    self.assertAllClose(y_holes_layer.values[:, 3:4], y_compact.values[:, 1:2])
 
 
 if __name__ == '__main__':
