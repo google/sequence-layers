@@ -772,6 +772,8 @@ class RGLRU(types.SequenceLayer):
   def merged_to_complex(
       self,
       x: jt.Float[jt.ArrayT, '*b'],
+      *,
+      use_custom_complex: bool,
   ) -> _RealOrComplex:
     """Returns a (complex) array from a merged array.
 
@@ -781,6 +783,8 @@ class RGLRU(types.SequenceLayer):
 
     Args:
       x: The merged array.
+      use_custom_complex: Whether to use `complex_lib.Complex` instead of a
+        native JAX complex array.
 
     Returns:
       A (complex) array represented by `x`.
@@ -789,32 +793,39 @@ class RGLRU(types.SequenceLayer):
       return x
 
     assert x.shape[-1] % 2 == 0
-    return self.real_imag_complex(*jnp.split(x, 2, axis=-1))
+    return self.real_imag_complex(
+        *jnp.split(x, 2, axis=-1), use_custom_complex=use_custom_complex
+    )
 
   @jt.typed
   def real_imag_complex(
       self,
       real: jt.Float[jt.ArrayT, '*b'],
       imag: jt.Float[jt.ArrayT, '*b'] | None,
+      *,
+      use_custom_complex: bool,
   ) -> _RealOrComplex:
     """Based on the settings, creates a (complex) number in the correct format.
 
     Args:
       real: The real part of the complex number.
       imag: The imaginary part of the complex number.
+      use_custom_complex: Whether to use `complex_lib.Complex` instead of a
+        native JAX complex array.
 
     Returns:
       The correct representation for a complex number. If `only_real=True`
       the function expects that `imag` is None and will directly return `real`.
-      When using `bfloat16` or Pallas a `complex_lib.Complex` is returned,
-      otherwise a native jax array with a complex type.
+      When `use_custom_complex` is True (e.g. `bfloat16`, `float16`, or Pallas),
+      a `complex_lib.Complex` is returned; otherwise a native JAX array with a
+      complex type.
     """
     if self.config.only_real:
       assert imag is None
       return real
 
     assert imag is not None
-    if self.use_custom_complex(real.dtype):
+    if use_custom_complex:
       return recurrentgemma.complex_lib.Complex(real, imag)
     else:
       return real + 1j * imag
@@ -954,12 +965,15 @@ class RGLRU(types.SequenceLayer):
         -8.0 * gate_a * recurrentgemma.complex_lib.softplus(a_real_param)
     )
 
+    use_custom_complex = self.use_custom_complex(x_values.dtype)
     a: _RealOrComplex
     if self.config.only_real:
       a = recurrentgemma.complex_lib.exp(log_a_real)
     else:
       log_a_imag = a_imag_param * gate_a
-      log_a_complex = self.real_imag_complex(log_a_real, log_a_imag)
+      log_a_complex = self.real_imag_complex(
+          log_a_real, log_a_imag, use_custom_complex=use_custom_complex
+      )
       # TODO(b/578058002): Collapse branches once recurrentgemma.complex_lib.exp
       # accepts the Real | Complex union directly.
       if isinstance(log_a_complex, recurrentgemma.complex_lib.Complex):
@@ -971,10 +985,12 @@ class RGLRU(types.SequenceLayer):
     # Real(log A) = log |A| therefore |A|^2 = e^(2*Real(log A))
     mag_a_squared = recurrentgemma.complex_lib.exp(2 * log_a_real)
 
-    x_complex = self.merged_to_complex(x_values)
+    x_complex = self.merged_to_complex(
+        x_values, use_custom_complex=use_custom_complex
+    )
 
     assert h.dtype == jnp.float32, h.dtype
-    h_complex = self.merged_to_complex(h)
+    h_complex = self.merged_to_complex(h, use_custom_complex=use_custom_complex)
 
     # Gate the input.
     gated_x = x_complex * gate_x

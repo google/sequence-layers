@@ -567,6 +567,243 @@ class RGLRUTest(test_utils.SequenceLayerTest):
             getattr(kernel, 'axes_types'), (None, meta.AxisType.FANIN, None)
         )
 
+  @parameterized.parameters(
+      *(
+          (cfg, False)
+          for cfg in (
+              {
+                  'param_dtype': jnp.bfloat16,
+                  'input_dtype': jnp.bfloat16,
+                  'compute_dtype': jnp.bfloat16,
+              },
+              {
+                  'param_dtype': jnp.float32,
+                  'input_dtype': jnp.bfloat16,
+                  'compute_dtype': jnp.bfloat16,
+              },
+              {
+                  'param_dtype': jnp.float32,
+                  'input_dtype': jnp.float32,
+                  'compute_dtype': jnp.bfloat16,
+              },
+              {
+                  'param_dtype': jnp.bfloat16,
+                  'input_dtype': jnp.bfloat16,
+                  'compute_dtype': None,
+              },
+              {
+                  'param_dtype': jnp.float16,
+                  'input_dtype': jnp.float16,
+                  'compute_dtype': jnp.float16,
+              },
+              {
+                  'param_dtype': jnp.float32,
+                  'input_dtype': jnp.float16,
+                  'compute_dtype': jnp.float16,
+              },
+              {
+                  'param_dtype': jnp.float32,
+                  'input_dtype': jnp.float32,
+                  'compute_dtype': jnp.float16,
+              },
+              {
+                  'param_dtype': jnp.float16,
+                  'input_dtype': jnp.float16,
+                  'compute_dtype': None,
+              },
+          )
+      ),
+      (
+          {
+              'param_dtype': jnp.bfloat16,
+              'input_dtype': jnp.bfloat16,
+              'compute_dtype': None,
+          },
+          True,
+      ),
+      (
+          {
+              'param_dtype': jnp.float16,
+              'input_dtype': jnp.float16,
+              'compute_dtype': jnp.float16,
+          },
+          True,
+      ),
+  )
+  def test_dtypes(self, dtype_cfg, only_real):
+    param_dtype = dtype_cfg['param_dtype']
+    input_dtype = dtype_cfg['input_dtype']
+    compute_dtype = dtype_cfg['compute_dtype']
+    key = jax.random.PRNGKey(1234)
+    batch_size, time, units, num_heads = 2, 4, 4, 2
+    l = recurrent.RGLRU.Config(
+        units=units,
+        num_heads=num_heads,
+        scan_type='linear_native',
+        only_real=only_real,
+        param_dtype=param_dtype,
+        compute_dtype=compute_dtype,
+        name='rglru_dtypes',
+    ).make()
+
+    x_init = test_utils.random_sequence(batch_size, 1, units, dtype=input_dtype)
+    l = self.init_and_bind_layer(key, l, x_init)
+    h0, idx0 = l.get_initial_state(
+        batch_size, x_init.channel_spec, training=False
+    )
+    self.assertEqual(h0.dtype, jnp.float32)
+    self.assertEqual(idx0.position.dtype, jnp.int32)
+
+    x = test_utils.random_sequence(
+        batch_size, time, units, dtype=input_dtype, random_mask=False
+    )
+    out_dtype = l.get_output_dtype(input_dtype)
+    tol = 2e-2 if out_dtype in (jnp.bfloat16, jnp.float16) else 1e-6
+
+    y = self.verify_contract(
+        l,
+        x,
+        training=False,
+        rtol=tol,
+        atol=tol,
+        **test_utils.get_grad_tols(l, x, param_dtype, compute_dtype),
+        jit=False,
+    )
+    self.assertEqual(y.dtype, out_dtype)
+
+    variables = flax.core.meta.unbox(l.variables)
+    reference_layer = recurrentgemma.layers.RGLRU(
+        width=units,
+        num_heads=num_heads,
+        scan_type=l._scan_type,
+        dtype=compute_dtype,
+        param_dtype=param_dtype,
+        only_real=only_real,
+    )
+    reference_params = {
+        'params': {
+            'a_param': variables['params']['a_param'],
+            'input_gate': {
+                'w': variables['params']['input_gate']['kernel'],
+                'b': variables['params']['input_gate']['bias'],
+            },
+            'a_gate': {
+                'w': variables['params']['a_gate']['kernel'],
+                'b': variables['params']['a_gate']['bias'],
+            },
+        }
+    }
+    if not only_real:
+      reference_params['params']['a_imag_param'] = variables['params'][
+          'a_imag_param'
+      ]
+    reference_layer = reference_layer.bind(reference_params)
+    segment_pos = jnp.tile(
+        jnp.arange(time, dtype=jnp.int32)[jnp.newaxis, :],
+        (batch_size, 1),
+    )
+    # recurrentgemma.layers.RGLRU crashes if a float32 cache is passed when
+    # only_real=False and compute dtype is bfloat16/float16; segment_pos[:, 0]
+    # == 0 already resets the initial state at t=0.
+    reference_cache = (
+        None
+        if out_dtype in (jnp.bfloat16, jnp.float16)
+        else reference_layer.init_cache(batch_size, units)
+    )
+    expected_values, _ = reference_layer(x.values, segment_pos, reference_cache)
+    y_expected = types.Sequence(expected_values, x.mask).mask_invalid()
+    self.assertSequencesClose(y, y_expected, rtol=tol, atol=tol)
+
+  @parameterized.product(
+      compute_dtype=(jnp.bfloat16, jnp.float16),
+      scan_type=('auto', 'associative_native'),
+  )
+  def test_complex_low_precision_scan_types(self, compute_dtype, scan_type):
+    key = jax.random.PRNGKey(1234)
+    batch_size, time, units, num_heads = 2, 4, 4, 1
+    unbound = recurrent.RGLRU.Config(
+        units=units,
+        num_heads=num_heads,
+        scan_type=scan_type,
+        only_real=False,
+        param_dtype=jnp.float32,
+        compute_dtype=compute_dtype,
+        name='rglru_complex_scan',
+    ).make()
+
+    x = test_utils.random_sequence(
+        batch_size, time, units, dtype=compute_dtype, random_mask=False
+    )
+    variables = jax.jit(lambda k, seq: unbound.init(k, seq, training=False))(
+        key, x[:, :1]
+    )
+    l = unbound.bind(variables)
+    tol = 2e-2
+    y = self.verify_contract(
+        l,
+        x,
+        training=False,
+        rtol=tol,
+        atol=tol,
+        **test_utils.get_grad_tols(l, x, jnp.float32, compute_dtype),
+        test_receptive_field=False,
+        jit=False,
+    )
+    self.assertEqual(y.dtype, compute_dtype)
+
+    y_jit = jax.jit(
+        lambda v, seq: unbound.apply(
+            v, seq, training=False, method=unbound.layer
+        )
+    )(variables, x).mask_invalid()
+    self.assertSequencesClose(y, y_jit, rtol=tol, atol=tol)
+
+    state0 = unbound.apply(
+        variables,
+        batch_size,
+        x.channel_spec,
+        training=False,
+        method=unbound.get_initial_state,
+    )
+    y_step0_jit, _ = jax.jit(
+        lambda v, seq, st: unbound.apply(
+            v, seq, st, training=False, method=unbound.step
+        )
+    )(variables, x[:, :1], state0)
+    self.assertSequencesClose(
+        y[:, :1], y_step0_jit.mask_invalid(), rtol=tol, atol=tol
+    )
+
+    unboxed = flax.core.meta.unbox(l.variables)
+    reference_layer = recurrentgemma.layers.RGLRU(
+        width=units,
+        num_heads=num_heads,
+        scan_type=l._scan_type,
+        dtype=compute_dtype,
+        param_dtype=jnp.float32,
+        only_real=False,
+    ).bind({
+        'params': {
+            'a_param': unboxed['params']['a_param'],
+            'a_imag_param': unboxed['params']['a_imag_param'],
+            'input_gate': {
+                'w': unboxed['params']['input_gate']['kernel'],
+                'b': unboxed['params']['input_gate']['bias'],
+            },
+            'a_gate': {
+                'w': unboxed['params']['a_gate']['kernel'],
+                'b': unboxed['params']['a_gate']['bias'],
+            },
+        }
+    })
+    segment_pos = jnp.tile(
+        jnp.arange(time, dtype=jnp.int32)[jnp.newaxis, :],
+        (batch_size, 1),
+    )
+    expected_values, _ = reference_layer(x.values, segment_pos)
+    y_expected = types.Sequence(expected_values, x.mask).mask_invalid()
+    self.assertSequencesClose(y, y_expected, rtol=tol, atol=tol)
+
 
 class CumulativeSumAcrossTimeTest(test_utils.SequenceLayerTest):
 
