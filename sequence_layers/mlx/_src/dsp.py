@@ -1342,14 +1342,12 @@ class STFT(
       )
       window = window * trim_mask
 
-    receptive_field_list = receptive_field_list[window > 0]
+    receptive_field_list = receptive_field_list[np.asarray(window) != 0]
     if receptive_field_list.size > 0:
-      rf_start: int | float = int(np.nanmin(receptive_field_list))
-      rf_end: int | float = int(np.nanmax(receptive_field_list))
-    else:
-      rf_start = np.inf
-      rf_end = -np.inf
-    return {0: (rf_start, rf_end)}
+      rf_start = int(np.nanmin(receptive_field_list))
+      rf_end = int(np.nanmax(receptive_field_list))
+      return {0: (rf_start, rf_end)}
+    return {0: None}
 
   @override
   def get_initial_state(

@@ -292,6 +292,35 @@ class STFTTest(test_utils_spec.SequenceLayerTest):
         rtol=1e-5,
     )
 
+  def test_stft_receptive_field_negative_and_zero_windows(self):
+    x = self.random_sequence(2, 12, low_length=4)
+    stft_neg = self.init_layer(
+        self.sl.STFT.Config(
+            frame_length=4,
+            frame_step=2,
+            fft_length=4,
+            time_padding='causal',
+            window_fn=lambda n: -np.ones(n, dtype=np.float32),
+        ).make(),
+        x,
+        bind_only=True,
+    )
+    self.assertEqual(stft_neg.receptive_field_per_step, {0: (-3, 0)})
+    self.verify_contract(stft_neg, x, training=False)
+
+    stft_zero = self.init_layer(
+        self.sl.STFT.Config(
+            frame_length=4,
+            frame_step=2,
+            fft_length=4,
+            time_padding='causal',
+            window_fn=lambda n: np.zeros(n, dtype=np.float32),
+        ).make(),
+        x,
+        bind_only=True,
+    )
+    self.assertEqual(stft_zero.receptive_field_per_step, {0: None})
+
 
 class InverseSTFTTest(test_utils_spec.SequenceLayerTest):
   """Shared behavior tests for InverseSTFT."""
