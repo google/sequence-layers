@@ -13,7 +13,6 @@
 # limitations under the License.
 """Utilities."""
 
-import enum
 import fractions
 import functools
 import math
@@ -32,6 +31,7 @@ import numpy as np
 from sequence_layers.jax import meta
 from sequence_layers.jax import typing as jt
 from sequence_layers.jax._src import types
+from sequence_layers.specs import utils as spec
 
 
 @jt.typed
@@ -652,49 +652,7 @@ def sequence_broadcast_affine(
   return types.Sequence(values, mask)
 
 
-@enum.unique
-class CombinationMode(enum.Enum):
-  """The type of combination to perform."""
-
-  # Broadcasts inputs together and stacks them on the first channel axis:
-  #
-  # Examples:
-  # x=() y=() -> (2)
-  # x=() y=(2) -> (2, 2)
-  # x=(3) y=(3) -> (2, 3)
-  # x=(5) y=(3, 5) -> (2, 3, 5)
-  STACK = 1
-
-  # Broadcasts inputs together and concatenates them on the final channel axis:
-  #
-  # Examples:
-  # x=() y=() -> (2)
-  # x=() y=(2) -> (3)
-  # x=(3) y=(3) -> (6)
-  # x=(5) y=(3, 5) -> (3, 10)
-  CONCAT = 2
-  # Broadcasts inputs together and adds them.
-  #
-  # Examples:
-  # x=() y=() -> ()
-  # x=() y=(2) -> (2)
-  # x=(3) y=(3) -> (3)
-  # x=(5) y=(3, 5) -> (3, 5)
-  ADD = 3
-  # Broadcasts inputs together and averages them.
-  #
-  # Examples:
-  # x=() y=() -> ()
-  # x=() y=(2) -> (2)
-  # x=(3) y=(3) -> (3)
-  # x=(5) y=(3, 5) -> (3, 5)
-  MEAN = 4
-  # Examples:
-  # x=() y=() -> ()
-  # x=() y=(2) -> (2)
-  # x=(3) y=(3) -> (3)
-  # x=(5) y=(3, 5) -> (3, 5)
-  PRODUCT = 5
+CombinationMode = spec.CombinationMode
 
 
 def sequence_broadcast_combine(
@@ -1708,7 +1666,7 @@ def get_output_latency(
 def get_required_stepwise_delay(
     output_ratio: fractions.Fraction, input_latency: int
 ) -> int:
-  """Returns the delay required so input_latency is divisible by 1/output_ratio.
+  """Returns the delay that aligns input latency to the downsampling factor.
 
   b/372530075 - When combining upsampling and downsampling layers with latency,
   layer/step equivalence requires inserting delays. This function returns the
@@ -1719,15 +1677,16 @@ def get_required_stepwise_delay(
     input_latency: The accumulated input latency of layers preceding the layer.
 
   Returns:
-    The amount of delay required to ensure input latency is divisible by
-    output_ratio.
+    The smallest non-negative delay such that `input_latency + delay` is a
+    multiple of the downsampling factor `1 / output_ratio`. This is always 0
+    when `output_ratio` is an integer (upsampling or no resampling).
+
+  Raises:
+    ValueError: If `output_ratio` is not positive.
+    NotImplementedError: If `output_ratio` is neither an integer nor the
+      reciprocal of an integer.
   """
-  if 1 not in output_ratio.as_integer_ratio():
-    raise NotImplementedError(
-        'get_required_stepwise_delay expects integer upsampling or'
-        f' downsampling, got {output_ratio=}'
-    )
-  return int(-input_latency % (1 / output_ratio))
+  return spec.get_required_stepwise_delay(output_ratio, input_latency)
 
 
 def get_output_ratio(config: types.SequenceLayerConfig) -> fractions.Fraction:

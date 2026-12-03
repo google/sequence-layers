@@ -22,7 +22,10 @@ import dataclasses
 import fractions
 from typing import Any, Protocol, runtime_checkable
 
+from sequence_layers.specs import utils as utils_spec
 from sequence_layers.specs._src import types as types_spec
+
+CombinationMode = utils_spec.CombinationMode
 
 
 class SerialCombinatorMixin[
@@ -168,9 +171,8 @@ class Parallel[
     """Configuration for Parallel."""
 
     layers: TypingSequence[types_spec.SequenceLayerConfig]
-    # How branch outputs are broadcast and combined (CombinationMode; defaults
-    # to STACK on backends).
-    combination: Any = None
+    # Combination mode (`STACK`, `CONCAT`, `ADD`, `MEAN`, or `PRODUCT`).
+    combination: CombinationMode = CombinationMode.STACK
     name: str | None = None
 
 
@@ -190,9 +192,8 @@ class ParallelChannels[
     child_layer: types_spec.SequenceLayerConfig
     # Number of equal groups to split the final channel dimension into.
     num_groups: int
-    # How group outputs are broadcast and combined (CombinationMode; defaults
-    # to STACK on backends).
-    combination: Any = None
+    # Combination mode (`STACK`, `CONCAT`, `ADD`, `MEAN`, or `PRODUCT`).
+    combination: CombinationMode = CombinationMode.STACK
     name: str | None = None
 
 
@@ -240,21 +241,6 @@ class Repeat[
     layer: types_spec.SequenceLayerConfig
     num_repeats: int
     name: str | None = None
-
-
-class CombinationMode(Protocol):
-  """Structural protocol for backend `CombinationMode` enum members."""
-
-  @property
-  def name(self) -> str:
-    """The enum member's name."""
-    ...
-
-  STACK: Any
-  CONCAT: Any
-  ADD: Any
-  MEAN: Any
-  PRODUCT: Any
 
 
 @runtime_checkable

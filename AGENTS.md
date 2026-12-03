@@ -67,13 +67,14 @@ scenarios (or a **Full Port** combining them):
     `SequenceLayerConfig.make` in `specs/_src/types.py`), while the backend
     version stays `@abc.abstractmethod`.
 
-    `specs/test_utils.py` may contain concrete code of these kinds:
+    `specs/test_utils.py` and `specs/utils.py` may contain concrete code of
+    these kinds:
 
-    -   Module-level utilities in `ModuleSpec` that `<backend>/test_utils.py`
+    -   Module-level utilities in `ModuleSpec` that `<backend>/<module>.py`
         exposes as thin wrappers (re-declaring the signature, defaults, and
         docstring, and delegating the body to `spec.<fn>(...)`), e.g.
         `standard_dtype_configs`, `zip_longest`, `named_product`.
-    -   `_`-prefixed helpers for `<backend>/test_utils.py`, omitted from
+    -   `_`-prefixed helpers for `<backend>/<module>.py`, omitted from
         `ModuleSpec`, e.g. `_random_sequence_arrays`. Backends call them with a
         `protected-access` pylint disable.
     -   Helpers on `SequenceLayerTest` that only `specs/*_behaviors.py` call,
@@ -104,6 +105,10 @@ scenarios (or a **Full Port** combining them):
 
     -   Stateful backends (e.g., MLX) create parameters whose shapes come from
         the `Config` in `__init__`.
+    -   When `_build` runs on an already-built layer, validate existing
+        parameter shapes against the incoming shape. Override `unfreeze()` on
+        MLX layers that hold non-trainable state (e.g., `BatchNormalization`
+        running statistics) so `model.unfreeze()` keeps them frozen.
 6.  **Config specs nested**: In `specs/` files, `Config` classes are nested
     within the layer classes they configure, paralleling the structure in
     backend implementations.
@@ -133,6 +138,11 @@ scenarios (or a **Full Port** combining them):
     and explain the divergence in the change description. Where parameter or
     submodule attribute names differ between frameworks, `converters/` maps
     between them.
+13. **Strict converter validation**: `convert_config()` and
+    `load_linen_params()` raise `ValueError` on unsupported JAX options, missing
+    or unexpected parameter keys, non-`Mapping` parameter trees, and zero-sized
+    or mismatched-shape weights. When a standalone weight loader assigns weights
+    directly and validates shapes against `config`, skip dummy materialization.
 
 ### Testing
 
@@ -192,9 +202,13 @@ scenarios (or a **Full Port** combining them):
     `self.nn.<fn>` or re-deriving the layer's formula. Check that each new
     assertion fails on a known-wrong answer. Keep existing goldens in
     `jax/*_test.py` as they are.
-9.  **`ModuleSpecTest`**: Each `<m>_behaviors.py` next to a spec module
-    `<m>.py` defines `class ModuleSpecTest(test_utils_spec.ModuleSpecTest)`
-    checking `self.sl` against `<m>_spec.ModuleSpec`.
+9.  **`ModuleSpecTest`**: Each `<m>_behaviors.py` next to a spec module `<m>.py`
+    defines `class ModuleSpecTest(test_utils_spec.ModuleSpecTest)` checking
+    `self.sl` against `<m>_spec.ModuleSpec`.
+10. **Test each public class and entry point directly**: Cover each public class
+    and its supported options directly, even when sibling classes share an
+    internal helper (e.g., test `share_scope` on every combinator that exposes
+    it).
 
 ### ModuleSpec
 

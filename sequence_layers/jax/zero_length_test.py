@@ -13,8 +13,9 @@
 # limitations under the License.
 """Zero-length sequence unit tests across all JAX SequenceLayers."""
 
+from collections.abc import Mapping, Sequence
 import dataclasses
-from typing import Any
+from typing import Any, override
 
 from absl.testing import parameterized
 import flax.linen as nn
@@ -26,205 +27,154 @@ import sequence_layers.jax as sl
 from sequence_layers.jax import sharding as sharding_lib
 from sequence_layers.jax import test_utils
 from sequence_layers.jax import utils
+from sequence_layers.specs._src import zero_length_behaviors as spec
+
+ZeroLengthCase = spec.ZeroLengthCase
 
 
 @dataclasses.dataclass(frozen=True)
-class _ZeroLengthCase:
-  """Test specification for a layer config on zero-length sequences."""
+class _JaxZeroLengthCase(ZeroLengthCase):
+  """`ZeroLengthCase` with JAX-only mesh context option."""
 
-  name: str
-  config: sl.SequenceLayerConfig
-  input_spec: sl.ShapeDType = sl.ShapeDType((2, 8, 8), jnp.float32)
-  constants_spec: dict[str, sl.ShapeDType] | None = None
   use_mesh: bool = False
-  test_physical_zero_length: bool = True
-  test_empty_step: bool = True
-  test_padding_invariance: bool = True
-  test_batching: bool = True
-  rtol: float = 1e-5
-  atol: float = 1e-5
 
 
-def _make_all_layer_cases() -> tuple[_ZeroLengthCase, ...]:
-  """Returns test cases covering every public JAX SequenceLayerConfig."""
+def _jax_case(
+    name: str,
+    config: sl.SequenceLayerConfig,
+    *,
+    input_spec: sl.ShapeDType = sl.ShapeDType((2, 8, 8), jnp.float32),
+    constants_spec: Mapping[str, sl.ShapeDType] | None = None,
+    test_physical_zero_length: bool = True,
+    test_empty_step: bool = True,
+    test_padding_invariance: bool = True,
+    test_batching: bool = True,
+    rtol: float = 1e-5,
+    atol: float = 1e-5,
+    use_mesh: bool = False,
+) -> _JaxZeroLengthCase:
+  """Constructs a `_JaxZeroLengthCase` for a JAX-only layer config."""
+  case_constants_spec: (
+      dict[str, tuple[tuple[int, ...], spec.DTypeFn]] | None
+  ) = None
+  if constants_spec is not None:
+    case_constants_spec = {
+        k: (tuple(c_spec.shape), lambda _xp, dt=c_spec.dtype: dt)
+        for k, c_spec in constants_spec.items()
+    }
+  return _JaxZeroLengthCase(
+      name,
+      lambda _sl, _xp, _nn: config,
+      input_shape=tuple(input_spec.shape),
+      input_dtype=lambda _xp: input_spec.dtype,
+      constants_spec=case_constants_spec,
+      test_physical_zero_length=test_physical_zero_length,
+      test_empty_step=test_empty_step,
+      test_padding_invariance=test_padding_invariance,
+      test_batching=test_batching,
+      rtol=rtol,
+      atol=atol,
+      use_mesh=use_mesh,
+  )
+
+
+def _make_jax_only_layer_cases() -> tuple[ZeroLengthCase, ...]:
+  """Returns test cases for JAX-only `SequenceLayerConfig` classes."""
   shared_embedding = sl.Embedding.Config(
       num_embeddings=10, dimension=8, name='shared_embedding'
   ).make()
 
   return (
-      # Simple / pointwise / structural layers:
-      _ZeroLengthCase('Abs', sl.Abs.Config()),
-      _ZeroLengthCase('Add', sl.Add.Config(5.0)),
-      _ZeroLengthCase(
+      # Simple / pointwise / structural JAX-only layers:
+      _jax_case(
           'AddNoise',
           sl.AddNoise.Config(
               sampler=sl.NormalSampler(mean=0.0, stddev=1.0),
               training_only=True,
           ),
       ),
-      _ZeroLengthCase('Affine', sl.Affine.Config()),
-      _ZeroLengthCase(
+      _jax_case('Affine', sl.Affine.Config()),
+      _jax_case(
           'ApplySharding',
           sl.ApplySharding.Config((None, 'data', 'model')),
           use_mesh=True,
       ),
-      _ZeroLengthCase('Argmax', sl.Argmax.Config()),
-      _ZeroLengthCase('Cast', sl.Cast.Config(jnp.int32)),
-      _ZeroLengthCase('CheckpointName', sl.CheckpointName.Config('test')),
-      _ZeroLengthCase('Downsample1D', sl.Downsample1D.Config(rate=4)),
-      _ZeroLengthCase('Dropout', sl.Dropout.Config(rate=0.5)),
-      _ZeroLengthCase(
+      _jax_case('Argmax', sl.Argmax.Config()),
+      _jax_case(
           'EinopsRearrange',
           sl.EinopsRearrange.Config('(c d) -> c d', {'c': 2}),
       ),
-      _ZeroLengthCase('Elu', sl.Elu.Config()),
-      _ZeroLengthCase(
-          'Embedding',
-          sl.Embedding.Config(num_embeddings=10, dimension=8),
-          input_spec=sl.ShapeDType((2, 8), jnp.int32),
-      ),
-      _ZeroLengthCase(
+      _jax_case(
           'EmbeddingTranspose',
           sl.EmbeddingTranspose.Config(embedding=shared_embedding),
       ),
-      _ZeroLengthCase('Emit', sl.Emit.Config()),
-      _ZeroLengthCase('Exp', sl.Exp.Config()),
-      _ZeroLengthCase('ExpandDims', sl.ExpandDims.Config(-1)),
-      _ZeroLengthCase(
-          'Flatten',
-          sl.Flatten.Config(),
-          input_spec=sl.ShapeDType((2, 8, 2, 4), jnp.float32),
-      ),
-      _ZeroLengthCase('GatedLinearUnit', sl.GatedLinearUnit.Config()),
-      _ZeroLengthCase('GatedTanhUnit', sl.GatedTanhUnit.Config()),
-      _ZeroLengthCase(
-          'GatedUnit', sl.GatedUnit.Config(jax.nn.relu, jax.nn.gelu)
-      ),
-      _ZeroLengthCase('Gelu', sl.Gelu.Config()),
-      _ZeroLengthCase(
+      _jax_case('Emit', sl.Emit.Config()),
+      _jax_case(
           'GlobalEinopsRearrange',
           sl.GlobalEinopsRearrange.Config('(t k) c -> t (k c)', {'k': 2}),
           test_padding_invariance=False,
       ),
-      _ZeroLengthCase(
+      _jax_case(
           'GlobalReshape',
           sl.GlobalReshape.Config((4, 16)),
           test_physical_zero_length=False,
           test_padding_invariance=False,
       ),
-      _ZeroLengthCase(
+      _jax_case(
           'GlobalReshape_empty_time',
           sl.GlobalReshape.Config((0, 16)),
           input_spec=sl.ShapeDType((2, 0, 8), jnp.float32),
       ),
-      _ZeroLengthCase('GradientClipping', sl.GradientClipping.Config(1.0)),
-      _ZeroLengthCase('Identity', sl.Identity.Config()),
-      _ZeroLengthCase('Lambda', sl.Lambda.Config(lambda x: x + 2.0)),
-      _ZeroLengthCase('LeakyRelu', sl.LeakyRelu.Config()),
-      _ZeroLengthCase('Log', sl.Log.Config()),
-      _ZeroLengthCase('Logging', sl.Logging.Config('test')),
-      _ZeroLengthCase('MaskInvalid', sl.MaskInvalid.Config()),
-      _ZeroLengthCase('Max', sl.Max.Config()),
-      _ZeroLengthCase('Maximum', sl.Maximum.Config(1.0)),
-      _ZeroLengthCase('Mean', sl.Mean.Config()),
-      _ZeroLengthCase('Min', sl.Min.Config()),
-      _ZeroLengthCase('Minimum', sl.Minimum.Config(-1.0)),
-      _ZeroLengthCase('Mod', sl.Mod.Config(5.0)),
-      _ZeroLengthCase(
+      _jax_case('GradientClipping', sl.GradientClipping.Config(1.0)),
+      _jax_case('Max', sl.Max.Config()),
+      _jax_case('Maximum', sl.Maximum.Config(1.0)),
+      _jax_case('Mean', sl.Mean.Config()),
+      _jax_case('Min', sl.Min.Config()),
+      _jax_case('Minimum', sl.Minimum.Config(-1.0)),
+      _jax_case('Mod', sl.Mod.Config(5.0)),
+      _jax_case(
           'MoveAxis',
           sl.MoveAxis.Config(2, 3),
           input_spec=sl.ShapeDType((2, 8, 3, 4), jnp.float32),
       ),
-      _ZeroLengthCase('NamedEmit', sl.NamedEmit.Config('tap')),
-      _ZeroLengthCase(
-          'OneHot',
-          sl.OneHot.Config(10),
-          input_spec=sl.ShapeDType((2, 8), jnp.int32),
-      ),
-      _ZeroLengthCase('OptimizationBarrier', sl.OptimizationBarrier.Config()),
-      _ZeroLengthCase('PRelu', sl.PRelu.Config()),
-      _ZeroLengthCase('Power', sl.Power.Config(2)),
-      _ZeroLengthCase('Relu', sl.Relu.Config()),
-      _ZeroLengthCase('Reshape', sl.Reshape.Config((2, 4))),
-      _ZeroLengthCase('Scale', sl.Scale.Config(2.5)),
-      _ZeroLengthCase('Sigmoid', sl.Sigmoid.Config()),
-      _ZeroLengthCase('Slice', sl.Slice.Config(slices=(4,))),
-      _ZeroLengthCase('Snake', sl.Snake.Config(separate_beta=True)),
-      _ZeroLengthCase('Softmax', sl.Softmax.Config()),
-      _ZeroLengthCase('Softplus', sl.Softplus.Config()),
-      _ZeroLengthCase(
-          'Squeeze',
-          sl.Squeeze.Config(2),
-          input_spec=sl.ShapeDType((2, 8, 1, 4), jnp.float32),
-      ),
-      _ZeroLengthCase('StopGradient', sl.StopGradient.Config()),
-      _ZeroLengthCase('Sum', sl.Sum.Config()),
-      _ZeroLengthCase(
+      _jax_case('NamedEmit', sl.NamedEmit.Config('tap')),
+      _jax_case('OptimizationBarrier', sl.OptimizationBarrier.Config()),
+      _jax_case('PRelu', sl.PRelu.Config()),
+      _jax_case('Power', sl.Power.Config(2)),
+      _jax_case('Slice', sl.Slice.Config(slices=(4,))),
+      _jax_case('Snake', sl.Snake.Config(separate_beta=True)),
+      _jax_case('StopGradient', sl.StopGradient.Config()),
+      _jax_case('Sum', sl.Sum.Config()),
+      _jax_case(
           'SwapAxes',
           sl.SwapAxes.Config(2, 3),
           input_spec=sl.ShapeDType((2, 8, 3, 4), jnp.float32),
       ),
-      _ZeroLengthCase('Swish', sl.Swish.Config()),
-      _ZeroLengthCase('Tanh', sl.Tanh.Config()),
-      _ZeroLengthCase(
-          'Transpose',
-          sl.Transpose.Config((2, 3)),
-          input_spec=sl.ShapeDType((2, 8, 3, 4), jnp.float32),
-      ),
-      _ZeroLengthCase('Upsample1D', sl.Upsample1D.Config(rate=2)),
-      _ZeroLengthCase(
-          'Upsample2D',
-          sl.Upsample2D.Config(rate=(2, 2)),
-          input_spec=sl.ShapeDType((2, 8, 3, 4), jnp.float32),
-      ),
-      # Dense layers:
-      _ZeroLengthCase('Dense', sl.Dense.Config(6)),
-      _ZeroLengthCase('DenseShaped', sl.DenseShaped.Config((3, 2))),
-      _ZeroLengthCase(
-          'EinsumDense',
-          sl.EinsumDense.Config('...a,abc->...bc', (3, 2), bias_axes='c'),
-      ),
-      # Normalization layers:
-      _ZeroLengthCase('BatchNormalization', sl.BatchNormalization.Config()),
-      _ZeroLengthCase(
-          'GroupNormalization',
-          sl.GroupNormalization.Config(num_groups=2, cumulative=False),
-      ),
-      _ZeroLengthCase(
-          'GroupNormalization_cumulative',
-          sl.GroupNormalization.Config(num_groups=2, cumulative=True),
-          test_empty_step=False,
-      ),
-      _ZeroLengthCase(
+      # Dense JAX-only layers:
+      _jax_case('DenseShaped', sl.DenseShaped.Config((3, 2))),
+      # Normalization JAX-only layers:
+      _jax_case(
           'InstanceNormalization',
           sl.InstanceNormalization.Config(cumulative=False),
       ),
-      _ZeroLengthCase(
+      _jax_case(
           'InstanceNormalization_cumulative',
           sl.InstanceNormalization.Config(cumulative=True),
           test_empty_step=False,
       ),
-      _ZeroLengthCase('L2Normalize', sl.L2Normalize.Config()),
-      _ZeroLengthCase('LayerNormalization', sl.LayerNormalization.Config()),
-      _ZeroLengthCase('RMSNormalization', sl.RMSNormalization.Config()),
-      # Position layers:
-      _ZeroLengthCase(
+      # Position JAX-only layers:
+      _jax_case(
           'AddPositionEmbedding',
           sl.AddPositionEmbedding.Config(max_positions=16, mode='clip'),
       ),
-      _ZeroLengthCase('AddTimingSignal', sl.AddTimingSignal.Config()),
-      _ZeroLengthCase(
-          'ApplyRotaryPositionalEncoding',
-          sl.ApplyRotaryPositionalEncoding.Config(max_wavelength=10000.0),
-      ),
-      _ZeroLengthCase(
+      _jax_case(
           'ConcatPositionEmbedding',
           sl.ConcatPositionEmbedding.Config(
               max_positions=16, channels=4, mode='clip'
           ),
       ),
-      _ZeroLengthCase('ConcatTimingSignal', sl.ConcatTimingSignal.Config()),
-      _ZeroLengthCase(
+      _jax_case('ConcatTimingSignal', sl.ConcatTimingSignal.Config()),
+      _jax_case(
           'ProvidePositions',
           sl.ProvidePositions.Config(
               sl.ApplyRotaryPositionalEncoding.Config(
@@ -236,52 +186,26 @@ def _make_all_layer_cases() -> tuple[_ZeroLengthCase, ...]:
           ),
       ),
       # Recurrent layers:
-      _ZeroLengthCase(
+      _jax_case(
           'CumulativeAverageAcrossTime',
           sl.CumulativeAverageAcrossTime.Config(),
           test_empty_step=False,
       ),
-      _ZeroLengthCase(
+      _jax_case(
           'CumulativeSumAcrossTime',
           sl.CumulativeSumAcrossTime.Config(),
           test_empty_step=False,
       ),
-      _ZeroLengthCase(
-          'GRU',
-          sl.GRU.Config(6),
-          test_empty_step=False,
-      ),
-      _ZeroLengthCase(
+      _jax_case('GRU', sl.GRU.Config(6), test_empty_step=False),
+      _jax_case(
           'GRU_reset_before',
           sl.GRU.Config(6, reset_after=False),
           test_empty_step=False,
       ),
-      _ZeroLengthCase(
-          'LSTM',
-          sl.LSTM.Config(6),
-          test_empty_step=False,
-      ),
-      _ZeroLengthCase('RGLRU', sl.RGLRU.Config(units=8, num_heads=2)),
-      # Convolution layers:
-      _ZeroLengthCase(
-          'Conv1D_causal',
-          sl.Conv1D.Config(6, kernel_size=3, strides=2, padding='causal'),
-      ),
-      _ZeroLengthCase(
-          'Conv1D_valid',
-          sl.Conv1D.Config(6, kernel_size=3, strides=2, padding='valid'),
-      ),
-      _ZeroLengthCase(
-          'Conv1D_same',
-          sl.Conv1D.Config(6, kernel_size=3, strides=2, padding='same'),
-      ),
-      _ZeroLengthCase(
-          'DepthwiseConv1D',
-          sl.DepthwiseConv1D.Config(
-              kernel_size=3, strides=2, depth_multiplier=2, padding='causal'
-          ),
-      ),
-      _ZeroLengthCase(
+      _jax_case('LSTM', sl.LSTM.Config(6), test_empty_step=False),
+      _jax_case('RGLRU', sl.RGLRU.Config(units=8, num_heads=2)),
+      # Convolution JAX-only layers:
+      _jax_case(
           'DynamicDepthwiseConv1D_kernel_name',
           sl.DynamicDepthwiseConv1D.Config(
               kernel_size=3,
@@ -291,7 +215,7 @@ def _make_all_layer_cases() -> tuple[_ZeroLengthCase, ...]:
           ),
           constants_spec={'kernel': sl.ShapeDType((2, 8, 3, 4), jnp.float32)},
       ),
-      _ZeroLengthCase(
+      _jax_case(
           'DynamicDepthwiseConv1D_kernel_layer',
           sl.DynamicDepthwiseConv1D.Config(
               kernel_size=3,
@@ -304,24 +228,7 @@ def _make_all_layer_cases() -> tuple[_ZeroLengthCase, ...]:
               ]),
           ),
       ),
-      _ZeroLengthCase(
-          'SeparableConv1D',
-          sl.SeparableConv1D.Config(
-              filters=6, kernel_size=3, strides=2, padding='causal'
-          ),
-      ),
-      _ZeroLengthCase(
-          'Conv2D',
-          sl.Conv2D.Config(
-              6,
-              kernel_size=(3, 2),
-              strides=2,
-              time_padding='causal',
-              spatial_padding='same',
-          ),
-          input_spec=sl.ShapeDType((2, 8, 4, 6), jnp.float32),
-      ),
-      _ZeroLengthCase(
+      _jax_case(
           'Conv3D',
           sl.Conv3D.Config(
               4,
@@ -332,107 +239,39 @@ def _make_all_layer_cases() -> tuple[_ZeroLengthCase, ...]:
           ),
           input_spec=sl.ShapeDType((2, 8, 3, 4, 4), jnp.float32),
       ),
-      _ZeroLengthCase(
-          'Conv1DTranspose_causal',
-          sl.Conv1DTranspose.Config(
-              6, kernel_size=3, strides=2, padding='causal'
+      _jax_case(
+          'SeparableConv1D',
+          sl.SeparableConv1D.Config(
+              filters=6, kernel_size=3, strides=2, padding='causal'
           ),
-          test_empty_step=False,
       ),
-      _ZeroLengthCase(
-          'Conv1DTranspose_valid',
-          sl.Conv1DTranspose.Config(
-              6, kernel_size=3, strides=2, padding='valid'
-          ),
-          test_empty_step=False,
-      ),
-      _ZeroLengthCase(
-          'Conv2DTranspose',
-          sl.Conv2DTranspose.Config(
-              6,
-              kernel_size=(3, 2),
-              strides=2,
-              time_padding='causal',
-              spatial_padding='same',
-          ),
-          input_spec=sl.ShapeDType((2, 8, 4, 6), jnp.float32),
-          test_empty_step=False,
-      ),
-      _ZeroLengthCase(
+      _jax_case(
           'SincFilter1D_causal',
           sl.SincFilter1D.Config(kernel_size=3, strides=2, padding='causal'),
       ),
-      _ZeroLengthCase(
+      _jax_case(
           'SincFilter1D_valid',
           sl.SincFilter1D.Config(kernel_size=3, strides=2, padding='valid'),
       ),
-      _ZeroLengthCase(
+      _jax_case(
           'SincFilter1D_same',
           sl.SincFilter1D.Config(kernel_size=3, strides=2, padding='same'),
       ),
-      _ZeroLengthCase(
+      _jax_case(
           'SincFilter1DTranspose_causal',
           sl.SincFilter1DTranspose.Config(
               kernel_size=3, strides=2, padding='causal'
           ),
           test_empty_step=False,
       ),
-      _ZeroLengthCase(
+      _jax_case(
           'SincFilter1DTranspose_valid',
           sl.SincFilter1DTranspose.Config(
               kernel_size=3, strides=2, padding='valid'
           ),
       ),
-      # Pooling layers:
-      _ZeroLengthCase(
-          'AveragePooling1D',
-          sl.AveragePooling1D.Config(pool_size=3, strides=2, padding='causal'),
-      ),
-      _ZeroLengthCase(
-          'AveragePooling1D_masked',
-          sl.AveragePooling1D.Config(
-              pool_size=3, strides=2, padding='causal', masked_average=True
-          ),
-      ),
-      _ZeroLengthCase(
-          'MaxPooling1D',
-          sl.MaxPooling1D.Config(pool_size=3, strides=2, padding='causal'),
-      ),
-      _ZeroLengthCase(
-          'MinPooling1D',
-          sl.MinPooling1D.Config(pool_size=3, strides=2, padding='causal'),
-      ),
-      _ZeroLengthCase(
-          'AveragePooling2D',
-          sl.AveragePooling2D.Config(
-              pool_size=3,
-              strides=2,
-              time_padding='causal',
-              spatial_padding='same',
-          ),
-          input_spec=sl.ShapeDType((2, 8, 4, 6), jnp.float32),
-      ),
-      _ZeroLengthCase(
-          'MaxPooling2D',
-          sl.MaxPooling2D.Config(
-              pool_size=3,
-              strides=2,
-              time_padding='causal',
-              spatial_padding='same',
-          ),
-          input_spec=sl.ShapeDType((2, 8, 4, 6), jnp.float32),
-      ),
-      _ZeroLengthCase(
-          'MinPooling2D',
-          sl.MinPooling2D.Config(
-              pool_size=3,
-              strides=2,
-              time_padding='causal',
-              spatial_padding='same',
-          ),
-          input_spec=sl.ShapeDType((2, 8, 4, 6), jnp.float32),
-      ),
-      _ZeroLengthCase(
+      # Pooling JAX-only layers:
+      _jax_case(
           'AveragePooling3D',
           sl.AveragePooling3D.Config(
               pool_size=3,
@@ -442,7 +281,7 @@ def _make_all_layer_cases() -> tuple[_ZeroLengthCase, ...]:
           ),
           input_spec=sl.ShapeDType((2, 8, 3, 4, 4), jnp.float32),
       ),
-      _ZeroLengthCase(
+      _jax_case(
           'MaxPooling3D',
           sl.MaxPooling3D.Config(
               pool_size=3,
@@ -452,7 +291,7 @@ def _make_all_layer_cases() -> tuple[_ZeroLengthCase, ...]:
           ),
           input_spec=sl.ShapeDType((2, 8, 3, 4, 4), jnp.float32),
       ),
-      _ZeroLengthCase(
+      _jax_case(
           'MinPooling3D',
           sl.MinPooling3D.Config(
               pool_size=3,
@@ -462,122 +301,13 @@ def _make_all_layer_cases() -> tuple[_ZeroLengthCase, ...]:
           ),
           input_spec=sl.ShapeDType((2, 8, 3, 4, 4), jnp.float32),
       ),
-      # DSP layers:
-      _ZeroLengthCase('DFT', sl.DFT.Config(8)),
-      _ZeroLengthCase('DFT_magnitude', sl.DFT.Config(8, output_magnitude=True)),
-      _ZeroLengthCase('Delay', sl.Delay.Config(3)),
-      _ZeroLengthCase(
-          'FFT',
-          sl.FFT.Config(8),
-          input_spec=sl.ShapeDType((2, 8, 8), jnp.complex64),
-      ),
-      _ZeroLengthCase(
-          'Frame_causal',
-          sl.Frame.Config(frame_length=4, frame_step=2, padding='causal'),
-      ),
-      _ZeroLengthCase(
-          'Frame_valid',
-          sl.Frame.Config(frame_length=4, frame_step=2, padding='valid'),
-      ),
-      _ZeroLengthCase(
-          'IFFT',
-          sl.IFFT.Config(frame_length=8),
-          input_spec=sl.ShapeDType((2, 8, 8), jnp.complex64),
-      ),
-      _ZeroLengthCase(
-          'IRFFT',
-          sl.IRFFT.Config(8),
-          input_spec=sl.ShapeDType((2, 8, 5), jnp.complex64),
-      ),
-      _ZeroLengthCase(
-          'InverseSTFT',
-          sl.InverseSTFT.Config(
-              frame_length=4,
-              frame_step=2,
-              fft_length=4,
-              time_padding='causal',
-          ),
-          input_spec=sl.ShapeDType((2, 8, 3), jnp.complex64),
-      ),
-      _ZeroLengthCase(
-          'InverseSTFT_valid',
-          sl.InverseSTFT.Config(
-              frame_length=4,
-              frame_step=2,
-              fft_length=4,
-              time_padding='valid',
-          ),
-          input_spec=sl.ShapeDType((2, 8, 3), jnp.complex64),
-      ),
-      _ZeroLengthCase(
-          'InverseSTFT_semicausal_full',
-          sl.InverseSTFT.Config(
-              frame_length=4,
-              frame_step=2,
-              fft_length=4,
-              time_padding='semicausal_full',
-          ),
-          input_spec=sl.ShapeDType((2, 8, 3), jnp.complex64),
-      ),
-      _ZeroLengthCase(
-          'LinearToMelSpectrogram',
-          sl.LinearToMelSpectrogram.Config(
-              num_mel_bins=4,
-              sample_rate=16000.0,
-              lower_edge_hertz=0.0,
-              upper_edge_hertz=8000.0,
-          ),
-          input_spec=sl.ShapeDType((2, 8, 5), jnp.float32),
-      ),
-      _ZeroLengthCase(
-          'Lookahead',
-          sl.Lookahead.Config(3),
-          test_empty_step=False,
-      ),
-      _ZeroLengthCase(
-          'OverlapAdd',
-          sl.OverlapAdd.Config(frame_length=4, frame_step=2, padding='causal'),
-          input_spec=sl.ShapeDType((2, 8, 4), jnp.float32),
-      ),
-      _ZeroLengthCase(
-          'OverlapAdd_valid',
-          sl.OverlapAdd.Config(frame_length=4, frame_step=2, padding='valid'),
-          input_spec=sl.ShapeDType((2, 8, 4), jnp.float32),
-      ),
-      _ZeroLengthCase(
-          'OverlapAdd_semicausal_full',
-          sl.OverlapAdd.Config(
-              frame_length=4, frame_step=2, padding='semicausal_full'
-          ),
-          input_spec=sl.ShapeDType((2, 8, 4), jnp.float32),
-      ),
-      _ZeroLengthCase('RDFT', sl.RDFT.Config(8)),
-      _ZeroLengthCase(
-          'RDFT_magnitude', sl.RDFT.Config(8, output_magnitude=True)
-      ),
-      _ZeroLengthCase('RFFT', sl.RFFT.Config(8)),
-      _ZeroLengthCase(
-          'STFT',
-          sl.STFT.Config(
-              frame_length=4,
-              frame_step=2,
-              fft_length=4,
-              time_padding='causal',
-              output_magnitude=True,
-          ),
-      ),
-      _ZeroLengthCase('Window', sl.Window.Config(axis=-1)),
-      # Conditioning:
-      _ZeroLengthCase(
-          'Conditioning',
-          sl.Conditioning.Config(
-              conditioning_name='cond',
-              projection=sl.Conditioning.Projection.LINEAR,
-              combination=sl.Conditioning.Combination.ADD,
-          ),
-          constants_spec={'cond': sl.ShapeDType((2, 8, 6), jnp.float32)},
-      ),
-      _ZeroLengthCase(
+      # DSP JAX-only layers:
+      _jax_case('DFT', sl.DFT.Config(8)),
+      _jax_case('DFT_magnitude', sl.DFT.Config(8, output_magnitude=True)),
+      _jax_case('RDFT', sl.RDFT.Config(8)),
+      _jax_case('RDFT_magnitude', sl.RDFT.Config(8, output_magnitude=True)),
+      # Conditioning JAX-only layers:
+      _jax_case(
           'NoiseConditioning',
           sl.NoiseConditioning.Config(
               noise_channel_shape=(6,),
@@ -586,7 +316,7 @@ def _make_all_layer_cases() -> tuple[_ZeroLengthCase, ...]:
               combination=sl.NoiseConditioning.Combination.ADD,
           ),
       ),
-      _ZeroLengthCase(
+      _jax_case(
           'SequenceConditioning',
           sl.SequenceConditioning.Config(
               conditioning_name='cond',
@@ -597,25 +327,23 @@ def _make_all_layer_cases() -> tuple[_ZeroLengthCase, ...]:
           constants_spec={'cond': sl.ShapeDType((2, 8, 6), jnp.float32)},
       ),
       # Time-varying layers:
-      _ZeroLengthCase(
-          'MaskedDense', sl.MaskedDense.Config(features=6, num_steps=16)
-      ),
-      _ZeroLengthCase(
+      _jax_case('MaskedDense', sl.MaskedDense.Config(features=6, num_steps=16)),
+      _jax_case(
           'MaskedDenseV2', sl.MaskedDenseV2.Config(features=6, num_steps=16)
       ),
-      _ZeroLengthCase('SequenceAffine', sl.SequenceAffine.Config(num_steps=16)),
-      _ZeroLengthCase(
+      _jax_case('SequenceAffine', sl.SequenceAffine.Config(num_steps=16)),
+      _jax_case(
           'SequenceDense', sl.SequenceDense.Config(features=6, num_steps=16)
       ),
-      _ZeroLengthCase(
+      _jax_case(
           'SequenceEmbedding',
           sl.SequenceEmbedding.Config(
               dimension=6, num_embeddings_per_step=10, num_steps=16
           ),
           input_spec=sl.ShapeDType((2, 8), jnp.int32),
       ),
-      # Attention layers:
-      _ZeroLengthCase(
+      # Attention JAX-only layers:
+      _jax_case(
           'BlockwiseDotProductSelfAttention',
           sl.BlockwiseDotProductSelfAttention.Config(
               num_heads=2,
@@ -625,23 +353,7 @@ def _make_all_layer_cases() -> tuple[_ZeroLengthCase, ...]:
               max_future_horizon_blocks=0,
           ),
       ),
-      _ZeroLengthCase(
-          'DotProductAttention',
-          sl.DotProductAttention.Config(
-              source_name='source', num_heads=2, units_per_head=4
-          ),
-          constants_spec={'source': sl.ShapeDType((2, 6, 8), jnp.float32)},
-      ),
-      _ZeroLengthCase(
-          'DotProductSelfAttention',
-          sl.DotProductSelfAttention.Config(
-              num_heads=2,
-              units_per_head=4,
-              max_past_horizon=4,
-              max_future_horizon=0,
-          ),
-      ),
-      _ZeroLengthCase(
+      _jax_case(
           'DotProductSelfAttentionV2',
           sl.DotProductSelfAttentionV2.Config(
               num_heads=2,
@@ -650,7 +362,7 @@ def _make_all_layer_cases() -> tuple[_ZeroLengthCase, ...]:
               max_future_horizon=0,
           ),
       ),
-      _ZeroLengthCase(
+      _jax_case(
           'GmmAttention',
           sl.GmmAttention.Config(
               source_name='source',
@@ -662,17 +374,7 @@ def _make_all_layer_cases() -> tuple[_ZeroLengthCase, ...]:
           constants_spec={'source': sl.ShapeDType((2, 6, 8), jnp.float32)},
           test_empty_step=False,
       ),
-      _ZeroLengthCase(
-          'LocalDotProductSelfAttention',
-          sl.LocalDotProductSelfAttention.Config(
-              num_heads=2,
-              units_per_head=4,
-              block_size=4,
-              max_past_horizon=4,
-              max_future_horizon=0,
-          ),
-      ),
-      _ZeroLengthCase(
+      _jax_case(
           'MultiSourceDotProductAttention',
           sl.MultiSourceDotProductAttention.Config(
               source_names=('source_a', 'source_b'),
@@ -684,31 +386,8 @@ def _make_all_layer_cases() -> tuple[_ZeroLengthCase, ...]:
               'source_b': sl.ShapeDType((2, 5, 8), jnp.float32),
           },
       ),
-      _ZeroLengthCase(
-          'StreamingDotProductAttention',
-          sl.StreamingDotProductAttention.Config(
-              source_name='source',
-              num_heads=2,
-              units_per_head=4,
-              max_past_horizon=4,
-              max_future_horizon=0,
-          ),
-          constants_spec={'source': sl.ShapeDType((2, 8, 8), jnp.float32)},
-      ),
-      _ZeroLengthCase(
-          'StreamingLocalDotProductAttention',
-          sl.StreamingLocalDotProductAttention.Config(
-              source_name='source',
-              num_heads=2,
-              units_per_head=4,
-              block_size=4,
-              max_past_horizon=4,
-              max_future_horizon=0,
-          ),
-          constants_spec={'source': sl.ShapeDType((2, 8, 8), jnp.float32)},
-      ),
-      # Combinators:
-      _ZeroLengthCase(
+      # Combinators JAX-only layers:
+      _jax_case(
           'Bidirectional',
           sl.Bidirectional.Config(
               forward=sl.Conv1D.Config(4, kernel_size=3, padding='causal'),
@@ -716,7 +395,7 @@ def _make_all_layer_cases() -> tuple[_ZeroLengthCase, ...]:
               combination=utils.CombinationMode.CONCAT,
           ),
       ),
-      _ZeroLengthCase(
+      _jax_case(
           'Blockwise',
           sl.Blockwise.Config(
               child_layer=sl.LSTM.Config(8),
@@ -724,31 +403,31 @@ def _make_all_layer_cases() -> tuple[_ZeroLengthCase, ...]:
           ),
           test_empty_step=False,
       ),
-      _ZeroLengthCase(
+      _jax_case(
           'CheckpointGradient',
           sl.CheckpointGradient.Config(layer=sl.Dense.Config(6)),
       ),
-      _ZeroLengthCase(
+      _jax_case(
           'DenseMixtureOfExperts',
           sl.DenseMixtureOfExperts.Config(
               layers=[sl.Dense.Config(6), sl.Dense.Config(6)],
               router=sl.Dense.Config(2),
           ),
       ),
-      _ZeroLengthCase(
+      _jax_case(
           'HyperConnection',
           sl.HyperConnection.Config(
               layers=[sl.Dense.Config(2)],
           ),
       ),
-      _ZeroLengthCase(
+      _jax_case(
           'HyperConnection_hc',
           sl.HyperConnection.Config(
               layers=[sl.Dense.Config(2)],
               use_sinkhorn=False,
           ),
       ),
-      _ZeroLengthCase(
+      _jax_case(
           'MixtureOfExperts',
           sl.MixtureOfExperts.Config(
               expert=sl.Dense.Config(6),
@@ -757,7 +436,7 @@ def _make_all_layer_cases() -> tuple[_ZeroLengthCase, ...]:
               router=sl.Dense.Config(3),
           ),
       ),
-      _ZeroLengthCase(
+      _jax_case(
           'MixtureOfExperts_capacity',
           sl.MixtureOfExperts.Config(
               expert=sl.Dense.Config(6),
@@ -767,7 +446,7 @@ def _make_all_layer_cases() -> tuple[_ZeroLengthCase, ...]:
               capacity_factor=1.25,
           ),
       ),
-      _ZeroLengthCase(
+      _jax_case(
           'MixtureOfExpertsMLP',
           sl.MixtureOfExpertsMLP.Config(
               num_experts=3,
@@ -777,7 +456,7 @@ def _make_all_layer_cases() -> tuple[_ZeroLengthCase, ...]:
               features=6,
           ),
       ),
-      _ZeroLengthCase(
+      _jax_case(
           'MixtureOfExpertsMLP_ragged_all_to_all',
           sl.MixtureOfExpertsMLP.Config(
               num_experts=4,
@@ -788,7 +467,7 @@ def _make_all_layer_cases() -> tuple[_ZeroLengthCase, ...]:
               parallelism_strategy='ragged_all_to_all',
           ),
       ),
-      _ZeroLengthCase(
+      _jax_case(
           'MixtureOfExpertsMLP_ep_capacity',
           sl.MixtureOfExpertsMLP.Config(
               num_experts=4,
@@ -800,40 +479,7 @@ def _make_all_layer_cases() -> tuple[_ZeroLengthCase, ...]:
               ep_capacity_factor=1.25,
           ),
       ),
-      _ZeroLengthCase(
-          'Parallel',
-          sl.Parallel.Config(
-              layers=[sl.Dense.Config(6), sl.Dense.Config(6)],
-              combination=utils.CombinationMode.ADD,
-          ),
-      ),
-      _ZeroLengthCase(
-          'ParallelChannels',
-          sl.ParallelChannels.Config(
-              child_layer=sl.Dense.Config(4),
-              num_groups=2,
-              combination=utils.CombinationMode.CONCAT,
-          ),
-      ),
-      _ZeroLengthCase(
-          'Repeat',
-          sl.Repeat.Config(layer=sl.Dense.Config(8), num_repeats=2),
-      ),
-      _ZeroLengthCase(
-          'Residual',
-          sl.Residual.Config(
-              [sl.LayerNormalization.Config(), sl.Dense.Config(8)]
-          ),
-      ),
-      _ZeroLengthCase(
-          'Serial',
-          sl.Serial.Config([
-              sl.Conv1D.Config(8, kernel_size=3, padding='causal'),
-              sl.LayerNormalization.Config(),
-              sl.Dense.Config(6),
-          ]),
-      ),
-      _ZeroLengthCase(
+      _jax_case(
           'Skip',
           sl.Skip.Config([
               sl.LayerNormalization.Config(),
@@ -843,261 +489,184 @@ def _make_all_layer_cases() -> tuple[_ZeroLengthCase, ...]:
   )
 
 
-_ALL_LAYER_CASES = _make_all_layer_cases()
+_JAX_ONLY_LAYER_CASES = _make_jax_only_layer_cases()
 
 
-def _assert_tree_all_finite(testcase: test_utils.SequenceLayerTest, tree: Any):
-  for leaf in jax.tree.leaves(tree):
-    if isinstance(leaf, (jax.Array, np.ndarray)) and jnp.issubdtype(
-        leaf.dtype, jnp.inexact
-    ):
-      testcase.assertTrue(
-          bool(jnp.all(jnp.isfinite(leaf))),
-          f'Non-finite values found: {leaf}',
-      )
-
-
-def _assert_tree_no_nan(testcase: test_utils.SequenceLayerTest, tree: Any):
-  for leaf in jax.tree.leaves(tree):
-    if isinstance(leaf, (jax.Array, np.ndarray)) and jnp.issubdtype(
-        leaf.dtype, jnp.inexact
-    ):
-      testcase.assertFalse(
-          bool(jnp.any(jnp.isnan(leaf))),
-          f'NaN values found: {leaf}',
-      )
-
-
-class ZeroLengthSequenceTest(test_utils.SequenceLayerTest):
+class ZeroLengthSequenceTest(
+    test_utils.SequenceLayerTest,
+    spec.ZeroLengthBehaviorTest,
+):
   """Tests all JAX layers with zero-length (mask-zero and time-zero) inputs."""
 
-  def test_all_layers_covered(self):
-    covered = {type(case.config) for case in _ALL_LAYER_CASES}
-    all_configs = set(self._public_config_classes())
-    missing = all_configs - covered
-    self.assertEmpty(
-        missing,
-        'Missing zero-length unit tests for:'
-        f' {[c.__qualname__ for c in missing]}',
-    )
+  _replicated_sharding: jax.sharding.NamedSharding | None = None
 
-  @parameterized.named_parameters(
-      (case.name, case) for case in _ALL_LAYER_CASES
-  )
-  def test_zero_length_sequences(self, case: _ZeroLengthCase):
-    replicated_sharding = None
-    if case.use_mesh:
+  @override
+  def _run_zero_length_case(self, case: ZeroLengthCase) -> None:
+    if isinstance(case, _JaxZeroLengthCase) and case.use_mesh:
       mesh = jax.sharding.Mesh(
           mesh_utils.create_device_mesh(
               (1, 1, 1, 1), devices=jax.local_devices()
           ),
           ('replica', 'data', 'seq', 'model'),
       )
-      replicated_sharding = jax.sharding.NamedSharding(
+      self._replicated_sharding = jax.sharding.NamedSharding(
           mesh, jax.sharding.PartitionSpec()
       )
-      self.enter_context(sharding_lib.use_mesh(mesh))
-
-    def make_seq(spec: sl.ShapeDType) -> sl.Sequence:
-      low_len = max(1, spec.shape[1] // 2) if spec.shape[1] > 0 else 0
-      high_len = spec.shape[1] + 1 if spec.shape[1] > 0 else None
-      seq = test_utils.random_sequence(
-          *spec.shape,
-          dtype=spec.dtype,
-          low_length=low_len,
-          high_length=high_len,
-      )
-      if replicated_sharding is not None:
-        seq = jax.tree.map(
-            lambda a: jax.device_put(a, replicated_sharding), seq
-        )
-      return seq
-
-    x_init = make_seq(case.input_spec)
-    constants = jax.tree.map(make_seq, case.constants_spec or {})
-
-    key = jax.random.PRNGKey(1234)
-    l = self.init_and_bind_layer(
-        key, case.config.make(), x_init, constants=constants
-    )
-
-    is_stream_synced_constants = isinstance(
-        l,
-        (
-            sl.Conditioning,
-            sl.DynamicDepthwiseConv1D,
-            sl.SequenceConditioning,
-            sl.StreamingDotProductAttention,
-            sl.StreamingLocalDotProductAttention,
-        ),
-    )
-
-    # 1. Logical zero-length sequence (time > 0, all timesteps masked invalid).
-    if case.input_spec.shape[1] > 0:
-      zero_mask = jnp.zeros_like(x_init.mask)
-      x_zero_lengths = sl.Sequence(x_init.values, zero_mask).mask_invalid()
-      if is_stream_synced_constants:
-        constants_zero = {
-            k: sl.Sequence(v.values, jnp.zeros_like(v.mask)).mask_invalid()
-            for k, v in constants.items()
-        }
-      else:
-        constants_zero = constants
-
-      y_zero_lengths = self.verify_contract(
-          l,
-          x_zero_lengths,
-          training=False,
-          constants=constants_zero,
-          stream_constants=is_stream_synced_constants,
-          pad_constants=is_stream_synced_constants,
-          test_receptive_field=False,
-          test_padding_invariance=case.test_padding_invariance,
-          test_batching=case.test_batching,
-          rtol=case.rtol,
-          atol=case.atol,
-      )
-      _assert_tree_all_finite(self, y_zero_lengths.values)
-
-      # Verify raw (unmasked) VJP gradients are also finite (no NaNs from 0/0).
-      if jnp.issubdtype(x_zero_lengths.dtype, jnp.inexact):
-        x_vjp = (
-            sl.Sequence(jnp.ones_like(x_zero_lengths.values), zero_mask)
-            if isinstance(l, sl.Log)
-            else x_zero_lengths
-        )
-
-        def forward_fn(mdl: sl.SequenceLayer, seq: sl.Sequence):
-          return mdl.layer(
-              seq, training=False, constants=constants_zero
-          ).mask_invalid()
-
-        y_fwd, vjp_fn = nn.vjp(forward_fn, l, x_vjp)
-        dy_vals = (
-            sl.Sequence(jnp.ones_like(y_fwd.values), y_fwd.mask)
-            .mask_invalid()
-            .values
-        )
-        dy = type(y_fwd)(dy_vals, jnp.zeros_like(y_fwd.mask))
-        params_grad, raw_x_grad = vjp_fn(dy)
-        _assert_tree_all_finite(self, params_grad)
-        _assert_tree_all_finite(self, raw_x_grad.values)
-
-      # Verify unmasked non-zero values at invalid timesteps produce identical
-      # masked outputs.
-      x_unmasked_zero = sl.Sequence(x_init.values, zero_mask)
-      y_unmasked_zero = l.layer(
-          x_unmasked_zero, training=False, constants=constants_zero
-      ).mask_invalid()
-      self.assertSequencesClose(
-          y_zero_lengths, y_unmasked_zero, rtol=case.rtol, atol=case.atol
-      )
+      try:
+        with sharding_lib.use_mesh(mesh):
+          super()._run_zero_length_case(case)
+      finally:
+        self._replicated_sharding = None
     else:
-      y_zero_lengths = None
+      super()._run_zero_length_case(case)
 
-    # 2. Physical zero-length sequence (time == 0).
-    if case.test_physical_zero_length:
-      x_empty = x_init[:, :0]
-      constants_empty = (
-          {k: v[:, :0] for k, v in constants.items()}
-          if is_stream_synced_constants
-          else constants
-      )
-      y_spec = l.get_output_spec(
-          x_empty.channel_spec, constants=constants_empty
-      )
-      y_empty = l.layer(
-          x_empty, training=False, constants=constants_empty
+  @override
+  def _make_case_sequence(
+      self,
+      shape: tuple[int, ...],
+      dtype: Any,
+  ) -> sl.Sequence:
+    seq = super()._make_case_sequence(shape, dtype)
+    if self._replicated_sharding is None:
+      return seq
+    return jax.tree.map(
+        lambda a: jax.device_put(a, self._replicated_sharding), seq
+    )
+
+  @override
+  def _make_zero_mask(self, mask: jax.Array) -> jax.Array:
+    # zeros_like keeps the mesh sharding of mask (needed by ApplySharding).
+    return jnp.zeros_like(mask)
+
+  @override
+  def _as_numpy_array(self, value: Any) -> np.ndarray | None:
+    if isinstance(value, (jax.Array, np.ndarray)):
+      return np.asarray(value)
+    return None
+
+  @override
+  def _array_leaves(self, tree: Any) -> Sequence[np.ndarray]:
+    return [
+        array
+        for leaf in jax.tree.leaves(tree)
+        if (array := self._as_numpy_array(leaf)) is not None
+    ]
+
+  @override
+  def _assert_states_equal(self, actual: Any, expected: Any) -> None:
+    def node_types(treedef: jax.tree_util.PyTreeDef) -> list[type[Any]]:
+      if (node_data := treedef.node_data()) is None:
+        return []
+      found = [node_data[0]]
+      for child in treedef.children():
+        found.extend(node_types(child))
+      return found
+
+    actual_leaves, actual_treedef = jax.tree.flatten(actual)
+    expected_leaves, expected_treedef = jax.tree.flatten(expected)
+    self.assertEqual(actual_treedef, expected_treedef)
+    # PyTreeDef equality treats Sequence and MaskedSequence as equal.
+    self.assertEqual(node_types(actual_treedef), node_types(expected_treedef))
+    for actual_leaf, expected_leaf in zip(
+        actual_leaves, expected_leaves, strict=True
+    ):
+      super()._assert_states_equal(actual_leaf, expected_leaf)
+
+  @override
+  def _stream_synced_constant_types(self) -> tuple[type[Any], ...]:
+    return (
+        *super()._stream_synced_constant_types(),
+        sl.DynamicDepthwiseConv1D,
+        sl.SequenceConditioning,
+    )
+
+  @override
+  def _backend_only_cases(self) -> tuple[ZeroLengthCase, ...]:
+    return _JAX_ONLY_LAYER_CASES
+
+  def _assert_vjp_finite(
+      self,
+      l: sl.SequenceLayer,
+      x: sl.Sequence,
+      constants: Mapping[str, Any],
+  ) -> None:
+    """Asserts finite VJPs of `l.layer` for a masked-ones cotangent on `x`."""
+
+    def forward_fn(mdl: sl.SequenceLayer, seq: sl.Sequence):
+      return mdl.layer(
+          seq, training=False, constants=dict(constants)
       ).mask_invalid()
-      self.assertEqual(y_empty.shape[0], x_empty.shape[0])
-      self.assertEqual(y_empty.channel_shape, y_spec.shape)
-      self.assertEqual(y_empty.dtype, y_spec.dtype)
-      self.verify_masked(y_empty)
-      _assert_tree_all_finite(self, y_empty.values)
 
-      if y_zero_lengths is not None and case.test_padding_invariance:
-        self.assertSequencesClose(
-            y_empty, y_zero_lengths, rtol=case.rtol, atol=case.atol
-        )
+    y, vjp_fn = nn.vjp(forward_fn, l, x)
+    dy_values = sl.Sequence(jnp.ones_like(y.values), y.mask).mask_invalid()
+    params_grad, x_grad = vjp_fn(
+        type(y)(dy_values.values, jnp.zeros_like(y.mask))
+    )
+    self.assertEqual(x_grad.shape, x.shape)
+    self._assert_values_all_finite(params_grad)
+    self._assert_values_all_finite(x_grad.values)
 
-      if jnp.issubdtype(x_empty.dtype, jnp.inexact):
+  @override
+  def _check_logical_zero_extra(
+      self,
+      l: sl.SequenceLayer,
+      x_zero_lengths: sl.Sequence,
+      zero_mask: jax.Array,
+      constants_zero: Mapping[str, Any],
+  ) -> None:
+    # Verify raw (unmasked) VJP gradients are also finite (no NaNs from 0/0).
+    if jnp.issubdtype(x_zero_lengths.dtype, jnp.inexact):
+      x_vjp = (
+          sl.Sequence(jnp.ones_like(x_zero_lengths.values), zero_mask)
+          if isinstance(l, sl.Log)
+          else x_zero_lengths
+      )
+      self._assert_vjp_finite(l, x_vjp, constants_zero)
 
-        def empty_forward_fn(mdl: sl.SequenceLayer, seq: sl.Sequence):
-          return mdl.layer(
-              seq, training=False, constants=constants_empty
-          ).mask_invalid()
+  @override
+  def _check_physical_zero_extra(
+      self,
+      l: sl.SequenceLayer,
+      x_empty: sl.Sequence,
+      constants_empty: Mapping[str, Any],
+  ) -> None:
+    if jnp.issubdtype(x_empty.dtype, jnp.inexact):
+      self._assert_vjp_finite(l, x_empty, constants_empty)
 
-        y_emp_fwd, emp_vjp_fn = nn.vjp(empty_forward_fn, l, x_empty)
-        dy_emp = type(y_emp_fwd)(
-            jnp.zeros_like(y_emp_fwd.values), jnp.zeros_like(y_emp_fwd.mask)
-        )
-        emp_params_grad, emp_x_grad = emp_vjp_fn(dy_emp)
-        self.assertEqual(emp_x_grad.shape, x_empty.shape)
-        _assert_tree_all_finite(self, emp_params_grad)
-        _assert_tree_all_finite(self, emp_x_grad.values)
-
-      if l.supports_step:
-        s0 = l.get_initial_state(
-            x_empty.shape[0],
-            x_empty.channel_spec,
-            training=False,
-            constants=constants_empty,
-        )
-        if case.test_empty_step:
-          y_step_empty, s_step_empty = l.step(
-              x_empty,
-              s0,
-              training=False,
-              constants=constants_empty,
-          )
-          y_step_empty = y_step_empty.mask_invalid()
-          self.assertEqual(y_step_empty.shape[0], x_empty.shape[0])
-          self.assertEqual(y_step_empty.shape[1], 0)
-          self.assertEqual(y_step_empty.channel_shape, y_spec.shape)
-          self.assertEqual(y_step_empty.dtype, y_spec.dtype)
-          self.verify_masked(y_step_empty)
-          _assert_tree_all_finite(self, y_step_empty.values)
-          self.assertEqual(
-              jax.tree.structure(s_step_empty), jax.tree.structure(s0)
-          )
-          for s_out_leaf, s0_leaf in zip(
-              jax.tree.leaves(s_step_empty), jax.tree.leaves(s0), strict=True
-          ):
-            np.testing.assert_array_equal(s_out_leaf, s0_leaf)
-        x_flushed = x_empty.pad_time(0, l.input_latency, valid=False)
-        if is_stream_synced_constants:
-          constants_flushed = {
-              k: v.pad_time(0, l.input_latency, valid=False)
-              for k, v in constants_empty.items()
-          }
-        else:
-          constants_flushed = constants_empty
-        y_step_dyn, s_final, _ = utils.step_by_step_dynamic(
-            l,
-            x_flushed,
-            training=False,
-            initial_state=s0,
-            constants=constants_flushed,
-            stream_constants=is_stream_synced_constants,
-        )
-        y_step_dyn = y_step_dyn[:, l.output_latency :].mask_invalid()
-        self.assertEqual(y_step_dyn.channel_shape, y_spec.shape)
-        self.assertEqual(y_step_dyn.dtype, y_spec.dtype)
-        _assert_tree_no_nan(self, s_final)
-        if case.test_padding_invariance:
-          self.assertSequencesClose(
-              y_empty, y_step_dyn, rtol=case.rtol, atol=case.atol
-          )
+  @override
+  def _step_flushed_sequence(
+      self,
+      l: sl.SequenceLayer,
+      x_empty: sl.Sequence,
+      x_flushed: sl.Sequence,
+      constants_empty: Mapping[str, Any],
+      constants_flushed: Mapping[str, Any],
+      *,
+      stream_constants: bool,
+  ) -> tuple[sl.Sequence, Any]:
+    s0 = l.get_initial_state(
+        x_empty.shape[0],
+        x_empty.channel_spec,
+        training=False,
+        constants=dict(constants_empty),
+    )
+    y_step_dyn, s_final, _ = utils.step_by_step_dynamic(
+        l,
+        x_flushed,
+        training=False,
+        initial_state=s0,
+        constants=dict(constants_flushed),
+        stream_constants=stream_constants,
+    )
+    return y_step_dyn, s_final
 
   @parameterized.named_parameters(
-      (
-          'DotProductAttention',
-          sl.DotProductAttention.Config(
-              source_name='src', num_heads=2, units_per_head=4
-          ),
-          {'src': sl.ShapeDType((2, 6, 8), jnp.float32)},
-          True,
-      ),
+      (case.name, case) for case in _JAX_ONLY_LAYER_CASES
+  )
+  def test_jax_only_zero_length_sequences(self, case: ZeroLengthCase):
+    self._run_zero_length_case(case)
+
+  @parameterized.named_parameters(
       (
           'GmmAttention',
           sl.GmmAttention.Config(
@@ -1107,7 +676,7 @@ class ZeroLengthSequenceTest(test_utils.SequenceLayerTest):
               num_components=3,
               monotonic=True,
           ),
-          {'src': sl.ShapeDType((2, 6, 8), jnp.float32)},
+          {'src': (2, 6, 8)},
           False,
       ),
       (
@@ -1115,51 +684,135 @@ class ZeroLengthSequenceTest(test_utils.SequenceLayerTest):
           sl.MultiSourceDotProductAttention.Config(
               source_names=('src1', 'src2'), num_heads=2, units_per_head=4
           ),
-          {
-              'src1': sl.ShapeDType((2, 6, 8), jnp.float32),
-              'src2': sl.ShapeDType((2, 4, 8), jnp.float32),
-          },
+          {'src1': (2, 6, 8), 'src2': (2, 4, 8)},
           True,
       ),
   )
   def test_zero_length_cross_attention_sources(
       self,
       config: sl.SequenceLayerConfig,
-      constants_spec: dict[str, sl.ShapeDType],
+      source_shapes: Mapping[str, tuple[int, ...]],
       test_empty_source_time: bool,
   ):
-    key = jax.random.PRNGKey(42)
-    x = test_utils.random_sequence(2, 5, 8, low_length=1, high_length=6)
-    constants_init = {
-        k: test_utils.random_sequence(*spec.shape, dtype=spec.dtype)
-        for k, spec in constants_spec.items()
-    }
-    l = self.init_and_bind_layer(
-        key, config.make(), x, constants=constants_init
+    self._check_zero_length_sources(
+        config, source_shapes, test_empty_source_time=test_empty_source_time
     )
 
-    # Logical zero-length sources (all source timesteps masked invalid).
-    constants_zero_mask = {
-        k: sl.Sequence(v.values, jnp.zeros_like(v.mask)).mask_invalid()
-        for k, v in constants_init.items()
-    }
-    y_zero_src = self.verify_contract(
-        l,
-        x,
-        training=False,
-        constants=constants_zero_mask,
-        test_receptive_field=False,
+  @override
+  def _run_training_zero_length_case(self, case: ZeroLengthCase) -> None:
+    key = jax.random.PRNGKey(99)
+    x_init = self._make_case_sequence(
+        case.input_shape, case.input_dtype(self.xp)
     )
-    _assert_tree_all_finite(self, y_zero_src.values)
+    constants: dict[str, Any] = {}
+    if case.constants_spec is not None:
+      for name, (c_shape, c_dtype_fn) in case.constants_spec.items():
+        constants[name] = self._make_case_sequence(c_shape, c_dtype_fn(self.xp))
 
-    # Physical zero-length sources (source time == 0).
-    if test_empty_source_time:
-      constants_empty_src = {k: v[:, :0] for k, v in constants_init.items()}
-      y_empty_src = l.layer(
-          x, training=False, constants=constants_empty_src
-      ).mask_invalid()
-      _assert_tree_all_finite(self, y_empty_src.values)
-      self.assertSequencesClose(y_empty_src, y_zero_src)
+    config = case.make_config(self.sl, self.xp, self.nn)
+    l_module = config.make()
+    variables = l_module.init(
+        {'params': key, 'dropout': key, 'random': key},
+        x_init,
+        training=True,
+        constants=constants,
+    )
+    is_stream_synced_constants = isinstance(
+        l_module, self._stream_synced_constant_types()
+    )
+
+    # Logical zero-length (lengths == 0) in training mode, including unmasked
+    # NaN values at invalid timesteps (DESIGN.md Rule 4) and VJP finiteness.
+    zero_mask = self._make_zero_mask(x_init.mask)
+    if is_stream_synced_constants:
+      constants_zero = {
+          k: sl.Sequence(v.values, self._make_zero_mask(v.mask)).mask_invalid()
+          for k, v in constants.items()
+      }
+    else:
+      constants_zero = constants
+    x_zero = sl.Sequence(jnp.full_like(x_init.values, jnp.nan), zero_mask)
+    y_zero, updated_vars = l_module.apply(
+        variables,
+        x_zero,
+        training=True,
+        constants=constants_zero,
+        mutable=list(variables.keys()),
+        rngs={'dropout': key, 'random': key},
+        method=l_module.layer,
+    )
+    y_zero = y_zero.mask_invalid()
+    self.verify_masked(y_zero)
+    self._assert_values_all_finite(y_zero.values)
+    self._assert_values_all_finite(updated_vars)
+    if 'batch_stats' in variables:
+      np.testing.assert_allclose(
+          jax.tree.leaves(updated_vars['batch_stats']),
+          jax.tree.leaves(variables['batch_stats']),
+      )
+
+    def train_loss_fn(params, seq_values, seq_mask, consts):
+      seq = sl.Sequence(seq_values, seq_mask)
+      out, _ = l_module.apply(
+          {**variables, 'params': params}
+          if 'params' in variables
+          else variables,
+          seq,
+          training=True,
+          constants=consts,
+          mutable=[k for k in variables if k != 'params'],
+          rngs={'dropout': key, 'random': key},
+          method=l_module.layer,
+      )
+      return jnp.sum(out.mask_invalid().values)
+
+    params_init = variables.get('params', {})
+    grad_fn = jax.grad(train_loss_fn, argnums=(0, 1))
+    for vjp_vals in (
+        jnp.zeros_like(x_init.values),
+        jnp.full_like(x_init.values, 1e20),
+    ):
+      params_grad, x_vals_grad = grad_fn(
+          params_init, vjp_vals, zero_mask, constants_zero
+      )
+      # The masked loss is constant (0) on zero_mask, so gradients are zero.
+      for grad in jax.tree.leaves((params_grad, x_vals_grad)):
+        np.testing.assert_array_equal(grad, np.zeros_like(grad), strict=True)
+
+    # Physical zero-length (time == 0) in training mode.
+    x_empty = x_init[:, :0]
+    constants_empty = (
+        {k: v[:, :0] for k, v in constants.items()}
+        if is_stream_synced_constants
+        else constants
+    )
+    y_spec = l_module.bind(variables).get_output_spec(
+        x_empty.channel_spec, constants=constants_empty
+    )
+    y_empty, updated_vars_empty = l_module.apply(
+        variables,
+        x_empty,
+        training=True,
+        constants=constants_empty,
+        mutable=list(variables.keys()),
+        rngs={'dropout': key, 'random': key},
+        method=l_module.layer,
+    )
+    y_empty = y_empty.mask_invalid()
+    self.assertEqual(y_empty.shape, (x_empty.shape[0], 0, *y_spec.shape))
+    self._assert_values_all_finite(y_empty.values)
+    self._assert_values_all_finite(updated_vars_empty)
+    if 'batch_stats' in variables:
+      np.testing.assert_allclose(
+          jax.tree.leaves(updated_vars_empty['batch_stats']),
+          jax.tree.leaves(variables['batch_stats']),
+      )
+    params_grad_empty, x_vals_grad_empty = grad_fn(
+        params_init, x_empty.values, x_empty.mask, constants_empty
+    )
+    self.assertEqual(x_vals_grad_empty.shape, x_empty.shape)
+    self._assert_values_all_finite(params_grad_empty)
+    self._assert_values_all_finite(x_vals_grad_empty)
 
   @parameterized.named_parameters(
       (
@@ -1169,8 +822,6 @@ class ZeroLengthSequenceTest(test_utils.SequenceLayerTest):
               training_only=True,
           ),
       ),
-      ('BatchNormalization', sl.BatchNormalization.Config()),
-      ('Dropout', sl.Dropout.Config(rate=0.5)),
       (
           'MixtureOfExperts',
           sl.MixtureOfExperts.Config(
@@ -1201,81 +852,16 @@ class ZeroLengthSequenceTest(test_utils.SequenceLayerTest):
           ),
       ),
   )
-  def test_zero_length_training_mode_layers(
+  def test_jax_only_zero_length_training_mode_layers(
       self, config: sl.SequenceLayerConfig
   ):
-    key = jax.random.PRNGKey(99)
-    x_init = test_utils.random_sequence(2, 6, 8, low_length=2, high_length=7)
-    l_module = config.make()
-    variables = l_module.init(
-        {'params': key, 'dropout': key, 'random': key},
-        x_init,
-        training=True,
+    self._run_training_zero_length_case(
+        _jax_case(
+            type(config).__qualname__,
+            config,
+            input_spec=sl.ShapeDType((2, 6, 8), jnp.float32),
+        )
     )
-
-    # Logical zero-length (lengths == 0) in training mode, including unmasked
-    # NaN values at invalid timesteps (DESIGN.md Rule 4) and VJP finiteness.
-    x_zero = sl.Sequence(
-        jnp.full_like(x_init.values, jnp.nan), jnp.zeros_like(x_init.mask)
-    )
-    y_zero, updated_vars = l_module.apply(
-        variables,
-        x_zero,
-        training=True,
-        mutable=list(variables.keys()),
-        rngs={'dropout': key, 'random': key},
-        method=l_module.layer,
-    )
-    y_zero = y_zero.mask_invalid()
-    self.verify_masked(y_zero)
-    _assert_tree_all_finite(self, y_zero.values)
-    _assert_tree_all_finite(self, updated_vars)
-    if 'batch_stats' in variables:
-      np.testing.assert_allclose(
-          jax.tree.leaves(updated_vars['batch_stats']),
-          jax.tree.leaves(variables['batch_stats']),
-      )
-
-    def train_loss_fn(params, seq_values):
-      seq = sl.Sequence(seq_values, jnp.zeros_like(x_init.mask))
-      out, _ = l_module.apply(
-          {**variables, 'params': params}
-          if 'params' in variables
-          else variables,
-          seq,
-          training=True,
-          mutable=[k for k in variables if k != 'params'],
-          rngs={'dropout': key, 'random': key},
-          method=l_module.layer,
-      )
-      return jnp.sum(out.mask_invalid().values)
-
-    params_init = variables.get('params', {})
-    params_grad, x_vals_grad = jax.grad(train_loss_fn, argnums=(0, 1))(
-        params_init, jnp.full_like(x_init.values, 1e20)
-    )
-    _assert_tree_all_finite(self, params_grad)
-    _assert_tree_all_finite(self, x_vals_grad)
-
-    # Physical zero-length (time == 0) in training mode.
-    x_empty = x_init[:, :0]
-    y_empty, updated_vars_empty = l_module.apply(
-        variables,
-        x_empty,
-        training=True,
-        mutable=list(variables.keys()),
-        rngs={'dropout': key, 'random': key},
-        method=l_module.layer,
-    )
-    y_empty = y_empty.mask_invalid()
-    self.assertEqual(y_empty.shape, (2, 0, 8))
-    _assert_tree_all_finite(self, y_empty.values)
-    _assert_tree_all_finite(self, updated_vars_empty)
-    if 'batch_stats' in variables:
-      np.testing.assert_allclose(
-          jax.tree.leaves(updated_vars_empty['batch_stats']),
-          jax.tree.leaves(variables['batch_stats']),
-      )
 
 
 if __name__ == '__main__':

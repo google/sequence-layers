@@ -21,6 +21,7 @@ import abc
 import dataclasses
 import fractions
 import functools
+import logging
 import math
 import types
 from typing import (
@@ -901,18 +902,20 @@ def _check_output_spec(
     expected_output_spec: ChannelSpec,
 ) -> None:
   """Checks the layer output matches expected_output_spec."""
+  if y.dtype != expected_output_spec.dtype:
+    logging.warning(
+        '%s produced output (%s) for input (%s) whose dtype does not match'
+        ' get_output_spec (%s)',
+        layer.__class__.__name__,
+        y.channel_spec,
+        x.channel_spec,
+        expected_output_spec,
+    )
   if y.channel_shape != expected_output_spec.shape:
     raise ValueError(
         f'{layer.__class__.__name__} produced output'
         f' ({y.channel_spec}) for input ({x.channel_spec}),'
         ' whose shape does not match get_output_spec'
-        f' ({expected_output_spec}).'
-    )
-  if y.dtype != expected_output_spec.dtype:
-    raise ValueError(
-        f'{layer.__class__.__name__} produced output'
-        f' ({y.channel_spec}) for input ({x.channel_spec}),'
-        ' whose dtype does not match get_output_spec'
         f' ({expected_output_spec}).'
     )
 

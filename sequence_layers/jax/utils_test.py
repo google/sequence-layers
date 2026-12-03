@@ -29,6 +29,15 @@ from sequence_layers.jax import meta
 from sequence_layers.jax import test_utils
 from sequence_layers.jax import utils
 from sequence_layers.jax._src import types
+from sequence_layers.specs import utils_behaviors as spec
+
+
+class ModuleSpecTest(test_utils.SequenceLayerTest, spec.ModuleSpecTest):
+  """Tests JAX `utils` conformance to `specs.utils.ModuleSpec`."""
+
+
+class SharedUtilsTest(test_utils.SequenceLayerTest, spec.UtilsTest):
+  """Shared behavior tests for `sequence_layers.jax.utils`."""
 
 
 def _array_to_spec(arr: jax.Array) -> types.ShapeDType:
@@ -610,49 +619,47 @@ class SequenceBroadcastTest(test_utils.SequenceLayerTest):
         expected_channels,
     )
 
-  @parameterized.parameters(
-      (utils.CombinationMode.STACK, (2, 3, 5)),
-      (utils.CombinationMode.CONCAT, (3, 10)),
-      (utils.CombinationMode.ADD, (3, 5)),
-      (utils.CombinationMode.MEAN, (3, 5)),
-      (utils.CombinationMode.PRODUCT, (3, 5)),
+  @parameterized.product(
+      [
+          dict(bt_shapes=((2, 4), (2, 4)), expected_bt_shape=(2, 4)),
+          dict(bt_shapes=((1, 2), (3, 1)), expected_bt_shape=(3, 2)),
+          # A time of 1 broadcasts to a time of 0, as in NumPy.
+          dict(bt_shapes=((2, 0), (2, 1)), expected_bt_shape=(2, 0)),
+          dict(bt_shapes=((2, 1), (2, 0)), expected_bt_shape=(2, 0)),
+          dict(bt_shapes=((2, 0), (1, 1)), expected_bt_shape=(2, 0)),
+          dict(bt_shapes=((1, 0), (2, 0)), expected_bt_shape=(2, 0)),
+      ],
+      [
+          dict(
+              mode=utils.CombinationMode.STACK,
+              expected_channel_shape=(2, 3, 5),
+          ),
+          dict(
+              mode=utils.CombinationMode.CONCAT,
+              expected_channel_shape=(3, 10),
+          ),
+          dict(mode=utils.CombinationMode.ADD, expected_channel_shape=(3, 5)),
+          dict(mode=utils.CombinationMode.MEAN, expected_channel_shape=(3, 5)),
+          dict(
+              mode=utils.CombinationMode.PRODUCT,
+              expected_channel_shape=(3, 5),
+          ),
+      ],
   )
-  def test_sequence_broadcast_combine(self, mode, expected_channel_shape):
-    batch_size, time = 2, 4
-    x = test_utils.random_sequence(batch_size, time, 3, 5)
-    y = test_utils.random_sequence(batch_size, time, 5)
+  def test_sequence_broadcast_combine(
+      self, bt_shapes, expected_bt_shape, mode, expected_channel_shape
+  ):
+    x = test_utils.random_sequence(*bt_shapes[0], 3, 5)
+    y = test_utils.random_sequence(*bt_shapes[1], 5)
     output = utils.sequence_broadcast_combine(mode, x, y)
+    self.assertEqual(output.shape[:2], expected_bt_shape)
+    self.assertEqual(output.mask.shape, expected_bt_shape)
     self.assertEqual(output.channel_shape, expected_channel_shape)
     self.assertEqual(
         utils.sequence_broadcast_combine_output_channel_shape(
             mode, x.channel_shape, y.channel_shape
         ),
         expected_channel_shape,
-    )
-
-  @parameterized.product(
-      [
-          dict(bt_shapes=((2, 0), (2, 1)), expected_bt_shape=(2, 0)),
-          dict(bt_shapes=((2, 1), (2, 0)), expected_bt_shape=(2, 0)),
-          dict(bt_shapes=((2, 0), (1, 1)), expected_bt_shape=(2, 0)),
-          dict(bt_shapes=((1, 0), (2, 0)), expected_bt_shape=(2, 0)),
-      ],
-      mode=list(utils.CombinationMode),
-  )
-  def test_sequence_broadcast_combine_zero_time(
-      self, bt_shapes, expected_bt_shape, mode
-  ):
-    """A time of 1 broadcasts to a time of 0, as in NumPy."""
-    x = test_utils.random_sequence(*bt_shapes[0], 3)
-    y = test_utils.random_sequence(*bt_shapes[1], 1)
-    output = utils.sequence_broadcast_combine(mode, x, y)
-    self.assertEqual(output.shape[:2], expected_bt_shape)
-    self.assertEqual(output.mask.shape, expected_bt_shape)
-    self.assertEqual(
-        output.channel_shape,
-        utils.sequence_broadcast_combine_output_channel_shape(
-            mode, x.channel_shape, y.channel_shape
-        ),
     )
 
   @parameterized.product(

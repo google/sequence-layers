@@ -17,6 +17,7 @@
 # pylint: disable=useless-import-alias
 from sequence_layers.jax import backend as backend
 from sequence_layers.jax import initializers as initializers
+from sequence_layers.jax import utils as utils
 
 # pylint: disable=wildcard-import
 from sequence_layers.jax._src.dataclass_repr import *

@@ -17,6 +17,7 @@
 # pylint: disable=useless-import-alias
 from sequence_layers.mlx import backend as backend
 from sequence_layers.mlx import initializers as initializers
+from sequence_layers.mlx import utils as utils
 
 # pylint: disable=wildcard-import
 from sequence_layers.mlx._src.attention import *

@@ -18,6 +18,7 @@ from unittest import mock
 from absl.testing import absltest
 import mlx.core as mx
 import numpy as np
+from sequence_layers.mlx import test_utils
 from sequence_layers.mlx import typing
 from sequence_layers.mlx._src import types
 
@@ -69,4 +70,4 @@ class TypedTest(absltest.TestCase):
 
 
 if __name__ == '__main__':
-  absltest.main()
+  test_utils.main()

@@ -85,7 +85,7 @@ class CheckDecoratorsTest(
     test_utils.SequenceLayerTest, spec.CheckDecoratorsTest
 ):
 
-  def test_check_decorators_reject_output_dtype_mismatch(self) -> None:
+  def test_check_decorators_warn_on_output_dtype_mismatch(self) -> None:
     xp = self.xp
 
     class MismatchedDTypeLayer(types.SequenceLayer):
@@ -180,19 +180,106 @@ class CheckDecoratorsTest(
 
     layer = MismatchedDTypeLayer()
     float_x = sl.Sequence.from_values(xp.zeros((1, 2, 3), dtype=xp.float32))
-    self.assertEqual(layer.layer(float_x, training=False).dtype, xp.float32)
+    with self.assertNoLogs(level='WARNING'):
+      self.assertEqual(layer.layer(float_x, training=False).dtype, xp.float32)
 
     int_x = sl.Sequence.from_values(xp.zeros((1, 2, 3), dtype=xp.int32))
     for call_fn in (
         lambda: layer.layer(int_x, training=False),
-        lambda: layer.layer_with_emits(int_x, training=False),
-        lambda: layer.step(int_x, (), training=False),
-        lambda: layer.step_with_emits(int_x, (), training=False),
+        lambda: layer.layer_with_emits(int_x, training=False)[0],
+        lambda: layer.step(int_x, (), training=False)[0],
+        lambda: layer.step_with_emits(int_x, (), training=False)[0],
     ):
+      with self.assertLogs(level='WARNING') as logs:
+        y = call_fn()
+      self.assertEqual(y.dtype, xp.float32)
+      self.assertTrue(
+          any('dtype does not match get_output_spec' in m for m in logs.output),
+          logs.output,
+      )
+
+  def test_check_decorators_reject_output_shape_mismatch(self) -> None:
+    xp = self.xp
+
+    class MismatchedShapeLayer(types.PreservesType, types.Stateless):
+      """Declares channel shape `(99,)` while returning `x` unchanged."""
+
+      @override
+      def get_output_shape(
+          self,
+          input_shape: types.ShapeLike,
+          *,
+          constants: types.Constants | None = None,
+      ) -> types.Shape:
+        del input_shape, constants
+        return (99,)
+
+      @override
+      @types.check_layer
+      def layer(
+          self,
+          x: types.Sequence,
+          *,
+          training: bool,
+          constants: types.Constants | None = None,
+      ) -> types.Sequence:
+        del training, constants
+        return x
+
+      @override
+      @types.check_layer_with_emits
+      def layer_with_emits(
+          self,
+          x: types.Sequence,
+          *,
+          training: bool,
+          constants: types.Constants | None = None,
+      ) -> tuple[types.Sequence, types.Emits]:
+        del training, constants
+        return x, ()
+
+      @override
+      @types.check_step
+      def step(
+          self,
+          x: types.Sequence,
+          state: types.State,
+          *,
+          training: bool,
+          constants: types.Constants | None = None,
+      ) -> tuple[types.Sequence, types.State]:
+        del training, constants
+        return x, state
+
+      @override
+      @types.check_step_with_emits
+      def step_with_emits(
+          self,
+          x: types.Sequence,
+          state: types.State,
+          *,
+          training: bool,
+          constants: types.Constants | None = None,
+      ) -> tuple[types.Sequence, types.State, types.Emits]:
+        del training, constants
+        return x, state, ()
+
+    layer = MismatchedShapeLayer()
+    matching_x = sl.Sequence.from_values(xp.zeros((1, 2, 99), dtype=xp.float32))
+    mismatched_x = sl.Sequence.from_values(
+        xp.zeros((1, 2, 3), dtype=xp.float32)
+    )
+    for call_fn in (
+        lambda x: layer.layer(x, training=False),
+        lambda x: layer.layer_with_emits(x, training=False)[0],
+        lambda x: layer.step(x, (), training=False)[0],
+        lambda x: layer.step_with_emits(x, (), training=False)[0],
+    ):
+      self.assertEqual(call_fn(matching_x).shape, (1, 2, 99))
       with self.assertRaisesRegex(
-          ValueError, 'dtype does not match get_output_spec'
+          ValueError, 'shape does not match get_output_spec'
       ):
-        call_fn()
+        call_fn(mismatched_x)
 
 
 if __name__ == '__main__':

@@ -14,7 +14,6 @@
 """Internal utilities shared across MLX sequence layer modules."""
 
 from collections.abc import Callable, Sequence as TypingSequence
-import enum
 import fractions
 import functools
 import math
@@ -24,6 +23,7 @@ from typing import Any, cast
 import mlx.core as mx
 from sequence_layers.mlx import typing
 from sequence_layers.mlx._src import types
+from sequence_layers.specs import utils as utils_spec
 
 PaddingMode = types.PaddingMode
 
@@ -245,14 +245,14 @@ def analyze_einsum(
 
 
 def einsum_project(
-    values: mx.array,
-    kernel: mx.array,
-    bias: mx.array | None,
+    values: typing.Shaped[typing.ArrayT, 'B T *D'],
+    kernel: typing.Shaped[typing.ArrayT, '...'],
+    bias: typing.Shaped[typing.ArrayT, '...'] | None,
     *,
     equation: str,
     dtype: types.DType,
     activation: Callable[[mx.array], mx.array] | None = None,
-) -> mx.array:
+) -> typing.Shaped[typing.ArrayT, 'B T *E']:
   """Projects `values` via `mx.einsum` in `dtype`, plus bias or activation."""
   y = mx.einsum(equation, values.astype(dtype), kernel.astype(dtype))
   if bias is not None:
@@ -351,14 +351,7 @@ def sequence_broadcast_affine(
   return types.Sequence(values, mask)
 
 
-class CombinationMode(enum.Enum):
-  """The type of combination to perform across parallel sequence branches."""
-
-  STACK = 1
-  CONCAT = 2
-  ADD = 3
-  MEAN = 4
-  PRODUCT = 5
+CombinationMode = utils_spec.CombinationMode
 
 
 def insert_with_unique_key(

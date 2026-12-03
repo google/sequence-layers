@@ -18,9 +18,11 @@ https://typing.python.org/en/latest/spec/protocol.html#modules-as-implementation
 
 from typing import Protocol, runtime_checkable
 
-# backend and initializers below shadow the modules in their annotations.
+# backend, initializers, and utils below shadow the modules in their
+# annotations.
 from sequence_layers.specs import backend as backend_spec
 from sequence_layers.specs import initializers as initializers_spec
+from sequence_layers.specs import utils as utils_spec
 from sequence_layers.specs._src import attention as attention_spec
 from sequence_layers.specs._src import combinators as combinators_spec
 from sequence_layers.specs._src import conditioning as conditioning_spec
@@ -59,6 +61,10 @@ class ModuleSpec(
 
   @property
   def initializers(self) -> initializers_spec.ModuleSpec:
+    ...
+
+  @property
+  def utils(self) -> utils_spec.ModuleSpec:
     ...
 
 
