@@ -13,12 +13,12 @@
 # limitations under the License.
 import functools
 import itertools
-from typing import Literal
+from typing import Any, Literal, override
+
 from absl.testing import parameterized
 import chex
 import jax
 import jax.numpy as jnp
-from sequence_layers.jax import position
 from sequence_layers.jax import test_utils
 from sequence_layers.jax._src import types
 from sequence_layers.jax.attention import common
@@ -26,6 +26,7 @@ from sequence_layers.jax.attention import dot_product_attention
 from sequence_layers.jax.attention import shaw_relative_position_embedding
 from sequence_layers.jax.attention import t5_relative_position_embedding
 from sequence_layers.jax.attention import test_utils as attention_test_utils
+from sequence_layers.specs._src import attention_behaviors as spec
 
 
 # Custom init function so that position bias decreases as absolute
@@ -50,7 +51,53 @@ def _t5_position_bias_mat_init(
   return bias_matrix
 
 
-class DotProductAttentionTest(test_utils.SequenceLayerTest):
+class DotProductAttentionTest(
+    test_utils.SequenceLayerTest,
+    spec.DotProductAttentionTest,
+):
+
+  _assert_param_shapes = staticmethod(
+      attention_test_utils.assert_param_dtypes_inits_shapes
+  )
+
+  @override
+  def _default_config_kwargs(self) -> dict[str, Any]:
+    return dict(precision=jax.lax.Precision.HIGHEST)
+
+  @override
+  def _cast_params(self, layer: Any, dtype: Any) -> Any:
+    return layer.bind(
+        test_utils.cast_from_to(layer.variables, jnp.float32, dtype)
+    )
+
+  def test_invalid_sink_and_kv_head_configs_raise(self):
+    x = test_utils.random_sequence(2, 3, 3)
+    constants = {'source': test_utils.random_sequence(2, 5, 2)}
+    cases: tuple[tuple[dict[str, Any], str], ...] = (
+        (dict(num_sink_embeddings=-1), 'num_sink_embeddings=-1 >= 0'),
+        (
+            dict(num_sink_embeddings=1, use_sink_scalars=True),
+            'Cannot use both sink embeddings and sink scalars',
+        ),
+        (
+            dict(num_sink_embeddings=1, zero_fully_masked=True),
+            'zero_fully_masked and sink_key_logits are incompatible',
+        ),
+        (dict(num_kv_heads=3), r'divisible by positive num_kv_heads \(3\)'),
+        (dict(num_kv_heads=0), r'divisible by positive num_kv_heads \(0\)'),
+        (dict(num_kv_heads=-1), r'divisible by positive num_kv_heads \(-1\)'),
+    )
+    for kwargs, regex in cases:
+      with self.subTest(**kwargs), self.assertRaisesRegex(ValueError, regex):
+        dot_product_attention.DotProductAttention.Config(
+            source_name='source',
+            num_heads=4,
+            units_per_head=3,
+            input_projection=common.SeparateQueryKeyValueProjection(),
+            **kwargs,
+        ).make().init(
+            jax.random.PRNGKey(0), x, training=False, constants=constants
+        )
 
   @parameterized.parameters(
       (1, 2, 0, False),
@@ -58,7 +105,7 @@ class DotProductAttentionTest(test_utils.SequenceLayerTest):
       (3, 5, 1, False),
       (3, 5, 0, True),
   )
-  def test_dot_product_attention(
+  def test_dot_product_attention_with_sinks(
       self, num_heads, units_per_head, num_sink_embeddings, use_sink_scalars
   ):
     key = jax.random.PRNGKey(1234)
@@ -82,10 +129,6 @@ class DotProductAttentionTest(test_utils.SequenceLayerTest):
     x = test_utils.random_sequence(batch_size, 1, channels)
     l = self.init_and_bind_layer(key, l, x, constants=constants)
 
-    self.assertEqual(l.block_size, 1)
-    self.assertEqual(l.output_ratio, 1)
-    self.assertEqual(l.name, 'dot_product_attention')
-
     attention_test_utils.assert_param_dtypes_inits_shapes(
         l,
         x,
@@ -95,13 +138,8 @@ class DotProductAttentionTest(test_utils.SequenceLayerTest):
         input_projection=l.config.input_projection,
     )
 
-    channels = 3
     for time in [11, 12]:
       x = test_utils.random_sequence(batch_size, time, channels)
-      self.assertEqual(
-          l.get_output_shape_for_sequence(x, constants=constants),
-          (num_heads, units_per_head),
-      )
       self.verify_contract(
           l,
           x,
@@ -110,55 +148,6 @@ class DotProductAttentionTest(test_utils.SequenceLayerTest):
           grad_atol=1e-5,
           grad_rtol=1e-5,
       )
-
-  def test_emit_outputs(self):
-    key = jax.random.PRNGKey(1234)
-    num_heads, units_per_head = 3, 5
-    batch_size, source_time, source_channels = 2, 11, 2
-    source_name = 'source'
-    l = dot_product_attention.DotProductAttention.Config(
-        source_name,
-        num_heads=num_heads,
-        units_per_head=units_per_head,
-        precision=jax.lax.Precision.HIGHEST,
-        name='dot_product_attention',
-    ).make()
-
-    source = test_utils.random_sequence(
-        batch_size, source_time, source_channels
-    )
-    constants = {source_name: source}
-    time, channels = 7, 3
-    x = test_utils.random_sequence(batch_size, time, channels)
-    l = self.init_and_bind_layer(key, l, x, constants=constants)
-
-    self.assertEqual(l.block_size, 1)
-    self.assertEqual(l.output_ratio, 1)
-    self.assertEqual(l.name, 'dot_product_attention')
-
-    _, emits = l.layer_with_emits(x, training=False, constants=constants)
-    self.assertEqual(
-        emits.probabilities_by_source[source_name].shape,
-        (batch_size, time, num_heads, source_time),
-    )
-
-    # Only run three timesteps of the sequence.
-    x = x[:, :3]
-    _, _, emits = l.step_with_emits(
-        x,
-        l.get_initial_state(
-            batch_size=batch_size,
-            input_spec=x.channel_spec,
-            training=False,
-            constants=constants,
-        ),
-        training=False,
-        constants=constants,
-    )
-    self.assertEqual(
-        emits.probabilities_by_source[source_name].shape,
-        (batch_size, 3, num_heads, source_time),
-    )
 
   @parameterized.parameters(True, False)
   def test_dropout(self, broadcast_dropout_across_queries):
@@ -223,102 +212,6 @@ class DotProductAttentionTest(test_utils.SequenceLayerTest):
     for t in range(1, 5):
       self.assertAllClose(probabilities[:, 0], probabilities[:, t])
     self.assertNotAllClose(probabilities[:, :, 0], probabilities[:, :, 1])
-
-  def test_logits_soft_cap(self):
-    key = jax.random.PRNGKey(1234)
-    num_heads, units_per_head = 3, 5
-    batch_size, source_time, source_channels = 2, 11, 2
-    source_name = 'source'
-    l = dot_product_attention.DotProductAttention.Config(
-        source_name,
-        num_heads=num_heads,
-        units_per_head=units_per_head,
-        precision=jax.lax.Precision.HIGHEST,
-        attention_logits_soft_cap=50.0,
-        name='dot_product_attention',
-    ).make()
-
-    source = test_utils.random_sequence(
-        batch_size, source_time, source_channels
-    )
-    constants = {source_name: source}
-    time, channels = 21, 3
-    x = test_utils.random_sequence(batch_size, time, channels)
-    l = self.init_and_bind_layer(key, l, x, constants=constants)
-
-    self.assertEqual(l.block_size, 1)
-    self.assertEqual(l.output_ratio, 1)
-    self.assertEqual(l.name, 'dot_product_attention')
-
-    self.assertEqual(
-        l.get_output_shape_for_sequence(x, constants=constants),
-        (num_heads, units_per_head),
-    )
-    self.verify_contract(
-        l,
-        x,
-        training=False,
-        constants=constants,
-        grad_atol=1e-5,
-        grad_rtol=1e-5,
-    )
-
-  @parameterized.parameters(
-      (1, 2),
-      (3, 6),
-  )
-  def test_rotary_positional_encoding(self, num_heads, units_per_head):
-    key = jax.random.PRNGKey(1234)
-    batch_size, source_time, source_channels = 2, 11, 2
-    source_name = 'source'
-    l = dot_product_attention.DotProductAttention.Config(
-        source_name,
-        num_heads=num_heads,
-        units_per_head=units_per_head,
-        query_network=position.ApplyRotaryPositionalEncoding.Config(
-            max_wavelength=10000
-        ),
-        key_network=position.ApplyRotaryPositionalEncoding.Config(
-            max_wavelength=10000
-        ),
-        # Doesn't make sense but just to test the plumbing.
-        value_network=position.ApplyRotaryPositionalEncoding.Config(
-            max_wavelength=10000
-        ),
-        name='dot_product_attention',
-    ).make()
-
-    source = test_utils.random_sequence(
-        batch_size, source_time, source_channels
-    )
-    constants = {source_name: source}
-    channels = 3
-    x = test_utils.random_sequence(batch_size, 1, channels)
-    l = self.init_and_bind_layer(key, l, x, constants=constants)
-
-    self.assertEqual(l.block_size, 1)
-    self.assertEqual(l.output_ratio, 1)
-    self.assertEqual(l.name, 'dot_product_attention')
-
-    attention_test_utils.assert_param_dtypes_inits_shapes(
-        l, x, constants=constants, input_projection=l.config.input_projection
-    )
-
-    channels = 3
-    for time in [11, 12]:
-      x = test_utils.random_sequence(batch_size, time, channels)
-      self.assertEqual(
-          l.get_output_shape_for_sequence(x, constants=constants),
-          (num_heads, units_per_head),
-      )
-      self.verify_contract(
-          l,
-          x,
-          training=False,
-          constants=constants,
-          grad_atol=1e-5,
-          grad_rtol=1e-5,
-      )
 
   @parameterized.parameters(
       (1, 2, 3, 0),
@@ -459,72 +352,6 @@ class DotProductAttentionTest(test_utils.SequenceLayerTest):
             jnp.all(attention_probs[:, i, :, j] < attention_probs[:, i, :, i])
         )
 
-  @parameterized.product(
-      test_utils.standard_dtype_configs(),
-      config=(
-          dict(per_dim_scale=True),
-          dict(attention_logits_soft_cap=20.0),
-          dict(
-              query_network=position.ApplyRotaryPositionalEncoding.Config(
-                  max_wavelength=1000
-              ),
-              key_network=position.ApplyRotaryPositionalEncoding.Config(
-                  max_wavelength=1000
-              ),
-          ),
-      ),
-  )
-  def test_dtypes(self, param_dtype, input_dtype, compute_dtype, config):
-    key = jax.random.PRNGKey(1234)
-    batch_size, source_time, source_channels = 3, 7, 4
-    random_mask = True
-    source_name = 'source'
-    num_heads, units_per_head = 2, 6
-    defaults = dict(
-        source_name=source_name,
-        num_heads=num_heads,
-        units_per_head=units_per_head,
-        precision=jax.lax.Precision.HIGHEST,
-        compute_dtype=compute_dtype,
-        param_dtype=param_dtype,
-    )
-    l = dot_product_attention.DotProductAttention.Config(
-        **(defaults | config)
-    ).make()
-
-    source = test_utils.random_sequence(
-        batch_size,
-        source_time,
-        source_channels,
-        random_mask=random_mask,
-        dtype=input_dtype,
-    )
-    constants = {source_name: source}
-    time, channels = 5, 2
-    x = test_utils.random_sequence(
-        batch_size, time, channels, random_mask=random_mask, dtype=input_dtype
-    )
-    l = self.init_and_bind_layer(key, l, x, constants=constants)
-
-    attention_test_utils.assert_param_dtypes_inits_shapes(
-        l, x, constants=constants, input_projection=l.config.input_projection
-    )
-
-    x = test_utils.random_sequence(
-        batch_size, time, channels, random_mask=random_mask, dtype=input_dtype
-    )
-    self.assertEqual(
-        l.get_output_shape_for_sequence(x, constants=constants),
-        (num_heads, units_per_head),
-    )
-    self.verify_contract(
-        l,
-        x,
-        training=False,
-        constants=constants,
-        **test_utils.get_grad_tols(l, x, param_dtype, compute_dtype),
-    )
-
   @parameterized.parameters(
       (1, 3),
       (2, 5),
@@ -647,109 +474,6 @@ class DotProductAttentionTest(test_utils.SequenceLayerTest):
     chex.assert_trees_all_close(ys_step, out.values)
 
   @parameterized.product(
-      config=(
-          dict(per_dim_scale=True),
-          dict(attention_logits_soft_cap=20.0),
-          dict(
-              query_network=position.ApplyRotaryPositionalEncoding.Config(
-                  max_wavelength=1000
-              ),
-              key_network=position.ApplyRotaryPositionalEncoding.Config(
-                  max_wavelength=1000
-              ),
-          ),
-      )
-  )
-  def test_bf16_mode(self, config):
-    """Tests that when inputs / params are bfloat16, the output is bfloat16."""
-    key = jax.random.PRNGKey(1234)
-    batch_size, source_time, source_channels = 3, 7, 4
-    random_mask = True
-    source_name = 'source'
-    num_heads, units_per_head = 2, 6
-    defaults = dict(
-        source_name=source_name,
-        num_heads=num_heads,
-        units_per_head=units_per_head,
-        precision=jax.lax.Precision.HIGHEST,
-    )
-    l = dot_product_attention.DotProductAttention.Config(
-        **(defaults | config)
-    ).make()
-
-    source = test_utils.random_sequence(
-        batch_size,
-        source_time,
-        source_channels,
-        random_mask=random_mask,
-        dtype=jnp.bfloat16,
-    )
-    constants = {source_name: source}
-    time, channels = 5, 2
-    x = test_utils.random_sequence(
-        batch_size, time, channels, random_mask=random_mask, dtype=jnp.bfloat16
-    )
-    l = self.init_and_bind_layer(key, l, x, constants=constants)
-
-    bf16_params = test_utils.cast_from_to(
-        l.variables, jnp.float32, jnp.bfloat16
-    )
-    l = l.bind(bf16_params)
-    y = l.layer(x, training=False, constants=constants)
-    self.assertEqual(y.dtype, jnp.bfloat16)
-
-  def test_query_key_value_network_supports_step(self):
-    key = jax.random.PRNGKey(1234)
-    x = test_utils.random_sequence(2, 1, 3)
-    source = test_utils.random_sequence(2, 1, 5)
-    constants = {'source': source}
-    l = dot_product_attention.DotProductAttention.Config(
-        'source',
-        num_heads=3,
-        units_per_head=5,
-        query_network=position.AddTimingSignal.Config(),
-        key_network=position.AddTimingSignal.Config(),
-        value_network=position.AddTimingSignal.Config(),
-    ).make()
-    l = self.init_and_bind_layer(key, l, x, constants=constants)
-    self.assertTrue(l.supports_step)
-
-    l = dot_product_attention.DotProductAttention.Config(
-        'source',
-        num_heads=3,
-        units_per_head=5,
-        query_network=test_utils.NonSteppableLayer.Config(),
-        key_network=position.AddTimingSignal.Config(),
-        value_network=position.AddTimingSignal.Config(),
-    ).make()
-    l = self.init_and_bind_layer(key, l, x, constants=constants)
-    self.assertFalse(l.supports_step)
-
-    l = dot_product_attention.DotProductAttention.Config(
-        'source',
-        num_heads=3,
-        units_per_head=5,
-        query_network=position.AddTimingSignal.Config(),
-        key_network=test_utils.NonSteppableLayer.Config(),
-        value_network=position.AddTimingSignal.Config(),
-    ).make()
-    l = self.init_and_bind_layer(key, l, x, constants=constants)
-    # Even if key / value network not steppable, we can still step.
-    self.assertTrue(l.supports_step)
-
-    l = dot_product_attention.DotProductAttention.Config(
-        'source',
-        num_heads=3,
-        units_per_head=5,
-        query_network=position.AddTimingSignal.Config(),
-        key_network=position.AddTimingSignal.Config(),
-        value_network=test_utils.NonSteppableLayer.Config(),
-    ).make()
-    l = self.init_and_bind_layer(key, l, x, constants=constants)
-    # Even if key / value network not steppable, we can still step.
-    self.assertTrue(l.supports_step)
-
-  @parameterized.product(
       (
           {
               'input_projection': common.SeparateQueryKeyValueProjection(),
@@ -784,7 +508,7 @@ class DotProductAttentionTest(test_utils.SequenceLayerTest):
       ),
       attention_sinks=('none', 'embeddings', 'scalars'),
   )
-  def test_projection_config(
+  def test_projection_config_gqa_and_sinks(
       self,
       input_projection: (
           common.SeparateQueryKeyValueProjection
@@ -821,10 +545,6 @@ class DotProductAttentionTest(test_utils.SequenceLayerTest):
     x = test_utils.random_sequence(batch_size, 1, channels)
     l = self.init_and_bind_layer(key, l, x, constants=constants)
 
-    self.assertEqual(l.block_size, 1)
-    self.assertEqual(l.output_ratio, 1)
-    self.assertEqual(l.name, 'dot_product_attention')
-
     attention_test_utils.assert_param_dtypes_inits_shapes(
         l,
         x,
@@ -835,10 +555,6 @@ class DotProductAttentionTest(test_utils.SequenceLayerTest):
     )
 
     x = test_utils.random_sequence(batch_size, 10, channels)
-    self.assertEqual(
-        l.get_output_shape_for_sequence(x, constants=constants),
-        (num_heads, units_per_head),
-    )
     self.verify_contract(
         l,
         x,

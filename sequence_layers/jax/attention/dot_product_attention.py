@@ -15,6 +15,7 @@
 
 import dataclasses
 import functools
+from typing import override
 
 from flax import linen as nn
 import jax.numpy as jnp
@@ -24,13 +25,20 @@ from sequence_layers.jax import typing as jt
 from sequence_layers.jax import utils
 from sequence_layers.jax._src import types
 from sequence_layers.jax.attention import common
+from sequence_layers.specs._src import attention as spec
 
 
-class DotProductAttention(types.Emitting):
+class DotProductAttention(
+    types.Emitting,
+    spec.DotProductAttention[types.Sequence, types.ChannelSpec],
+):
   """Dot product attention."""
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(
+      types.SequenceLayerConfig,
+      spec.DotProductAttention.Config,
+  ):
     """Configuration for DotProductAttention."""
 
     # The key to lookup source sequence from constants dictionary.
@@ -132,11 +140,13 @@ class DotProductAttention(types.Emitting):
     # An optional name for the layer.
     name: str | None = None
 
+    @override
     def make(self) -> 'DotProductAttention':
       return DotProductAttention(self, name=self.name)
 
   config: Config
 
+  @override
   def setup(self) -> None:
     common.validate_attention(
         self.config.source_name,
@@ -174,7 +184,16 @@ class DotProductAttention(types.Emitting):
           self.config.param_dtype,
       )
 
-    num_kv_heads = self.config.num_kv_heads or self.config.num_heads
+    num_kv_heads = (
+        self.config.num_heads
+        if self.config.num_kv_heads is None
+        else self.config.num_kv_heads
+    )
+    if num_kv_heads <= 0 or self.config.num_heads % num_kv_heads != 0:
+      raise ValueError(
+          f'Expected num_heads ({self.config.num_heads}) to be divisible by'
+          f' positive num_kv_heads ({num_kv_heads}) for {self.name}.'
+      )
 
     if self.config.broadcast_dropout_across_queries:
       if num_kv_heads != self.config.num_heads:
@@ -205,6 +224,10 @@ class DotProductAttention(types.Emitting):
     )
     nn.share_scope(self, self.input_projection)
 
+    if self.config.num_sink_embeddings < 0:
+      raise ValueError(
+          f'Expected {self.config.num_sink_embeddings=} >= 0 for {self.name}.'
+      )
     if (
         hasattr(self.config, 'num_sink_embeddings')
         and self.config.num_sink_embeddings > 0
@@ -313,6 +336,7 @@ class DotProductAttention(types.Emitting):
         )
 
   @property
+  @override
   def supports_step(self) -> bool:
     supports_step = True
 
@@ -322,6 +346,7 @@ class DotProductAttention(types.Emitting):
     return supports_step
 
   @property
+  @override
   def receptive_field_per_step(self) -> dict[int, types.ReceptiveField]:
     if self.query_network:
       return self.query_network.receptive_field_per_step
@@ -388,6 +413,7 @@ class DotProductAttention(types.Emitting):
       )
     return keys, values
 
+  @override
   def get_initial_state(
       self,
       batch_size: int,
@@ -396,8 +422,9 @@ class DotProductAttention(types.Emitting):
       training: bool,
       constants: types.Constants | None = None,
   ) -> types.State:
+    self.get_output_shape(input_spec.shape, constants=constants)
+    query_dtype = self.get_output_dtype(input_spec.dtype, constants=constants)
     if self.query_network:
-      query_dtype = self.get_output_dtype(input_spec.dtype, constants=constants)
       query_state = self.query_network.get_initial_state(
           batch_size,
           types.ShapeDType(
@@ -422,6 +449,7 @@ class DotProductAttention(types.Emitting):
 
     return (kv_cache, query_state, time_step)
 
+  @override
   @nn.nowrap
   def get_output_dtype(
       self,
@@ -437,6 +465,7 @@ class DotProductAttention(types.Emitting):
         self.config.compute_dtype,
     )
 
+  @override
   @nn.nowrap
   def get_output_shape(
       self,
@@ -451,6 +480,7 @@ class DotProductAttention(types.Emitting):
       )
     return (self.config.num_heads, self.config.units_per_head)
 
+  @override
   @types.check_step_with_emits
   def step_with_emits(
       self,
@@ -498,6 +528,7 @@ class DotProductAttention(types.Emitting):
       state = (kv_cache, query_state, time_step)
     return y, state, emits
 
+  @override
   @types.check_layer_with_emits
   def layer_with_emits(
       self,

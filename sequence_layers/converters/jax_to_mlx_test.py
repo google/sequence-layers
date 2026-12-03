@@ -19,7 +19,7 @@ import dataclasses
 import functools
 import math
 import re
-from typing import Any, cast, override
+from typing import Any, Literal, cast, override
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -32,6 +32,7 @@ import mlx.nn as mlx_nn
 import mlx.utils
 import numpy as np
 from sequence_layers.converters import jax_to_mlx
+from sequence_layers.jax import attention as jax_attention
 from sequence_layers.jax import combinators as jax_combinators
 from sequence_layers.jax import conditioning as jax_conditioning
 from sequence_layers.jax import convolution as jax_convolution
@@ -47,6 +48,7 @@ from sequence_layers.jax._src import types as jax_types
 from sequence_layers.mlx import initializers as mlx_initializers
 from sequence_layers.mlx import signal as mlx_signal
 from sequence_layers.mlx import test_utils as mlx_test_utils
+from sequence_layers.mlx._src import attention as mlx_attention
 from sequence_layers.mlx._src import combinators as mlx_combinators
 from sequence_layers.mlx._src import conditioning as mlx_conditioning
 from sequence_layers.mlx._src import convolution as mlx_convolution
@@ -72,6 +74,11 @@ class _UnhashableDouble:
 
   def __call__(self, v):
     return 2.0 * v
+
+
+_ROPE_10K = jax_position.ApplyRotaryPositionalEncoding.Config(
+    max_wavelength=10000.0
+)
 
 
 def _jax_sequence(values: np.ndarray, mask: np.ndarray) -> jax_types.Sequence:
@@ -5224,6 +5231,1466 @@ class LambdaParityTest(parameterized.TestCase):
     )
     np.testing.assert_array_equal(
         np.asarray(y_mlx.mask), np.asarray(y_jax.mask)
+    )
+
+
+class AttentionParityTest(parameterized.TestCase):
+  """Cross-backend JAX-to-MLX config and weight parity tests for attention."""
+
+  def _run_self_attention_parity(
+      self,
+      jax_config: Any,
+      *,
+      batch_size: int = 2,
+      time: int = 9,
+      channels: int = 6,
+      dtype: Literal['float32', 'bfloat16', 'float16'] = 'float32',
+      mask: np.ndarray | None = None,
+      atol: float = 1e-4,
+      rtol: float = 1e-4,
+  ) -> None:
+    rng = np.random.default_rng(7)
+    vals = rng.standard_normal((batch_size, time, channels)).astype(np.float32)
+    if mask is None:
+      mask = np.ones((batch_size, time), dtype=bool)
+      mask[0, -1] = False
+      if batch_size > 1 and time > 3:
+        mask[1, 2] = False
+    vals = np.where(mask[:, :, None], vals, 0.0)
+
+    match dtype:
+      case 'float32':
+        jnp_dt, mx_dt = jnp.float32, mx.float32
+      case 'bfloat16':
+        jnp_dt, mx_dt = jnp.bfloat16, mx.bfloat16
+      case 'float16':
+        jnp_dt, mx_dt = jnp.float16, mx.float16
+      case _:
+        raise ValueError(f'Unsupported dtype: {dtype!r}')
+    jax_x = jax_types.Sequence(
+        jnp.asarray(vals, dtype=jnp_dt), jnp.asarray(mask, dtype=jnp.bool_)
+    )
+    mlx_x = mlx_types.Sequence(
+        mx.array(vals).astype(mx_dt), mx.array(mask).astype(mx.bool_)
+    )
+
+    jax_layer = jax_config.make()
+    variables = jax_layer.init(jax.random.PRNGKey(42), jax_x, training=False)
+    jax_bound = jax_layer.bind(variables)
+    jax_y = jax_bound.layer(jax_x, training=False)
+    jax_y_emits, jax_emits = jax_bound.layer_with_emits(jax_x, training=False)
+
+    mlx_config = jax_to_mlx.convert_config(jax_config)
+    mlx_layer = mlx_config.make()
+    jax_to_mlx.load_linen_params(mlx_layer, variables['params'], jax_config)
+
+    def masked_f32(seq: jax_types.Sequence | mlx_types.Sequence) -> np.ndarray:
+      dt = mx.float32 if isinstance(seq, mlx_types.Sequence) else jnp.float32
+      return np.asarray(seq.mask_invalid().values.astype(dt))
+
+    mlx_y = mlx_layer.layer(mlx_x, training=False)
+    mlx_y_emits, mlx_emits = mlx_layer.layer_with_emits(mlx_x, training=False)
+    np.testing.assert_array_equal(
+        np.asarray(mlx_y.mask), np.asarray(jax_y.mask)
+    )
+    np.testing.assert_allclose(
+        masked_f32(mlx_y), masked_f32(jax_y), atol=atol, rtol=rtol
+    )
+    np.testing.assert_allclose(
+        masked_f32(mlx_y_emits), masked_f32(jax_y_emits), atol=atol, rtol=rtol
+    )
+    self.assertEqual(
+        mlx_emits.probabilities.shape, jax_emits.probabilities.shape
+    )
+    np.testing.assert_array_equal(
+        np.asarray(mlx_emits.probabilities.mask),
+        np.asarray(jax_emits.probabilities.mask),
+    )
+    np.testing.assert_allclose(
+        masked_f32(mlx_emits.probabilities),
+        masked_f32(jax_emits.probabilities),
+        atol=atol,
+        rtol=rtol,
+    )
+
+  @parameterized.named_parameters(
+      (
+          'combined_basic',
+          jax_attention.DotProductSelfAttention.Config(
+              num_heads=2,
+              units_per_head=4,
+              max_past_horizon=4,
+              max_future_horizon=0,
+              use_bias=True,
+              per_dim_scale=True,
+          ),
+      ),
+      (
+          'combined_shared_kv_future',
+          jax_attention.DotProductSelfAttention.Config(
+              num_heads=3,
+              units_per_head=4,
+              max_past_horizon=3,
+              max_future_horizon=2,
+              use_bias=True,
+              input_projection=jax_attention.CombinedQueryKeyValueProjection(
+                  share_kv_projection=True
+              ),
+          ),
+      ),
+      (
+          'separate_gqa_softcap',
+          jax_attention.DotProductSelfAttention.Config(
+              num_heads=4,
+              num_kv_heads=2,
+              units_per_head=4,
+              max_past_horizon=5,
+              use_bias=True,
+              attention_logits_soft_cap=30.0,
+              input_projection=jax_attention.SeparateQueryKeyValueProjection(),
+          ),
+      ),
+      (
+          'query_and_kv_gqa_sink_embeddings',
+          jax_attention.DotProductSelfAttention.Config(
+              num_heads=4,
+              num_kv_heads=2,
+              units_per_head=4,
+              max_past_horizon=4,
+              max_future_horizon=1,
+              num_sink_embeddings=2,
+              input_projection=jax_attention.QueryAndKeyValueProjection(),
+          ),
+      ),
+      (
+          'query_and_shared_kv_sink_scalars',
+          jax_attention.DotProductSelfAttention.Config(
+              num_heads=4,
+              num_kv_heads=2,
+              units_per_head=4,
+              max_past_horizon=4,
+              use_sink_scalars=True,
+              sink_scalars_init=nn.initializers.normal(stddev=0.5),
+              input_projection=jax_attention.QueryAndSharedKeyValueProjection(),
+          ),
+      ),
+      (
+          'gqa_with_rope',
+          jax_attention.DotProductSelfAttention.Config(
+              num_heads=4,
+              num_kv_heads=2,
+              units_per_head=4,
+              max_past_horizon=5,
+              max_future_horizon=0,
+              input_projection=jax_attention.SeparateQueryKeyValueProjection(),
+              query_network=_ROPE_10K,
+              key_network=_ROPE_10K,
+          ),
+      ),
+      (
+          'rope_and_zero_fully_masked',
+          jax_attention.DotProductSelfAttention.Config(
+              num_heads=2,
+              units_per_head=4,
+              max_past_horizon=3,
+              max_future_horizon=0,
+              zero_fully_masked=True,
+              use_kv_cache_ringbuffer=True,
+              query_network=_ROPE_10K,
+              key_network=_ROPE_10K,
+          ),
+      ),
+      (
+          'local_self_attention_future_sinks',
+          jax_attention.LocalDotProductSelfAttention.Config(
+              num_heads=2,
+              units_per_head=4,
+              block_size=2,
+              max_past_horizon=3,
+              max_future_horizon=2,
+              use_bias=True,
+              per_dim_scale=True,
+              use_sink_scalars=True,
+              sink_scalars_init=nn.initializers.normal(stddev=0.5),
+              query_network=_ROPE_10K,
+              key_network=_ROPE_10K,
+          ),
+      ),
+      (
+          'local_self_attention_sink_embeddings',
+          jax_attention.LocalDotProductSelfAttention.Config(
+              num_heads=4,
+              num_kv_heads=2,
+              units_per_head=4,
+              block_size=2,
+              max_past_horizon=3,
+              max_future_horizon=1,
+              per_dim_scale=True,
+              num_sink_embeddings=2,
+              input_projection=jax_attention.SeparateQueryKeyValueProjection(),
+          ),
+      ),
+      (
+          # Flax stores named subnetworks under their names, e.g. 'q_norm'.
+          'named_parametric_subnetworks',
+          jax_attention.DotProductSelfAttention.Config(
+              num_heads=2,
+              units_per_head=4,
+              max_past_horizon=3,
+              query_network=jax_normalization.RMSNormalization.Config(
+                  scale_init=nn.initializers.normal(stddev=1.0), name='q_norm'
+              ),
+              key_network=jax_normalization.RMSNormalization.Config(
+                  scale_init=nn.initializers.normal(stddev=1.0)
+              ),
+          ),
+      ),
+  )
+  def test_self_attention_parity(self, jax_config):
+    mask = np.array(
+        [
+            [False, True, True, False, True, True, True, True, False],
+            [True, True, False, True, True, True, False, True, True],
+        ],
+        dtype=bool,
+    )
+    self._run_self_attention_parity(jax_config, mask=mask)
+
+  def test_bf16_per_dim_scale_192_parity(self):
+    jax_config = jax_attention.DotProductSelfAttention.Config(
+        num_heads=2,
+        units_per_head=192,
+        max_past_horizon=4,
+        per_dim_scale=True,
+        param_dtype=jnp.bfloat16,
+        compute_dtype=jnp.bfloat16,
+    )
+    self._run_self_attention_parity(
+        jax_config,
+        batch_size=1,
+        time=5,
+        channels=8,
+        dtype='bfloat16',
+        atol=2e-2,
+        rtol=2e-2,
+    )
+    # Also verify k * scale fused SDPA sink-embedding parity across dtypes.
+    for dtype_name, jnp_dt, tol in (
+        ('float32', jnp.float32, 1e-4),
+        ('bfloat16', jnp.bfloat16, 2e-2),
+        ('float16', jnp.float16, 5e-3),
+    ):
+      with self.subTest(sink_emb_dtype=dtype_name):
+        sink_config = jax_attention.DotProductSelfAttention.Config(
+            num_heads=4,
+            num_kv_heads=2,
+            units_per_head=16,
+            max_past_horizon=4,
+            per_dim_scale=True,
+            num_sink_embeddings=2,
+            param_dtype=jnp_dt,
+            compute_dtype=jnp_dt,
+            input_projection=jax_attention.SeparateQueryKeyValueProjection(),
+        )
+        self._run_self_attention_parity(
+            sink_config,
+            batch_size=2,
+            time=6,
+            channels=8,
+            dtype=dtype_name,
+            atol=tol,
+            rtol=tol,
+        )
+
+  @parameterized.named_parameters(
+      (
+          'non_streaming',
+          jax_attention.DotProductAttention.Config(
+              source_name='enc',
+              num_heads=3,
+              units_per_head=4,
+              use_bias=True,
+              per_dim_scale=True,
+              attention_logits_soft_cap=25.0,
+              zero_fully_masked=True,
+              input_projection=jax_attention.SeparateQueryKeyValueProjection(),
+          ),
+          False,
+      ),
+      (
+          # num_kv_heads == num_heads is plain multi-head attention, which MLX
+          # DotProductAttention supports without a num_kv_heads field.
+          'non_streaming_num_kv_heads_equals_num_heads',
+          jax_attention.DotProductAttention.Config(
+              source_name='enc',
+              num_heads=4,
+              num_kv_heads=4,
+              units_per_head=3,
+              input_projection=jax_attention.SeparateQueryKeyValueProjection(),
+          ),
+          False,
+      ),
+      (
+          'streaming_future',
+          jax_attention.StreamingDotProductAttention.Config(
+              source_name='enc',
+              num_heads=3,
+              units_per_head=4,
+              max_past_horizon=3,
+              max_future_horizon=2,
+              use_bias=True,
+              per_dim_scale=True,
+              num_sink_embeddings=1,
+              input_projection=jax_attention.QueryAndKeyValueProjection(),
+          ),
+          True,
+      ),
+      (
+          'streaming_with_rope',
+          jax_attention.StreamingDotProductAttention.Config(
+              source_name='enc',
+              num_heads=2,
+              units_per_head=4,
+              max_past_horizon=4,
+              max_future_horizon=0,
+              query_network=_ROPE_10K,
+              key_network=_ROPE_10K,
+          ),
+          True,
+      ),
+      (
+          'streaming_local_shared_kv',
+          jax_attention.StreamingLocalDotProductAttention.Config(
+              source_name='enc',
+              num_heads=2,
+              units_per_head=4,
+              block_size=2,
+              max_past_horizon=3,
+              max_future_horizon=1,
+              use_bias=True,
+              use_kv_cache_ringbuffer=True,
+              input_projection=jax_attention.QueryAndSharedKeyValueProjection(),
+          ),
+          True,
+      ),
+      (
+          'streaming_gqa',
+          jax_attention.StreamingDotProductAttention.Config(
+              source_name='enc',
+              num_heads=4,
+              num_kv_heads=2,
+              units_per_head=3,
+              max_past_horizon=3,
+          ),
+          True,
+      ),
+      (
+          'streaming_local_gqa',
+          jax_attention.StreamingLocalDotProductAttention.Config(
+              source_name='enc',
+              num_heads=4,
+              num_kv_heads=2,
+              units_per_head=3,
+              block_size=2,
+              max_past_horizon=3,
+          ),
+          True,
+      ),
+  )
+  def test_cross_attention_parity(self, jax_config, stream_source: bool):
+    rng = np.random.default_rng(19)
+    q_vals = rng.standard_normal((2, 8, 5)).astype(np.float32)
+    s_time = 8 if stream_source else 6
+    s_vals = rng.standard_normal((2, s_time, 4)).astype(np.float32)
+    q_mask = np.ones((2, 8), dtype=bool)
+    q_mask[0, 3] = False
+    q_mask[1, -1] = False
+    s_mask = np.ones((2, s_time), dtype=bool)
+    s_mask[0, 2] = False
+    q_vals = np.where(q_mask[:, :, None], q_vals, 0.0)
+    s_vals = np.where(s_mask[:, :, None], s_vals, 0.0)
+
+    jax_x = _jax_sequence(q_vals, q_mask)
+    jax_src = _jax_sequence(s_vals, s_mask)
+    mlx_x = mlx_types.Sequence(mx.array(q_vals), mx.array(q_mask))
+    mlx_src = mlx_types.Sequence(mx.array(s_vals), mx.array(s_mask))
+    jax_consts = {'enc': jax_src}
+    mlx_consts = {'enc': mlx_src}
+
+    jax_layer = jax_config.make()
+    variables = jax_layer.init(
+        jax.random.PRNGKey(5), jax_x, training=False, constants=jax_consts
+    )
+    jax_bound = jax_layer.bind(variables)
+    jax_y = jax_bound.layer(jax_x, training=False, constants=jax_consts)
+    jax_y_emits, jax_emits = jax_bound.layer_with_emits(
+        jax_x, training=False, constants=jax_consts
+    )
+
+    mlx_layer = jax_to_mlx.convert_config(jax_config).make()
+    # Verify standalone cross-attention loading without passing constants.
+    jax_to_mlx.load_linen_params(mlx_layer, variables['params'], jax_config)
+    mlx_y = mlx_layer.layer(mlx_x, training=False, constants=mlx_consts)
+    mlx_y_emits, mlx_emits = mlx_layer.layer_with_emits(
+        mlx_x, training=False, constants=mlx_consts
+    )
+
+    np.testing.assert_allclose(
+        np.asarray(mlx_y.mask_invalid().values),
+        np.asarray(jax_y.mask_invalid().values),
+        atol=1e-4,
+        rtol=1e-4,
+    )
+    np.testing.assert_allclose(
+        np.asarray(mlx_y_emits.mask_invalid().values),
+        np.asarray(jax_y_emits.mask_invalid().values),
+        atol=1e-4,
+        rtol=1e-4,
+    )
+    jax_probs = jax_emits.probabilities_by_source['enc']
+    mlx_probs = mlx_emits.probabilities_by_source['enc']
+    self.assertEqual(mlx_probs.shape, jax_probs.shape)
+    np.testing.assert_array_equal(
+        np.asarray(mlx_probs.mask), np.asarray(jax_probs.mask)
+    )
+    np.testing.assert_allclose(
+        np.asarray(mlx_probs.mask_invalid().values),
+        np.asarray(jax_probs.mask_invalid().values),
+        atol=1e-4,
+        rtol=1e-4,
+    )
+
+  def _run_step_parity(
+      self, jax_config: Any, *, step_size: int = 1, num_steps: int = 8
+  ) -> None:
+    """Checks per-step outputs and probabilities of `step_with_emits`.
+
+    Cross-attention configs stream a source sequence, sliced like the queries,
+    as constant `jax_config.source_name`.
+
+    Args:
+      jax_config: A JAX self-attention or streaming cross-attention config.
+      step_size: Number of timesteps per `step_with_emits` call.
+      num_steps: Number of `step_with_emits` calls.
+    """
+    source_name = getattr(jax_config, 'source_name', None)
+    total = num_steps * step_size
+    rng = np.random.default_rng(23)
+    vals = rng.standard_normal((2, total, 8)).astype(np.float32)
+    mask = np.ones((2, total), dtype=bool)
+    mask[0, -1] = False
+    mask[1, 2] = False
+    vals = np.where(mask[:, :, None], vals, 0.0)
+    src_vals = rng.standard_normal((2, total, 4)).astype(np.float32)
+    src_mask = np.ones((2, total), dtype=bool)
+    src_mask[0, 3] = False
+    src_vals = np.where(src_mask[:, :, None], src_vals, 0.0)
+
+    def jax_constants(t: slice) -> jax_types.Constants | None:
+      if source_name is None:
+        return None
+      return {source_name: _jax_sequence(src_vals[:, t], src_mask[:, t])}
+
+    def mlx_constants(t: slice) -> mlx_types.Constants | None:
+      if source_name is None:
+        return None
+      return {
+          source_name: mlx_types.Sequence(
+              mx.array(src_vals[:, t]), mx.array(src_mask[:, t])
+          )
+      }
+
+    def key_order(probs: np.ndarray) -> np.ndarray:
+      # JAX emits a ring-buffer cache in physical slot order, MLX oldest-first.
+      if jax_config.use_kv_cache_ringbuffer:
+        return np.sort(probs, axis=-1)
+      return probs
+
+    everything = slice(None)
+    jax_layer = jax_config.make()
+    variables = jax_layer.init(
+        jax.random.PRNGKey(17),
+        _jax_sequence(vals, mask),
+        training=False,
+        constants=jax_constants(everything),
+    )
+    jax_bound = jax_layer.bind(variables)
+    mlx_layer = jax_to_mlx.convert_config(jax_config).make()
+    jax_to_mlx.load_linen_params(mlx_layer, variables['params'], jax_config)
+
+    jax_state = jax_bound.get_initial_state(
+        2,
+        jax_types.ShapeDType((8,), jnp.float32),
+        training=False,
+        constants=jax_constants(everything),
+    )
+    mlx_state = mlx_layer.get_initial_state(
+        2,
+        mlx_types.ShapeDType((8,), mx.float32),
+        training=False,
+        constants=mlx_constants(everything),
+    )
+    for start in range(0, total, step_size):
+      t = slice(start, start + step_size)
+      y_jax, jax_state, jax_emits = jax_bound.step_with_emits(
+          _jax_sequence(vals[:, t], mask[:, t]),
+          jax_state,
+          training=False,
+          constants=jax_constants(t),
+      )
+      y_mlx, mlx_state, mlx_emits = mlx_layer.step_with_emits(
+          mlx_types.Sequence(mx.array(vals[:, t]), mx.array(mask[:, t])),
+          mlx_state,
+          training=False,
+          constants=mlx_constants(t),
+      )
+      if source_name is None:
+        self.assertIsInstance(mlx_emits, mlx_attention.SelfAttentionEmits)
+        jax_probs = jax_emits.probabilities
+        mlx_probs = mlx_emits.probabilities
+      else:
+        self.assertIsInstance(mlx_emits, mlx_attention.CrossAttentionEmits)
+        jax_probs = jax_emits.probabilities_by_source[source_name]
+        mlx_probs = mlx_emits.probabilities_by_source[source_name]
+      np.testing.assert_array_equal(
+          np.asarray(y_mlx.mask), np.asarray(y_jax.mask)
+      )
+      np.testing.assert_allclose(
+          np.asarray(y_mlx.mask_invalid().values),
+          np.asarray(y_jax.mask_invalid().values),
+          atol=1e-4,
+          rtol=1e-4,
+      )
+      np.testing.assert_array_equal(
+          np.asarray(mlx_probs.mask), np.asarray(jax_probs.mask)
+      )
+      np.testing.assert_allclose(
+          key_order(np.asarray(mlx_probs.values)),
+          key_order(np.asarray(jax_probs.values)),
+          atol=1e-4,
+          rtol=1e-4,
+      )
+
+  @parameterized.product(
+      local=(False, True),
+      max_future_horizon=(0, 2),
+      step_size=(1, 2),
+  )
+  def test_fifo_kv_cache_wraparound_and_emits_parity(
+      self, local: bool, max_future_horizon: int, step_size: int
+  ):
+    # Emitted probabilities and step outputs must match JAX in layout and key
+    # order (buffered keys oldest first, then the step's keys) while the FIFO
+    # KV cache wraps across 8 steps with max_past_horizon=3.
+    if local:
+      jax_config = jax_attention.LocalDotProductSelfAttention.Config(
+          num_heads=2,
+          units_per_head=4,
+          block_size=1,
+          max_past_horizon=3,
+          max_future_horizon=max_future_horizon,
+          use_kv_cache_ringbuffer=False,
+      )
+    else:
+      jax_config = jax_attention.DotProductSelfAttention.Config(
+          num_heads=2,
+          units_per_head=4,
+          max_past_horizon=3,
+          max_future_horizon=max_future_horizon,
+          use_kv_cache_ringbuffer=False,
+      )
+    self._run_step_parity(jax_config, step_size=step_size)
+
+  @parameterized.named_parameters(
+      (
+          'self_ringbuffer',
+          jax_attention.DotProductSelfAttention.Config(
+              num_heads=2,
+              units_per_head=4,
+              max_past_horizon=3,
+              max_future_horizon=2,
+              use_kv_cache_ringbuffer=True,
+          ),
+          1,
+      ),
+      (
+          'local_self_ringbuffer',
+          jax_attention.LocalDotProductSelfAttention.Config(
+              num_heads=2,
+              units_per_head=4,
+              block_size=1,
+              max_past_horizon=3,
+              max_future_horizon=2,
+              use_kv_cache_ringbuffer=True,
+          ),
+          1,
+      ),
+      (
+          'streaming_sinks',
+          jax_attention.StreamingDotProductAttention.Config(
+              source_name='enc',
+              num_heads=2,
+              units_per_head=4,
+              max_past_horizon=3,
+              use_bias=True,
+              per_dim_scale=True,
+              num_sink_embeddings=1,
+          ),
+          2,
+      ),
+      (
+          'streaming_future_ringbuffer',
+          jax_attention.StreamingDotProductAttention.Config(
+              source_name='enc',
+              num_heads=2,
+              units_per_head=4,
+              max_past_horizon=3,
+              max_future_horizon=2,
+              use_kv_cache_ringbuffer=True,
+              input_projection=jax_attention.QueryAndKeyValueProjection(),
+          ),
+          1,
+      ),
+      (
+          'streaming_rope_gqa',
+          jax_attention.StreamingDotProductAttention.Config(
+              source_name='enc',
+              num_heads=4,
+              num_kv_heads=2,
+              units_per_head=4,
+              max_past_horizon=4,
+              query_network=_ROPE_10K,
+              key_network=_ROPE_10K,
+          ),
+          1,
+      ),
+      (
+          'streaming_local',
+          jax_attention.StreamingLocalDotProductAttention.Config(
+              source_name='enc',
+              num_heads=2,
+              units_per_head=4,
+              block_size=2,
+              max_past_horizon=3,
+              max_future_horizon=1,
+              use_bias=True,
+              input_projection=jax_attention.QueryAndSharedKeyValueProjection(),
+          ),
+          2,
+      ),
+      (
+          'streaming_local_ringbuffer',
+          jax_attention.StreamingLocalDotProductAttention.Config(
+              source_name='enc',
+              num_heads=2,
+              units_per_head=4,
+              block_size=1,
+              max_past_horizon=3,
+              max_future_horizon=1,
+              use_kv_cache_ringbuffer=True,
+          ),
+          1,
+      ),
+  )
+  def test_step_parity(self, jax_config: Any, step_size: int):
+    # The KV cache (max_past_horizon + max_future_horizon <= 5 entries) wraps
+    # within the 8 steps.
+    self._run_step_parity(jax_config, step_size=step_size)
+
+  def test_attention_loader_validates_checkpoint_shapes(self):
+    jax_config = jax_attention.DotProductSelfAttention.Config(
+        num_heads=2,
+        units_per_head=4,
+        max_past_horizon=3,
+        input_projection=jax_attention.SeparateQueryKeyValueProjection(),
+    )
+    x = _jax_sequence(np.zeros((1, 3, 6), np.float32), np.ones((1, 3), bool))
+    params = jax_config.make().init(jax.random.PRNGKey(0), x, training=False)[
+        'params'
+    ]
+    kv_in_5 = np.zeros((5, 2, 4), np.float32)
+    cases = (
+        (
+            {
+                **params,
+                'key_projection': {'kernel': kv_in_5},
+                'value_projection': {'kernel': kv_in_5},
+            },
+            r"'kv_proj' of shape \(6, 16\)",
+        ),
+        (
+            {**params, 'query_projection': {'kernel': np.zeros((6, 3, 4))}},
+            r"'query_projection' kernel of shape \(in_features, 2, 4\)",
+        ),
+        (
+            # A transposed [in, units_per_head, num_heads] kernel has the
+            # right flattened size.
+            {**params, 'query_projection': {'kernel': np.zeros((6, 4, 2))}},
+            r"'query_projection' kernel of shape \(in_features, 2, 4\)",
+        ),
+        (
+            # Concatenated K/V widths 12 + 4 match 2 * kv_dim = 16.
+            {
+                **params,
+                'key_projection': {'kernel': np.zeros((6, 3, 4), np.float32)},
+                'value_projection': {'kernel': np.zeros((6, 1, 4), np.float32)},
+            },
+            r"'key_projection' kernel of shape \(in_features, 2, 4\)",
+        ),
+        (
+            {
+                **params,
+                'query_projection': {
+                    **params['query_projection'],
+                    'bias': np.zeros((2, 4), np.float32),
+                },
+            },
+            "Unexpected attention projection bias for 'q_bias'",
+        ),
+        (
+            {**params, 'sink_scalars': np.zeros((2,), np.float32)},
+            "Unexpected attention parameter 'sink_scalars'",
+        ),
+    )
+    for skip_materialization in (False, True):
+      # Negative control: the parameters as Linen created them load cleanly.
+      jax_to_mlx.load_linen_params(
+          jax_to_mlx.convert_config(jax_config).make(),
+          params,
+          jax_config,
+          skip_materialization=skip_materialization,
+      )
+      for bad_params, regex in cases:
+        with self.subTest(f'{skip_materialization=}: {regex}'):
+          mlx_layer = jax_to_mlx.convert_config(jax_config).make()
+          with self.assertRaisesRegex(ValueError, regex):
+            jax_to_mlx.load_linen_params(
+                mlx_layer,
+                bad_params,
+                jax_config,
+                skip_materialization=skip_materialization,
+            )
+
+    bias_sep_config = dataclasses.replace(jax_config, use_bias=True)
+    bias_sep_params = bias_sep_config.make().init(
+        jax.random.PRNGKey(1), x, training=False
+    )['params']
+    comb_config = jax_attention.DotProductSelfAttention.Config(
+        num_heads=2,
+        units_per_head=4,
+        max_past_horizon=3,
+        use_bias=True,
+        input_projection=jax_attention.CombinedQueryKeyValueProjection(),
+    )
+    comb_params = comb_config.make().init(
+        jax.random.PRNGKey(2), x, training=False
+    )['params']
+    qkv_config = jax_attention.DotProductSelfAttention.Config(
+        num_heads=2,
+        units_per_head=4,
+        max_past_horizon=3,
+        use_bias=True,
+        input_projection=jax_attention.QueryAndKeyValueProjection(),
+    )
+    qkv_params = qkv_config.make().init(
+        jax.random.PRNGKey(3), x, training=False
+    )['params']
+    pds_config = dataclasses.replace(
+        jax_config, per_dim_scale=True, num_sink_embeddings=1
+    )
+    pds_params = pds_config.make().init(
+        jax.random.PRNGKey(4), x, training=False
+    )['params']
+    scal_config = dataclasses.replace(jax_config, use_sink_scalars=True)
+    scal_params = scal_config.make().init(
+        jax.random.PRNGKey(5), x, training=False
+    )['params']
+
+    strict_cases: tuple[tuple[str, Any, Any, str], ...] = (
+        (
+            'missing_bias_when_use_bias_true',
+            bias_sep_config,
+            {
+                **bias_sep_params,
+                'query_projection': {
+                    'kernel': bias_sep_params['query_projection']['kernel']
+                },
+            },
+            "Expected attention projection bias for 'q_bias'",
+        ),
+        (
+            'wrong_rank_projection_bias',
+            bias_sep_config,
+            {
+                **bias_sep_params,
+                'query_projection': {
+                    **bias_sep_params['query_projection'],
+                    'bias': np.zeros((8,), np.float32),
+                },
+            },
+            r"bias for 'q_bias' of shape \(2, 4\)",
+        ),
+        (
+            'transposed_projection_bias',
+            bias_sep_config,
+            {
+                **bias_sep_params,
+                'query_projection': {
+                    **bias_sep_params['query_projection'],
+                    'bias': np.zeros((4, 2), np.float32),
+                },
+            },
+            r"bias for 'q_bias' of shape \(2, 4\)",
+        ),
+        (
+            'wrong_stacked_axis_projection_bias',
+            qkv_config,
+            {
+                **qkv_params,
+                'key_value_projection': {
+                    **qkv_params['key_value_projection'],
+                    'bias': np.zeros((3, 2, 4), np.float32),
+                },
+            },
+            r"bias for 'kv_bias' of shape \(2, 2, 4\)",
+        ),
+        (
+            'transposed_combined_qkv_kernel',
+            comb_config,
+            {
+                'query_key_value_projection': {
+                    **comb_params['query_key_value_projection'],
+                    'kernel': np.zeros((6, 3, 4, 2), np.float32),
+                },
+            },
+            r'kernel of shape \(in_features, 3, 2, 4\)',
+        ),
+        (
+            'unrecognized_kv_projection_keys',
+            jax_config,
+            {'query_projection': params['query_projection'], 'bogus_kv': {}},
+            'Unrecognized KV projection keys',
+        ),
+        (
+            'missing_query_projection',
+            jax_config,
+            {
+                'key_projection': params['key_projection'],
+                'value_projection': params['value_projection'],
+            },
+            "Missing 'query_projection'",
+        ),
+        (
+            'missing_per_dim_scale',
+            pds_config,
+            {k: v for k, v in pds_params.items() if k != 'per_dim_scale'},
+            "Expected attention parameter 'per_dim_scale'",
+        ),
+        (
+            'missing_sink_key_embeddings',
+            pds_config,
+            {k: v for k, v in pds_params.items() if k != 'sink_key_embeddings'},
+            "Expected attention parameter 'sink_key_embeddings'",
+        ),
+        (
+            'missing_sink_scalars',
+            scal_config,
+            {k: v for k, v in scal_params.items() if k != 'sink_scalars'},
+            "Expected attention parameter 'sink_scalars'",
+        ),
+        (
+            'unexpected_qkv_on_non_combined',
+            jax_config,
+            {
+                **params,
+                'query_key_value_projection': comb_params[
+                    'query_key_value_projection'
+                ],
+            },
+            "Unexpected 'query_key_value_projection'",
+        ),
+        (
+            'missing_qkv_on_combined',
+            comb_config,
+            params,
+            'query_key_value_projection',
+        ),
+        (
+            'unexpected_query_network_when_none',
+            jax_config,
+            {**params, 'query_network': {'kernel': np.zeros((4, 4))}},
+            'query_network',
+        ),
+        (
+            'non_mapping_top_level',
+            jax_config,
+            [params],
+            'Expected DotProductSelfAttention parameters to be a Mapping',
+        ),
+        (
+            'non_mapping_projection_scope',
+            jax_config,
+            {**params, 'query_projection': np.zeros((6, 2, 4), np.float32)},
+            'Expected query_projection parameters to be a Mapping',
+        ),
+        (
+            'zero_dim_kernel_array',
+            jax_config,
+            {**params, 'query_projection': {'kernel': np.array(1.0)}},
+            "Expected rank-3 kernel in 'query_projection'",
+        ),
+        (
+            'extra_subdict_key',
+            jax_config,
+            {
+                **params,
+                'query_projection': {
+                    **params['query_projection'],
+                    'extra': np.zeros((1,), np.float32),
+                },
+            },
+            'Unexpected query_projection parameters',
+        ),
+    )
+    for label, config, bad_p, regex in strict_cases:
+      with self.subTest(case=label):
+        mlx_layer = jax_to_mlx.convert_config(config).make()
+        with self.assertRaisesRegex(ValueError, regex):
+          jax_to_mlx.load_linen_params(mlx_layer, bad_p, config)
+
+    # A shared-scope Serial of Dense and attention loads through
+    # _SharedScopeParams and matches JAX.
+    rng = np.random.default_rng(9)
+    x_vals, enc_vals = rng.standard_normal((2, 1, 3, 6)).astype(np.float32)
+    seq_mask = np.ones((1, 3), bool)
+    jax_x = _jax_sequence(x_vals, seq_mask)
+    jax_consts = {'enc': _jax_sequence(enc_vals, seq_mask)}
+    mlx_x = mlx_types.Sequence(mx.array(x_vals), mx.array(seq_mask))
+    mlx_consts = {
+        'enc': mlx_types.Sequence(mx.array(enc_vals), mx.array(seq_mask))
+    }
+    for attn_config in (
+        jax_attention.DotProductSelfAttention.Config(
+            num_heads=2, units_per_head=3, max_past_horizon=2
+        ),
+        jax_attention.DotProductAttention.Config(
+            source_name='enc', num_heads=2, units_per_head=3
+        ),
+    ):
+      with self.subTest(shared_scope=type(attn_config).__qualname__):
+        shared_serial_config = jax_combinators.Serial.Config(
+            layers=[jax_dense.Dense.Config(features=6), attn_config],
+            share_scope=True,
+        )
+        jax_shared = shared_serial_config.make()
+        shared_vars = jax_shared.init(
+            jax.random.PRNGKey(9), jax_x, training=False, constants=jax_consts
+        )
+        mlx_shared = jax_to_mlx.convert_config(shared_serial_config).make()
+        jax_to_mlx.load_linen_params(
+            mlx_shared, shared_vars['params'], shared_serial_config
+        )
+        jax_y = jax_shared.bind(shared_vars).layer(
+            jax_x, training=False, constants=jax_consts
+        )
+        mlx_y = mlx_shared.layer(mlx_x, training=False, constants=mlx_consts)
+        np.testing.assert_allclose(
+            np.asarray(mlx_y.values),
+            np.asarray(jax_y.values),
+            atol=1e-5,
+            rtol=1e-5,
+        )
+
+  def test_unsupported_jax_only_attention_fields_raise(self):
+    class _CustomProjection(jax_attention.QueryKeyValueProjectionConfig):
+      pass
+
+    self_attention = functools.partial(
+        jax_attention.DotProductSelfAttention.Config,
+        num_heads=2,
+        units_per_head=4,
+        max_past_horizon=3,
+    )
+    cross_attention = functools.partial(
+        jax_attention.DotProductAttention.Config,
+        source_name='enc',
+        num_heads=4,
+        units_per_head=4,
+    )
+
+    def no_mlx_field(field: str) -> str:
+      return rf'\.{field}=.* has no MLX equivalent'
+
+    unsupported_projection = 'with einsum_factory or quantization_provider'
+    for label, jax_config, regex in (
+        (
+            'per_dim_key_scale',
+            self_attention(per_dim_scale=True, per_dim_key_scale=True),
+            no_mlx_field('per_dim_key_scale'),
+        ),
+        (
+            'relative_position_embedding',
+            self_attention(
+                relative_position_embedding=(
+                    jax_attention.T5RelativePositionEmbedding.Config(
+                        num_buckets=8, bidirectional=False, num_heads=2
+                    )
+                )
+            ),
+            no_mlx_field('relative_position_embedding'),
+        ),
+        (
+            'experimental_accumulate_logits_in_float32',
+            self_attention(experimental_accumulate_logits_in_float32=True),
+            no_mlx_field('experimental_accumulate_logits_in_float32'),
+        ),
+        (
+            'cross_gqa',
+            cross_attention(num_kv_heads=2),
+            no_mlx_field('num_kv_heads'),
+        ),
+        (
+            'cross_recompute_kv',
+            cross_attention(recompute_kv_per_step=True),
+            no_mlx_field('recompute_kv_per_step'),
+        ),
+        (
+            'cross_query_positions_name',
+            cross_attention(query_positions_name='q_pos'),
+            no_mlx_field('query_positions_name'),
+        ),
+        (
+            'cross_sink_embeddings',
+            cross_attention(num_sink_embeddings=1),
+            no_mlx_field('num_sink_embeddings'),
+        ),
+        (
+            'cross_sink_scalars',
+            cross_attention(use_sink_scalars=True),
+            no_mlx_field('use_sink_scalars'),
+        ),
+        (
+            'precision',
+            self_attention(precision=jax.lax.Precision.HIGHEST),
+            no_mlx_field('precision'),
+        ),
+        (
+            'einsum_factory',
+            self_attention(
+                input_projection=jax_attention.CombinedQueryKeyValueProjection(
+                    einsum_factory=lambda: jnp.einsum
+                )
+            ),
+            unsupported_projection,
+        ),
+        (
+            'quantization_provider',
+            self_attention(
+                input_projection=jax_attention.CombinedQueryKeyValueProjection(
+                    quantization_provider=cast(Any, object())
+                )
+            ),
+            unsupported_projection,
+        ),
+        (
+            'unsupported_projection_subclass',
+            self_attention(input_projection=_CustomProjection()),
+            'Unsupported QKV projection config',
+        ),
+        (
+            'unsupported_projection_object',
+            self_attention(input_projection=cast(Any, object())),
+            'Unsupported QKV projection config',
+        ),
+    ):
+      with self.subTest(case=label), self.assertRaisesRegex(ValueError, regex):
+        jax_to_mlx.convert_config(jax_config)
+
+  def test_sink_initializers_and_stacked_glorot_conversion(self):
+    mx.random.seed(7)
+    # Default sink_embeddings_init converts nn.linear.default_embed_init to
+    # unit-expected-norm variance_scaling (non-zero on fresh MLX models).
+    mlx_default_sink = jax_to_mlx.convert_config(
+        jax_attention.DotProductSelfAttention.Config(
+            num_heads=8,
+            units_per_head=32,
+            max_past_horizon=4,
+            num_sink_embeddings=64,
+        )
+    ).make()
+    assert mlx_default_sink.sink_key_embeddings is not None
+    emp_norm_sq = float(
+        np.mean(
+            np.sum(
+                np.array(mlx_default_sink.sink_key_embeddings) ** 2, axis=(1, 2)
+            )
+        )
+    )
+    np.testing.assert_allclose(emp_norm_sq, 1.0, rtol=0.15)
+
+    # Custom sink_embeddings_init and sink_scalars_init convert via
+    # map_initializer across self-attention and streaming cross-attention.
+    mlx_custom_emb = jax_to_mlx.convert_config(
+        jax_attention.StreamingDotProductAttention.Config(
+            source_name='enc',
+            num_heads=2,
+            units_per_head=4,
+            max_past_horizon=3,
+            num_sink_embeddings=2,
+            sink_embeddings_init=nn.initializers.ones_init(),
+        )
+    ).make()
+    np.testing.assert_array_equal(
+        np.array(mlx_custom_emb.sink_key_embeddings),
+        np.ones((2, 2, 4), dtype=np.float32),
+    )
+
+    mlx_custom_scal = jax_to_mlx.convert_config(
+        jax_attention.DotProductSelfAttention.Config(
+            num_heads=4,
+            units_per_head=4,
+            max_past_horizon=3,
+            use_sink_scalars=True,
+            sink_scalars_init=nn.initializers.ones_init(),
+        )
+    ).make()
+    np.testing.assert_array_equal(
+        np.array(mlx_custom_scal.sink_scalars),
+        np.ones((4,), dtype=np.float32),
+    )
+
+    # Stacked Glorot normal (mode='fan_avg') converts (-4, (-2, -1), (-3,)) ->
+    # (-3, -1, (-2,)), matching JAX variance 2 / (64 + 256) = 0.00625 on both
+    # CombinedQueryKeyValueProjection and QueryAndKeyValueProjection.
+    jax_glorot_4d = jax.nn.initializers.glorot_normal(
+        in_axis=-4, out_axis=(-2, -1), batch_axis=(-3,)
+    )
+    jax_x = _jax_sequence(
+        np.ones((1, 2, 64), dtype=np.float32), np.ones((1, 2), dtype=bool)
+    )
+    mlx_x = mlx_types.Sequence(
+        mx.ones((1, 2, 64), dtype=mx.float32),
+        mx.ones((1, 2), dtype=mx.bool_),
+    )
+    expected_var = 2.0 / (64 + 256)
+
+    jax_qkv_config = jax_attention.DotProductSelfAttention.Config(
+        num_heads=8,
+        units_per_head=32,
+        max_past_horizon=2,
+        input_projection=jax_attention.CombinedQueryKeyValueProjection(
+            qkv_kernel_init=jax_glorot_4d
+        ),
+    )
+    jax_qkv_vars = jax_qkv_config.make().init(
+        jax.random.PRNGKey(0), jax_x, training=False
+    )
+    jax_qkv_var = float(
+        np.var(
+            np.asarray(
+                nn.unbox(
+                    jax_qkv_vars['params']['query_key_value_projection'][
+                        'kernel'
+                    ]
+                )
+            )
+        )
+    )
+    mlx_qkv_layer = jax_to_mlx.convert_config(jax_qkv_config).make()
+    mlx_qkv_layer.layer(mlx_x, training=False)
+    assert mlx_qkv_layer.qkv_proj is not None
+    mlx_qkv_var = float(np.var(np.array(mlx_qkv_layer.qkv_proj)))
+    np.testing.assert_allclose(jax_qkv_var, expected_var, rtol=0.08)
+    np.testing.assert_allclose(mlx_qkv_var, expected_var, rtol=0.08)
+    self.assertGreater(abs(mlx_qkv_var - 2.0 / (64 + 3 * 256)), 0.0015)
+
+    jax_kv_config = jax_attention.DotProductAttention.Config(
+        source_name='enc',
+        num_heads=8,
+        units_per_head=32,
+        input_projection=jax_attention.QueryAndKeyValueProjection(
+            kv_kernel_init=jax_glorot_4d
+        ),
+    )
+    jax_kv_vars = jax_kv_config.make().init(
+        jax.random.PRNGKey(1),
+        jax_x,
+        training=False,
+        constants={'enc': jax_x},
+    )
+    jax_kv_var = float(
+        np.var(
+            np.asarray(
+                nn.unbox(
+                    jax_kv_vars['params']['key_value_projection']['kernel']
+                )
+            )
+        )
+    )
+    mlx_kv_layer = jax_to_mlx.convert_config(jax_kv_config).make()
+    mlx_kv_layer.layer(mlx_x, training=False, constants={'enc': mlx_x})
+    assert mlx_kv_layer.kv_proj is not None
+    mlx_kv_var = float(np.var(np.array(mlx_kv_layer.kv_proj)))
+    np.testing.assert_allclose(jax_kv_var, expected_var, rtol=0.08)
+    np.testing.assert_allclose(mlx_kv_var, expected_var, rtol=0.08)
+    self.assertGreater(abs(mlx_kv_var - 2.0 / (64 + 2 * 256)), 0.0015)
+
+  @parameterized.named_parameters(
+      (
+          'unstacked_q_kernel',
+          dict(in_axis=0, out_axis=(1, 2)),
+          dict(in_axis=-3, out_axis=(-2, -1)),
+          (64, 256),
+      ),
+      (
+          'stacked_kv_kernel',
+          dict(in_axis=0, out_axis=(2, 3), batch_axis=1),
+          dict(in_axis=-4, out_axis=(-2, -1), batch_axis=-3),
+          (64, 2, 256),
+      ),
+  )
+  def test_projection_kernel_init_positive_axes(
+      self,
+      positive_axes: dict[str, Any],
+      negative_axes: dict[str, Any],
+      mlx_shape: tuple[int, ...],
+  ):
+    # Positive axes index the JAX [in, heads, units] or [in, 2, heads, units]
+    # kernel, so they convert like the equivalent negative axes.
+    def sample(axes: dict[str, Any]) -> np.ndarray:
+      init = jax.nn.initializers.glorot_normal(**axes)
+      mlx_proj = jax_to_mlx.convert_config(
+          jax_attention.DotProductAttention.Config(
+              source_name='enc',
+              num_heads=8,
+              units_per_head=32,
+              input_projection=jax_attention.QueryAndKeyValueProjection(
+                  q_kernel_init=init, kv_kernel_init=init
+              ),
+          )
+      ).input_projection
+      mlx_init = (
+          mlx_proj.kv_kernel_init
+          if len(mlx_shape) == 3
+          else mlx_proj.q_kernel_init
+      )
+      return np.array(mlx_init(mx.random.key(0), mlx_shape, mx.float32))
+
+    positive = sample(positive_axes)
+    np.testing.assert_array_equal(positive, sample(negative_axes))
+    # Glorot variance 2 / (fan_in + fan_out) = 2 / (64 + 256), excluding the
+    # stacked K/V axis from fan_out.
+    np.testing.assert_allclose(np.var(positive), 2.0 / (64 + 256), rtol=0.08)
+
+
+class AttentionIntegrationParityTest(parameterized.TestCase):
+  """End-to-end multi-layer Transformer and cross-attention parity tests."""
+
+  def _assert_model_layer_and_step_parity(
+      self,
+      jax_config: Any,
+      jax_x: jax_types.Sequence,
+      mlx_x: mlx_types.Sequence,
+      *,
+      jax_consts: jax_types.Constants | None = None,
+      mlx_consts: mlx_types.Constants | None = None,
+      atol: float = 1e-3,
+      rtol: float = 1e-3,
+  ) -> None:
+    jax_model = jax_config.make()
+    variables = jax_model.init(
+        jax.random.PRNGKey(0), jax_x, training=False, constants=jax_consts
+    )
+    jax_bound = jax_model.bind(variables)
+    jax_y = jax_bound.layer(jax_x, training=False, constants=jax_consts)
+
+    mlx_model = jax_to_mlx.convert_config(jax_config).make()
+    jax_to_mlx.load_linen_params(
+        mlx_model,
+        variables['params'],
+        jax_config,
+        input_spec=mlx_x.channel_spec,
+        constants=mlx_consts,
+    )
+    mlx_y = mlx_model.layer(mlx_x, training=False, constants=mlx_consts)
+    np.testing.assert_array_equal(
+        np.asarray(mlx_y.mask), np.asarray(jax_y.mask)
+    )
+    np.testing.assert_allclose(
+        np.asarray(mlx_y.values), np.asarray(jax_y.values), atol=atol, rtol=rtol
+    )
+
+    jax_step, _, _ = jax_utils.step_by_step_static(
+        jax_bound, jax_x, training=False, constants=jax_consts, with_emits=False
+    )
+    state = mlx_model.get_initial_state(
+        mlx_x.shape[0], mlx_x.channel_spec, training=False, constants=mlx_consts
+    )
+    bs = mlx_model.block_size
+    outs = []
+    for t in range(0, mlx_x.shape[1], bs):
+      y_t, state = mlx_model.step(
+          mlx_x[:, t : t + bs], state, training=False, constants=mlx_consts
+      )
+      outs.append(y_t)
+    mlx_step = mlx_types.Sequence(
+        mx.concatenate([o.values for o in outs], axis=1),
+        mx.concatenate([o.mask for o in outs], axis=1),
+    )
+    np.testing.assert_array_equal(
+        np.asarray(mlx_step.mask), np.asarray(jax_step.mask)
+    )
+    np.testing.assert_allclose(
+        np.asarray(mlx_step.values),
+        np.asarray(jax_step.values),
+        atol=atol,
+        rtol=rtol,
+    )
+
+  @parameterized.named_parameters(
+      (
+          'decoder_transformer_repeat_rope',
+          jax_combinators.Serial.Config([
+              jax_simple.Embedding.Config(num_embeddings=64, dimension=16),
+              jax_combinators.Repeat.Config(
+                  num_repeats=2,
+                  layer=jax_combinators.Serial.Config([
+                      jax_combinators.Residual.Config([
+                          jax_normalization.RMSNormalization.Config(),
+                          jax_attention.DotProductSelfAttention.Config(
+                              num_heads=4,
+                              units_per_head=4,
+                              max_past_horizon=32,
+                              max_future_horizon=0,
+                              query_network=_ROPE_10K,
+                              key_network=_ROPE_10K,
+                          ),
+                          jax_simple.Flatten.Config(),
+                      ]),
+                      jax_combinators.Residual.Config([
+                          jax_normalization.RMSNormalization.Config(),
+                          jax_dense.Dense.Config(
+                              features=32, activation=jax.nn.gelu
+                          ),
+                          jax_dense.Dense.Config(features=16),
+                      ]),
+                  ]),
+              ),
+              jax_normalization.RMSNormalization.Config(),
+              jax_dense.Dense.Config(features=64),
+          ]),
+      ),
+      (
+          'gqa_decoder_rope',
+          jax_combinators.Serial.Config([
+              jax_simple.Embedding.Config(num_embeddings=64, dimension=16),
+              jax_combinators.Residual.Config([
+                  jax_normalization.RMSNormalization.Config(),
+                  jax_attention.DotProductSelfAttention.Config(
+                      num_heads=4,
+                      num_kv_heads=2,
+                      units_per_head=4,
+                      max_past_horizon=32,
+                      max_future_horizon=0,
+                      input_projection=(
+                          jax_attention.SeparateQueryKeyValueProjection()
+                      ),
+                      query_network=_ROPE_10K,
+                      key_network=_ROPE_10K,
+                  ),
+                  jax_simple.Flatten.Config(),
+              ]),
+              jax_combinators.Residual.Config([
+                  jax_normalization.RMSNormalization.Config(),
+                  jax_dense.Dense.Config(features=32, activation=jax.nn.gelu),
+                  jax_dense.Dense.Config(features=16),
+              ]),
+              jax_dense.Dense.Config(features=64),
+          ]),
+      ),
+  )
+  def test_token_decoder_models(self, jax_config):
+    rng = np.random.default_rng(42)
+    tokens = rng.integers(0, 64, size=(2, 6), dtype=np.int32)
+    mask = np.ones((2, 6), dtype=bool)
+    jax_x = jax_types.Sequence(jnp.asarray(tokens), jnp.asarray(mask))
+    mlx_x = mlx_types.Sequence(mx.array(tokens), mx.array(mask))
+    self._assert_model_layer_and_step_parity(jax_config, jax_x, mlx_x)
+
+  def test_conv_attention_pooling_model(self):
+    dim = 16
+    jax_config = jax_combinators.Serial.Config([
+        jax_convolution.Conv1D.Config(
+            filters=dim, kernel_size=3, padding='causal'
+        ),
+        jax_simple.Swish.Config(),
+        jax_combinators.Residual.Config([
+            jax_normalization.RMSNormalization.Config(),
+            jax_attention.DotProductSelfAttention.Config(
+                num_heads=2,
+                units_per_head=dim // 2,
+                max_past_horizon=32,
+                max_future_horizon=0,
+            ),
+            jax_simple.Flatten.Config(),
+        ]),
+        jax_pooling.MaxPooling1D.Config(pool_size=2, padding='causal'),
+        jax_dense.Dense.Config(features=dim),
+    ])
+    rng = np.random.default_rng(43)
+    vals = rng.standard_normal((2, 8, 8)).astype(np.float32)
+    mask = np.ones((2, 8), dtype=bool)
+    self._assert_model_layer_and_step_parity(
+        jax_config,
+        _jax_sequence(vals, mask),
+        mlx_types.Sequence(mx.array(vals), mx.array(mask)),
+        atol=5e-3,
+        rtol=5e-3,
+    )
+
+  def test_encoder_decoder_cross_attention_model(self):
+    dim = 16
+    jax_config = jax_combinators.Serial.Config([
+        jax_combinators.Residual.Config([
+            jax_normalization.RMSNormalization.Config(),
+            jax_attention.DotProductSelfAttention.Config(
+                num_heads=2,
+                units_per_head=dim // 2,
+                max_past_horizon=32,
+                max_future_horizon=0,
+            ),
+            jax_simple.Flatten.Config(),
+        ]),
+        jax_combinators.Residual.Config([
+            jax_normalization.RMSNormalization.Config(),
+            jax_attention.DotProductAttention.Config(
+                source_name='encoder',
+                num_heads=2,
+                units_per_head=dim // 2,
+            ),
+            jax_simple.Flatten.Config(),
+        ]),
+        jax_combinators.Residual.Config([
+            jax_normalization.RMSNormalization.Config(),
+            jax_dense.Dense.Config(features=dim * 2, activation=jax.nn.gelu),
+            jax_dense.Dense.Config(features=dim),
+        ]),
+    ])
+    rng = np.random.default_rng(44)
+    vals = rng.standard_normal((2, 6, dim)).astype(np.float32)
+    enc_vals = rng.standard_normal((2, 8, dim)).astype(np.float32)
+    mask = np.ones((2, 6), dtype=bool)
+    enc_mask = np.ones((2, 8), dtype=bool)
+    jax_consts = {'encoder': _jax_sequence(enc_vals, enc_mask)}
+    mlx_consts = {
+        'encoder': mlx_types.Sequence(mx.array(enc_vals), mx.array(enc_mask))
+    }
+    self._assert_model_layer_and_step_parity(
+        jax_config,
+        _jax_sequence(vals, mask),
+        mlx_types.Sequence(mx.array(vals), mx.array(mask)),
+        jax_consts=jax_consts,
+        mlx_consts=mlx_consts,
     )
 
 

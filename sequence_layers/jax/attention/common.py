@@ -17,7 +17,7 @@ import abc
 from collections.abc import Callable, Mapping, Sequence as TypingSequence
 import dataclasses
 import functools
-from typing import Any, Literal, Protocol, cast, overload
+from typing import Any, Literal, Protocol, cast, overload, override
 
 from flax import linen as nn
 from flax import struct
@@ -31,6 +31,7 @@ from sequence_layers.jax import typing as jt
 from sequence_layers.jax import utils
 from sequence_layers.jax._src import dataclass_repr
 from sequence_layers.jax._src import types
+from sequence_layers.specs._src import attention as spec
 
 __all__ = (
     # go/keep-sorted start
@@ -215,11 +216,19 @@ def get_source(
     raise ValueError(
         f'{layer} requires a rank {required_rank} source, got: {source}'
     )
+  if not (utils.is_floating(source.dtype) or utils.is_integral(source.dtype)):
+    raise ValueError(
+        f'{layer} requires a floating-point or integer source dtype, got:'
+        f' {source.dtype}'
+    )
   return source
 
 
 @dataclasses.dataclass(frozen=True)
-class QueryKeyValueProjectionConfig(dataclass_repr.DataclassReprMixin):
+class QueryKeyValueProjectionConfig(
+    dataclass_repr.DataclassReprMixin,
+    spec.QueryKeyValueProjectionConfig,
+):
   """Configuration for QueryKeyValueProjection."""
 
   # Optional callable that returns a jnp.einsum-compatible function to use
@@ -288,6 +297,7 @@ class CombinedQueryKeyValueProjectionModule(InputProjectionModule):
 
   config: 'CombinedQueryKeyValueProjection'
 
+  @override
   def setup(self):
     if not self.allow_combined_qkv:
       raise ValueError(
@@ -327,6 +337,7 @@ class CombinedQueryKeyValueProjectionModule(InputProjectionModule):
         name='query_key_value_projection',
     )
 
+  @override
   def get_input_projection_output_dtype(
       self,
       input_dtype: types.DType,
@@ -334,6 +345,7 @@ class CombinedQueryKeyValueProjectionModule(InputProjectionModule):
   ) -> types.DType:
     return self._qkv.get_output_dtype(input_dtype, constants=constants)
 
+  @override
   def get_qkv(
       self, x: types.Sequence
   ) -> tuple[types.Sequence, types.Sequence, types.Sequence]:
@@ -347,15 +359,20 @@ class CombinedQueryKeyValueProjectionModule(InputProjectionModule):
       queries, keys, values = projection
     return queries, keys, values
 
+  @override
   def get_q(self, x: types.Sequence) -> types.Sequence:
     raise NotImplementedError(self.config)
 
+  @override
   def get_kv(self, x: types.Sequence) -> tuple[types.Sequence, types.Sequence]:
     raise NotImplementedError(self.config)
 
 
 @dataclasses.dataclass(frozen=True)
-class CombinedQueryKeyValueProjection(QueryKeyValueProjectionConfig):
+class CombinedQueryKeyValueProjection(
+    QueryKeyValueProjectionConfig,
+    spec.CombinedQueryKeyValueProjection,
+):
   """Use a single projection matrix for query/key/value projection.
 
   * Incompatible with Grouped Query Attention (num_query_heads != num_kv_heads).
@@ -380,6 +397,7 @@ class CombinedQueryKeyValueProjection(QueryKeyValueProjectionConfig):
   # If true, share the key and value projection matrices.
   share_kv_projection: bool = False
 
+  @override
   def make(
       self,
       num_query_heads: int,
@@ -411,6 +429,7 @@ class SeparateQueryKeyValueProjectionModule(InputProjectionModule):
 
   config: 'SeparateQueryKeyValueProjection'
 
+  @override
   def setup(self):
     self._q = utils.FlaxEinsumDense(
         equation='...a,abc->...bc',
@@ -473,6 +492,7 @@ class SeparateQueryKeyValueProjectionModule(InputProjectionModule):
         name='value_projection',
     )
 
+  @override
   def get_input_projection_output_dtype(
       self,
       input_dtype: types.DType,
@@ -480,6 +500,7 @@ class SeparateQueryKeyValueProjectionModule(InputProjectionModule):
   ) -> types.DType:
     return self._q.get_output_dtype(input_dtype, constants=constants)
 
+  @override
   def get_qkv(
       self, x: types.Sequence
   ) -> tuple[types.Sequence, types.Sequence, types.Sequence]:
@@ -488,9 +509,11 @@ class SeparateQueryKeyValueProjectionModule(InputProjectionModule):
     values = self._v.project_sequence(x)
     return queries, keys, values
 
+  @override
   def get_q(self, x: types.Sequence) -> types.Sequence:
     return self._q.project_sequence(x)
 
+  @override
   def get_kv(self, x: types.Sequence) -> tuple[types.Sequence, types.Sequence]:
     keys = self._k.project_sequence(x)
     values = self._v.project_sequence(x)
@@ -498,7 +521,10 @@ class SeparateQueryKeyValueProjectionModule(InputProjectionModule):
 
 
 @dataclasses.dataclass(frozen=True)
-class SeparateQueryKeyValueProjection(QueryKeyValueProjectionConfig):
+class SeparateQueryKeyValueProjection(
+    QueryKeyValueProjectionConfig,
+    spec.SeparateQueryKeyValueProjection,
+):
   """Use separate projection matrices for query/key/value projection.
 
   * Supports Grouped Query Attention (num_query_heads != num_kv_heads).
@@ -529,6 +555,7 @@ class SeparateQueryKeyValueProjection(QueryKeyValueProjectionConfig):
   # Optional sharding for the bias.
   bias_sharding: types.Sharding | None = None
 
+  @override
   def make(
       self,
       num_query_heads: int,
@@ -560,6 +587,7 @@ class QueryAndKeyValueProjectionModule(InputProjectionModule):
 
   config: 'QueryAndKeyValueProjection'
 
+  @override
   def setup(self):
     self._q = utils.FlaxEinsumDense(
         equation='...a,abc->...bc',
@@ -607,6 +635,7 @@ class QueryAndKeyValueProjectionModule(InputProjectionModule):
         name='key_value_projection',
     )
 
+  @override
   def get_input_projection_output_dtype(
       self,
       input_dtype: types.DType,
@@ -614,6 +643,7 @@ class QueryAndKeyValueProjectionModule(InputProjectionModule):
   ) -> types.DType:
     return self._q.get_output_dtype(input_dtype, constants=constants)
 
+  @override
   def get_qkv(
       self, x: types.Sequence
   ) -> tuple[types.Sequence, types.Sequence, types.Sequence]:
@@ -621,16 +651,21 @@ class QueryAndKeyValueProjectionModule(InputProjectionModule):
     keys, values = utils.sequence_unstack(self._kv.project_sequence(x), axis=2)
     return queries, keys, values
 
+  @override
   def get_q(self, x: types.Sequence) -> types.Sequence:
     return self._q.project_sequence(x)
 
+  @override
   def get_kv(self, x: types.Sequence) -> tuple[types.Sequence, types.Sequence]:
     keys, values = utils.sequence_unstack(self._kv.project_sequence(x), axis=2)
     return keys, values
 
 
 @dataclasses.dataclass(frozen=True)
-class QueryAndKeyValueProjection(QueryKeyValueProjectionConfig):
+class QueryAndKeyValueProjection(
+    QueryKeyValueProjectionConfig,
+    spec.QueryAndKeyValueProjection,
+):
   """Use separate query and key/value projection matrices.
 
   * Supports Grouped Query Attention (num_query_heads != num_kv_heads).
@@ -662,6 +697,7 @@ class QueryAndKeyValueProjection(QueryKeyValueProjectionConfig):
   kv_bias_init: nn.initializers.Initializer = nn.initializers.zeros_init()
   kv_bias_sharding: types.Sharding | None = None
 
+  @override
   def make(
       self,
       num_query_heads: int,
@@ -693,6 +729,7 @@ class QueryAndSharedKeyValueProjectionModule(InputProjectionModule):
 
   config: 'QueryAndSharedKeyValueProjection'
 
+  @override
   def setup(self):
     self._q = utils.FlaxEinsumDense(
         equation='...a,abc->...bc',
@@ -739,6 +776,7 @@ class QueryAndSharedKeyValueProjectionModule(InputProjectionModule):
         name='shared_key_value_projection',
     )
 
+  @override
   def get_input_projection_output_dtype(
       self,
       input_dtype: types.DType,
@@ -746,6 +784,7 @@ class QueryAndSharedKeyValueProjectionModule(InputProjectionModule):
   ) -> types.DType:
     return self._q.get_output_dtype(input_dtype, constants=constants)
 
+  @override
   def get_qkv(
       self, x: types.Sequence
   ) -> tuple[types.Sequence, types.Sequence, types.Sequence]:
@@ -753,16 +792,21 @@ class QueryAndSharedKeyValueProjectionModule(InputProjectionModule):
     keys = values = self._shared_kv.project_sequence(x)
     return queries, keys, values
 
+  @override
   def get_q(self, x: types.Sequence) -> types.Sequence:
     return self._q.project_sequence(x)
 
+  @override
   def get_kv(self, x: types.Sequence) -> tuple[types.Sequence, types.Sequence]:
     keys = values = self._shared_kv.project_sequence(x)
     return keys, values
 
 
 @dataclasses.dataclass(frozen=True)
-class QueryAndSharedKeyValueProjection(QueryKeyValueProjectionConfig):
+class QueryAndSharedKeyValueProjection(
+    QueryKeyValueProjectionConfig,
+    spec.QueryAndSharedKeyValueProjection,
+):
   """Use separate query and shared key/value projection matrices.
 
   * Supports Grouped Query Attention (num_query_heads != num_kv_heads).
@@ -792,6 +836,7 @@ class QueryAndSharedKeyValueProjection(QueryKeyValueProjectionConfig):
   kv_bias_init: nn.initializers.Initializer = nn.initializers.zeros_init()
   kv_bias_sharding: types.Sharding | None = None
 
+  @override
   def make(
       self,
       num_query_heads: int,

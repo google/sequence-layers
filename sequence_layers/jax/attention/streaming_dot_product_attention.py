@@ -15,6 +15,7 @@
 
 import dataclasses
 import functools
+from typing import override
 
 from flax import linen as nn
 import jax.numpy as jnp
@@ -22,9 +23,13 @@ from sequence_layers.jax import simple
 from sequence_layers.jax import utils
 from sequence_layers.jax._src import types
 from sequence_layers.jax.attention import common
+from sequence_layers.specs._src import attention as spec
 
 
-class StreamingDotProductAttention(types.Emitting):
+class StreamingDotProductAttention(
+    types.Emitting,
+    spec.StreamingDotProductAttention[types.Sequence, types.ChannelSpec],
+):
   """A multi-headed streaming dot-product attention layer.
 
   Unlike most SequenceLayers, this cross-attention layer assumes that when using
@@ -35,7 +40,10 @@ class StreamingDotProductAttention(types.Emitting):
   """
 
   @dataclasses.dataclass(frozen=True)
-  class Config(types.SequenceLayerConfig):
+  class Config(
+      types.SequenceLayerConfig,
+      spec.StreamingDotProductAttention.Config,
+  ):
     """Configuration for StreamingDotProductAttention."""
 
     # The key to lookup source sequence from constants dictionary.
@@ -146,11 +154,13 @@ class StreamingDotProductAttention(types.Emitting):
     # An optional name for the layer.
     name: str | None = None
 
+    @override
     def make(self) -> 'StreamingDotProductAttention':
       return StreamingDotProductAttention(self, name=self.name)
 
   config: Config
 
+  @override
   def setup(self) -> None:
     common.validate_attention(
         self.config.source_name,
@@ -206,10 +216,12 @@ class StreamingDotProductAttention(types.Emitting):
     )
     nn.share_scope(self, self.input_projection)
 
-    if self.config.num_sink_embeddings > 0 and self.config.use_sink_scalars:
-      raise NotImplementedError(
-          'Cannot use both sink embeddings and sink scalars.'
+    if self.config.num_sink_embeddings < 0:
+      raise ValueError(
+          f'Expected {self.config.num_sink_embeddings=} >= 0 for {self.name}.'
       )
+    if self.config.num_sink_embeddings > 0 and self.config.use_sink_scalars:
+      raise ValueError('Cannot use both sink embeddings and sink scalars.')
 
     if self.config.num_sink_embeddings > 0:
       self._sink_key_embeddings = self.param(
@@ -370,6 +382,7 @@ class StreamingDotProductAttention(types.Emitting):
       )
 
   @property
+  @override
   def supports_step(self) -> bool:
     supports_step = (
         self.config.max_future_horizon >= 0
@@ -393,6 +406,7 @@ class StreamingDotProductAttention(types.Emitting):
     return supports_step
 
   @property
+  @override
   def input_latency(self) -> int:
     return (
         self.config.max_future_horizon
@@ -402,11 +416,13 @@ class StreamingDotProductAttention(types.Emitting):
     )
 
   @property
+  @override
   def receptive_field_per_step(self) -> dict[int, types.ReceptiveField]:
     if self.query_network:
       return self.query_network.receptive_field_per_step
     return {0: (0, 0)}
 
+  @override
   def get_initial_state(
       self,
       batch_size: int,
@@ -415,6 +431,8 @@ class StreamingDotProductAttention(types.Emitting):
       training: bool,
       constants: types.Constants | None = None,
   ) -> types.State:
+    self.get_output_shape(input_spec.shape, constants=constants)
+    self.get_output_dtype(input_spec.dtype, constants=constants)
     compute_dtype = self.input_projection.get_input_projection_output_dtype(
         input_spec.dtype, constants=constants
     )
@@ -424,7 +442,11 @@ class StreamingDotProductAttention(types.Emitting):
     max_past_horizon = max(0, self.config.max_past_horizon)
     max_future_horizon = max(0, self.config.max_future_horizon)
     kv_buffer_size = max_past_horizon + max_future_horizon
-    num_kv_heads = self.config.num_kv_heads or self.config.num_heads
+    num_kv_heads = (
+        self.config.num_heads
+        if self.config.num_kv_heads is None
+        else self.config.num_kv_heads
+    )
     kv_cache = common.KVCacheState.zeros(
         batch_size,
         kv_buffer_size,
@@ -499,6 +521,7 @@ class StreamingDotProductAttention(types.Emitting):
         query_delay_buffer,
     )
 
+  @override
   @nn.nowrap
   def get_output_dtype(
       self,
@@ -514,6 +537,7 @@ class StreamingDotProductAttention(types.Emitting):
         self.config.compute_dtype,
     )
 
+  @override
   @nn.nowrap
   def get_output_shape(
       self,
@@ -528,6 +552,7 @@ class StreamingDotProductAttention(types.Emitting):
       )
     return (self.config.num_heads, self.config.units_per_head)
 
+  @override
   @types.check_step_with_emits
   def step_with_emits(
       self,
@@ -745,6 +770,7 @@ class StreamingDotProductAttention(types.Emitting):
 
     return context_vectors, state, emits
 
+  @override
   @types.check_layer_with_emits
   def layer_with_emits(
       self,

@@ -26,7 +26,6 @@ import pathlib
 # Test files not yet ported from the raw import. Remove entries as modules
 # are ported to the specs-based architecture. When empty, delete this file.
 _UNPORTED_TESTS: set[str] = {
-    'attention_test.py',
     'backend_dispatch_test.py',
     'cross_backend_test.py',
     'decoder_transformer_test.py',

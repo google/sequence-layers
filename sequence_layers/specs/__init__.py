@@ -21,6 +21,7 @@ from typing import Protocol, runtime_checkable
 # backend and initializers below shadow the modules in their annotations.
 from sequence_layers.specs import backend as backend_spec
 from sequence_layers.specs import initializers as initializers_spec
+from sequence_layers.specs._src import attention as attention_spec
 from sequence_layers.specs._src import combinators as combinators_spec
 from sequence_layers.specs._src import conditioning as conditioning_spec
 from sequence_layers.specs._src import convolution as convolution_spec
@@ -45,6 +46,7 @@ class ModuleSpec(
     combinators_spec.ModuleSpec,
     dsp_spec.ModuleSpec,
     pooling_spec.ModuleSpec,
+    attention_spec.ModuleSpec,
     Protocol,
 ):
   """Protocol for a backend-specific SequenceLayers module (sequence_layers.<backend> as sl)."""

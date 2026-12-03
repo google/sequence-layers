@@ -19,8 +19,8 @@
 
 Each ported module registers its config converters (`register_config_converter`)
 and parameter loaders (`register_converter`) here. Covered modules:
-`combinators`, `conditioning`, `convolution`, `dense`, `dsp`, `normalization`,
-`pooling`, `position`, and `simple`.
+`attention`, `combinators`, `conditioning`, `convolution`, `dense`, `dsp`,
+`normalization`, `pooling`, `position`, and `simple`.
 
 Handles the structural differences between Linen (JAX/Flax) and MLX:
   - Flax `Partitioned` boxes -> unboxed NumPy arrays.
@@ -31,11 +31,12 @@ Handles the structural differences between Linen (JAX/Flax) and MLX:
     transposed convolutions).
 """
 
-from collections.abc import Callable, Collection, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 import dataclasses
 import functools
 import importlib
 import inspect
+import math
 from typing import Any
 
 from flax import linen as flax_nn
@@ -44,6 +45,7 @@ import jax.numpy as jnp
 import mlx.core as mx
 import mlx.nn as mlx_nn
 import numpy as np
+from sequence_layers.jax import attention as jax_attention
 from sequence_layers.jax import combinators as jax_combinators
 from sequence_layers.jax import conditioning as jax_conditioning
 from sequence_layers.jax import convolution as jax_convolution
@@ -57,6 +59,7 @@ from sequence_layers.jax import simple as jax_simple
 from sequence_layers.jax import utils as jax_utils
 from sequence_layers.mlx import initializers as mlx_initializers
 from sequence_layers.mlx import signal as mlx_signal
+from sequence_layers.mlx._src import attention as mlx_attention
 from sequence_layers.mlx._src import combinators as mlx_combinators
 from sequence_layers.mlx._src import conditioning as mlx_conditioning
 from sequence_layers.mlx._src import convolution as mlx_convolution
@@ -635,6 +638,18 @@ def load_linen_params(
       ):
         # These loaders validate parameters against `config` and assign them
         # directly, or allocate any parameters in `__init__`.
+        input_spec = None
+      elif isinstance(
+          mlx_model,
+          (
+              mlx_attention.DotProductSelfAttention,
+              mlx_attention.LocalDotProductSelfAttention,
+              mlx_attention.DotProductAttention,
+              mlx_attention.StreamingDotProductAttention,
+              mlx_attention.StreamingLocalDotProductAttention,
+          ),
+      ):
+        # `_set_attention_param` checks each projection against the config.
         input_spec = None
       elif isinstance(
           mlx_model,
@@ -1953,3 +1968,585 @@ def _register_pooling() -> None:
 
 
 _register_pooling()
+
+
+# ---------------------------------------------------------------------------
+# attention
+# ---------------------------------------------------------------------------
+
+
+def _normalize_axes(axis: int | Sequence[int], ndim: int) -> tuple[int, ...]:
+  """Returns `axis` of a rank-`ndim` array as a tuple of negative axes."""
+  axes = (axis,) if isinstance(axis, int) else tuple(axis)
+  return tuple(a - ndim if a >= 0 else a for a in axes)
+
+
+def _map_projection_kernel_init(
+    init: Callable[..., Any] | None,
+    *,
+    stacked: bool = False,
+) -> Callable[..., Any]:
+  """Maps a JAX 3-D/4-D QKV projection initializer to MLX 2-D/3-D.
+
+  `variance_scaling` initializers whose fan-out spans the JAX
+  `(heads, units_per_head)` axes are rewritten to use the flattened MLX output
+  axis so fan-in and fan-out match JAX. Other initializers go through
+  `map_initializer`.
+
+  Args:
+    init: The JAX kernel initializer. `None` selects MLX `lecun_normal`, which
+      matches the JAX defaults in `jax/attention/common.py`.
+    stacked: Whether the kernel stacks K/V or Q/K/V projections along axis 1
+      (JAX `[in, n, heads, units_per_head]` -> MLX `[in, n, heads *
+      units_per_head]`, with axis 1 as a batch axis); otherwise JAX `[in, heads,
+      units_per_head]` -> MLX `[in, heads * units_per_head]`.
+
+  Returns:
+    An MLX initializer with matching fan-in and fan-out.
+  """
+  if init is None:
+    if stacked:
+      return mlx_initializers.lecun_normal(
+          in_axis=-3, out_axis=-1, batch_axis=(-2,)
+      )
+    return mlx_initializers.lecun_normal()
+  if getattr(init, '__module__', None) == mlx_initializers.__name__:
+    return init
+  name, kwargs = _describe_initializer(init)
+  if name == 'variance_scaling':
+    ndim = 4 if stacked else 3
+    in_axes = _normalize_axes(kwargs.get('in_axis', -2), ndim)
+    out_axes = _normalize_axes(kwargs.get('out_axis', -1), ndim)
+    batch_axes = _normalize_axes(kwargs.get('batch_axis', ()), ndim)
+    if set(out_axes) == {-2, -1}:
+      kwargs = dict(kwargs)
+      mapped_in = tuple(a + 1 if a <= -3 else a for a in in_axes)
+      mapped_batch = tuple(a + 1 if a <= -3 else a for a in batch_axes)
+      kwargs['in_axis'] = mapped_in[0] if len(mapped_in) == 1 else mapped_in
+      kwargs['out_axis'] = -1
+      kwargs['batch_axis'] = mapped_batch
+      dtype_param = inspect.signature(init).parameters.get('dtype')
+      if dtype_param is not None and dtype_param.default not in (
+          None,
+          inspect.Parameter.empty,
+      ):
+        kwargs['dtype'] = to_mx_dtype(dtype_param.default)
+      return mlx_initializers.variance_scaling(**kwargs)
+  return map_initializer(init)
+
+
+def _convert_projection_config(proj_config: Any) -> Any:
+  """Converts a JAX `QueryKeyValueProjectionConfig` to MLX."""
+  if isinstance(proj_config, mlx_attention.QueryKeyValueProjectionConfig):
+    return proj_config
+  if not isinstance(proj_config, jax_attention.QueryKeyValueProjectionConfig):
+    raise ValueError(f'Unsupported QKV projection config: {proj_config!r}')
+  if (
+      proj_config.einsum_factory is not None
+      or proj_config.quantization_provider is not None
+  ):
+    raise ValueError(
+        f'{type(proj_config).__qualname__} with einsum_factory or'
+        ' quantization_provider is unsupported in MLX.'
+    )
+  if isinstance(proj_config, jax_attention.CombinedQueryKeyValueProjection):
+    return mlx_attention.CombinedQueryKeyValueProjection(
+        qkv_kernel_init=_map_projection_kernel_init(
+            proj_config.qkv_kernel_init, stacked=True
+        ),
+        bias_init=map_initializer(proj_config.bias_init),
+        share_kv_projection=proj_config.share_kv_projection,
+    )
+  if isinstance(proj_config, jax_attention.SeparateQueryKeyValueProjection):
+    return mlx_attention.SeparateQueryKeyValueProjection(
+        q_kernel_init=_map_projection_kernel_init(proj_config.q_kernel_init),
+        k_kernel_init=_map_projection_kernel_init(proj_config.k_kernel_init),
+        v_kernel_init=_map_projection_kernel_init(proj_config.v_kernel_init),
+        bias_init=map_initializer(proj_config.bias_init),
+    )
+  if isinstance(proj_config, jax_attention.QueryAndKeyValueProjection):
+    return mlx_attention.QueryAndKeyValueProjection(
+        q_kernel_init=_map_projection_kernel_init(proj_config.q_kernel_init),
+        q_bias_init=map_initializer(proj_config.q_bias_init),
+        kv_kernel_init=_map_projection_kernel_init(
+            proj_config.kv_kernel_init, stacked=True
+        ),
+        kv_bias_init=map_initializer(proj_config.kv_bias_init),
+    )
+  if isinstance(proj_config, jax_attention.QueryAndSharedKeyValueProjection):
+    return mlx_attention.QueryAndSharedKeyValueProjection(
+        q_kernel_init=_map_projection_kernel_init(proj_config.q_kernel_init),
+        q_bias_init=map_initializer(proj_config.q_bias_init),
+        kv_kernel_init=_map_projection_kernel_init(proj_config.kv_kernel_init),
+        kv_bias_init=map_initializer(proj_config.kv_bias_init),
+    )
+  raise ValueError(f'Unsupported QKV projection config: {proj_config!r}')
+
+
+def _attention_config_converter(
+    mlx_config_cls: type[Any], *, is_non_streaming_cross: bool = False
+) -> ConfigConverter:
+  """Returns a converter for a JAX attention `Config` class.
+
+  `_dataclass_converter` rejects non-default JAX-only fields (e.g. `precision`
+  or `relative_position_embedding`).
+
+  Args:
+    mlx_config_cls: The MLX config class to construct.
+    is_non_streaming_cross: Whether `mlx_config_cls` is the MLX
+      `DotProductAttention.Config`, which has no `num_kv_heads` field.
+  """
+  base_convert = _dataclass_converter(mlx_config_cls)
+
+  def convert(config: Any) -> Any:
+    if is_non_streaming_cross and config.num_kv_heads == config.num_heads:
+      config = dataclasses.replace(config, num_kv_heads=None)
+    return dataclasses.replace(
+        base_convert(config),
+        input_projection=_convert_projection_config(config.input_projection),
+    )
+
+  return convert
+
+
+def _attention_subnetwork_key(net_config: Any, default_name: str) -> str:
+  """Returns the Linen key of `net_config`, falling back to `default_name`.
+
+  Like `_child_param_key`, Flax names the subnetwork after its config's
+  non-empty `name` and otherwise after the attribute holding it.
+
+  Args:
+    net_config: The JAX or MLX subnetwork config.
+    default_name: Attribute name (`query_network`, `key_network`, or
+      `value_network`).
+  """
+  name = getattr(net_config, 'name', None)
+  return name if isinstance(name, str) and name else default_name
+
+
+def _attention_optional_keys(config: Any) -> tuple[str, ...]:
+  """Returns optional top-level Linen keys allowed before extra validation."""
+  net_keys = tuple(
+      _attention_subnetwork_key(net_config, name)
+      for name in ('query_network', 'key_network', 'value_network')
+      if (net_config := getattr(config, name)) is not None
+  )
+  return (
+      'per_dim_scale',
+      'sink_key_embeddings',
+      'sink_value_embeddings',
+      'sink_scalars',
+      *net_keys,
+  )
+
+
+def _set_attention_param(
+    mlx_attn: Any,
+    name: str,
+    value: Any,
+    config_shape: tuple[int | None, ...],
+) -> None:
+  """Sets `mlx_attn.<name>` to `value` after checking its shape.
+
+  Checks `value` against the materialized `mlx_attn.<name>` when present, and
+  otherwise against `config_shape`, the shape implied by the layer's config,
+  where `None` marks a feature size that only the checkpoint determines.
+
+  Args:
+    mlx_attn: The MLX attention layer.
+    name: The MLX attribute name, e.g. `q_proj`.
+    value: The parameter value in the MLX layout.
+    config_shape: The shape implied by the layer's config.
+  """
+  if isinstance(value, Mapping):
+    raise ValueError(
+        f'Expected array for attention parameter {name!r}, got'
+        f' {type(value).__name__}.'
+    )
+  value = mx.array(value)
+  materialized = getattr(mlx_attn, name)
+  if materialized is not None:
+    expected = tuple(materialized.shape)
+    matches = tuple(value.shape) == expected
+  else:
+    expected = config_shape
+    matches = value.ndim == len(config_shape) and all(
+        d > 0 if e is None else d == e
+        for d, e in zip(value.shape, config_shape, strict=True)
+    )
+  if not matches:
+    raise ValueError(
+        f'Expected attention parameter {name!r} of shape {expected}, got'
+        f' {tuple(value.shape)}.'
+    )
+  setattr(mlx_attn, name, value)
+
+
+def _extract_projection_kernel(
+    scope: Any,
+    *,
+    scope_name: str,
+    output_shape: tuple[int, ...],
+) -> mx.array:
+  """Validates `scope` and reshapes `scope['kernel']` to 2-D.
+
+  Args:
+    scope: The Linen parameters of the projection.
+    scope_name: The Linen key of `scope`, e.g. `query_projection`.
+    output_shape: The expected kernel shape after the input feature axis, e.g.
+      `(num_heads, units_per_head)` or `(2, num_kv_heads, units_per_head)`.
+
+  Returns:
+    The kernel reshaped to `[in_features, prod(output_shape)]`.
+  """
+  _validate_linen_keys(
+      scope, required=('kernel',), optional=('bias',), layer_name=scope_name
+  )
+  raw_kernel = scope['kernel']
+  if isinstance(raw_kernel, Mapping):
+    raise ValueError(
+        f'Expected array kernel in {scope_name!r}, got'
+        f' {type(raw_kernel).__name__}.'
+    )
+  kernel = np.asarray(raw_kernel)
+  if kernel.ndim != 1 + len(output_shape):
+    raise ValueError(
+        f'Expected rank-{1 + len(output_shape)} kernel in {scope_name!r}, got'
+        f' shape {kernel.shape}.'
+    )
+  if kernel.shape[1:] != output_shape:
+    expected = ', '.join(map(str, output_shape))
+    raise ValueError(
+        f'Expected {scope_name!r} kernel of shape (in_features, {expected}),'
+        f' got {kernel.shape}.'
+    )
+  return mx.array(kernel).reshape(int(kernel.shape[0]), -1)
+
+
+def _load_projection_bias(
+    mlx_attn: Any,
+    name: str,
+    linen_scopes: Sequence[Mapping[str, Any]],
+    *,
+    bias_shape: tuple[int, ...],
+) -> None:
+  """Loads the concatenated `bias` of `linen_scopes` into `mlx_attn.<name>`.
+
+  Args:
+    mlx_attn: The MLX attention layer.
+    name: The MLX attribute name, e.g. `q_bias`.
+    linen_scopes: The Linen parameters of the projections, in MLX order.
+    bias_shape: The expected `bias` shape in each of `linen_scopes`.
+  """
+  has_bias = ['bias' in scope for scope in linen_scopes]
+  if not mlx_attn.config.use_bias:
+    if any(has_bias):
+      raise ValueError(
+          f'Unexpected attention projection bias for {name!r} when'
+          ' use_bias=False.'
+      )
+    return
+  if not all(has_bias):
+    raise ValueError(
+        f'Expected attention projection bias for {name!r} when use_bias=True.'
+    )
+
+  biases = []
+  for scope in linen_scopes:
+    raw_bias_obj = scope['bias']
+    if isinstance(raw_bias_obj, Mapping):
+      raise ValueError(
+          f'Expected array attention projection bias for {name!r}, got'
+          f' {type(raw_bias_obj).__name__}.'
+      )
+    raw_bias = np.asarray(raw_bias_obj)
+    if raw_bias.shape != bias_shape:
+      raise ValueError(
+          f'Expected attention projection bias for {name!r} of shape'
+          f' {bias_shape}, got {raw_bias.shape}.'
+      )
+    biases.append(mx.array(raw_bias).reshape(-1))
+  bias = mx.concatenate(biases, axis=-1)
+  dim = len(linen_scopes) * math.prod(bias_shape)
+  _set_attention_param(mlx_attn, name, bias, (dim,))
+
+
+def _load_q_and_kv_projections(
+    mlx_attn: Any,
+    linen_params: Mapping[str, Any],
+    config: Any,
+    *,
+    self_attention: bool,
+) -> None:
+  """Loads separate/combined Q and KV projections into `mlx_attn`.
+
+  Args:
+    mlx_attn: The MLX attention layer.
+    linen_params: The unboxed Linen parameters of the layer.
+    config: The JAX or MLX config of the layer.
+    self_attention: Whether keys and values project the layer input, so that
+      their input feature size must match that of the queries.
+  """
+  if not isinstance(linen_params, Mapping):
+    raise ValueError(
+        f'Expected {type(mlx_attn).__name__} parameters to be a Mapping, got'
+        f' {type(linen_params).__name__}.'
+    )
+  mlx_config = mlx_attn.config
+  proj = mlx_config.input_projection
+  if isinstance(proj, mlx_attention.SeparateQueryKeyValueProjection):
+    expected_kv_keys = ('key_projection', 'value_projection')
+  elif isinstance(proj, mlx_attention.QueryAndKeyValueProjection):
+    expected_kv_keys = ('key_value_projection',)
+  elif isinstance(proj, mlx_attention.QueryAndSharedKeyValueProjection):
+    expected_kv_keys = ('shared_key_value_projection',)
+  else:
+    raise ValueError(f'Unsupported QKV projection config: {proj!r}')
+
+  if 'query_projection' not in linen_params:
+    raise ValueError(f"Missing 'query_projection' in {sorted(linen_params)}.")
+  if not all(k in linen_params for k in expected_kv_keys):
+    raise ValueError(
+        f'Unrecognized KV projection keys in {sorted(linen_params)}; expected'
+        f' {list(expected_kv_keys)}.'
+    )
+  _validate_linen_keys(
+      linen_params,
+      required=('query_projection', *expected_kv_keys),
+      optional=_attention_optional_keys(config),
+      layer_name=type(mlx_attn).__name__,
+  )
+
+  units_per_head = mlx_config.units_per_head
+  q_shape = (mlx_config.num_heads, units_per_head)
+  kv_shape = (mlx_attention.get_num_kv_heads(mlx_config), units_per_head)
+  q_params = linen_params['query_projection']
+  q_flat = _extract_projection_kernel(
+      q_params, scope_name='query_projection', output_shape=q_shape
+  )
+  _set_attention_param(mlx_attn, 'q_proj', q_flat, (None, math.prod(q_shape)))
+  _load_projection_bias(mlx_attn, 'q_bias', [q_params], bias_shape=q_shape)
+
+  if isinstance(proj, mlx_attention.SeparateQueryKeyValueProjection):
+    k_scope = linen_params['key_projection']
+    v_scope = linen_params['value_projection']
+    k_flat = _extract_projection_kernel(
+        k_scope, scope_name='key_projection', output_shape=kv_shape
+    )
+    v_flat = _extract_projection_kernel(
+        v_scope, scope_name='value_projection', output_shape=kv_shape
+    )
+    if k_flat.shape[0] != v_flat.shape[0]:
+      raise ValueError(
+          'Mismatched key_projection and value_projection input dimensions:'
+          f' {k_flat.shape[0]} vs {v_flat.shape[0]}.'
+      )
+    kv_scopes = [k_scope, v_scope]
+    kv_proj = mx.concatenate([k_flat, v_flat], axis=-1)
+    kv_out_shape = kv_shape
+  elif isinstance(proj, mlx_attention.QueryAndKeyValueProjection):
+    kv_scope = linen_params['key_value_projection']
+    kv_scopes = [kv_scope]
+    kv_out_shape = (2, *kv_shape)
+    kv_proj = _extract_projection_kernel(
+        kv_scope, scope_name='key_value_projection', output_shape=kv_out_shape
+    )
+  else:
+    skv_scope = linen_params['shared_key_value_projection']
+    kv_scopes = [skv_scope]
+    kv_proj = _extract_projection_kernel(
+        skv_scope,
+        scope_name='shared_key_value_projection',
+        output_shape=kv_shape,
+    )
+    kv_out_shape = kv_shape
+
+  kv_in = int(q_flat.shape[0]) if self_attention else None
+  kv_proj_dim = len(kv_scopes) * math.prod(kv_out_shape)
+  _set_attention_param(mlx_attn, 'kv_proj', kv_proj, (kv_in, kv_proj_dim))
+  _load_projection_bias(mlx_attn, 'kv_bias', kv_scopes, bias_shape=kv_out_shape)
+
+
+def _load_attention_common_extras(
+    mlx_attn: Any,
+    linen_params: Mapping[str, Any],
+    config: Any,
+    batch_stats: Any,
+) -> None:
+  """Loads `per_dim_scale`, sinks, and Q/K/V subnetworks into `mlx_attn`.
+
+  MLX allocates `per_dim_scale` and sink parameters at `__init__` when the
+  config enables them, so each must be present in `linen_params` exactly when
+  the MLX layer holds it, with the same shape.
+
+  Args:
+    mlx_attn: The MLX attention layer.
+    linen_params: The unboxed Linen parameters of the layer.
+    config: The JAX or MLX config of the layer.
+    batch_stats: The unboxed Linen batch statistics of the layer, if any.
+  """
+  if not isinstance(linen_params, Mapping):
+    raise ValueError(
+        f'Expected {type(mlx_attn).__name__} parameters to be a Mapping, got'
+        f' {type(linen_params).__name__}.'
+    )
+  for name in (
+      'per_dim_scale',
+      'sink_key_embeddings',
+      'sink_value_embeddings',
+      'sink_scalars',
+  ):
+    materialized = getattr(mlx_attn, name)
+    if materialized is None:
+      if _has_unused_param(linen_params, name):
+        raise ValueError(
+            f'Unexpected attention parameter {name!r} for this config.'
+        )
+      continue
+    if name not in linen_params:
+      raise ValueError(
+          f'Expected attention parameter {name!r}, got {sorted(linen_params)}.'
+      )
+    _set_attention_param(
+        mlx_attn, name, linen_params[name], tuple(materialized.shape)
+    )
+
+  for net_name in ('query_network', 'key_network', 'value_network'):
+    net_config = getattr(config, net_name)
+    mlx_net = getattr(mlx_attn, net_name)
+    if net_config is None:
+      if _has_unused_param(linen_params, net_name):
+        raise ValueError(
+            f'Unexpected attention subnetwork {net_name!r} when'
+            f' {net_name}=None.'
+        )
+      continue
+    if mlx_net is not None:
+      net_key = _attention_subnetwork_key(net_config, net_name)
+      net_params = linen_params.get(net_key, {})
+      if not isinstance(net_params, Mapping):
+        raise ValueError(
+            f'Expected {net_key} parameters to be a Mapping, got'
+            f' {type(net_params).__name__}.'
+        )
+      net_bs = (
+          batch_stats.get(net_key) if isinstance(batch_stats, Mapping) else None
+      )
+      _load_config(mlx_net, net_params, net_config, batch_stats=net_bs)
+
+
+def _load_self_attention(
+    mlx_attn: (
+        mlx_attention.DotProductSelfAttention
+        | mlx_attention.LocalDotProductSelfAttention
+    ),
+    linen_params: Mapping[str, Any],
+    config: Any,
+    batch_stats: Any = None,
+) -> None:
+  """Loads Linen parameters for `DotProductSelfAttention` / `Local`."""
+  if not isinstance(linen_params, Mapping):
+    raise ValueError(
+        f'Expected {type(mlx_attn).__name__} parameters to be a Mapping, got'
+        f' {type(linen_params).__name__}.'
+    )
+  proj = mlx_attn.config.input_projection
+  if isinstance(proj, mlx_attention.CombinedQueryKeyValueProjection):
+    _validate_linen_keys(
+        linen_params,
+        required=('query_key_value_projection',),
+        optional=_attention_optional_keys(config),
+        layer_name=type(mlx_attn).__name__,
+    )
+    qkv_shape = (
+        2 if proj.share_kv_projection else 3,
+        mlx_attn.config.num_heads,
+        mlx_attn.config.units_per_head,
+    )
+    qkv_params = linen_params['query_key_value_projection']
+    qkv_flat = _extract_projection_kernel(
+        qkv_params,
+        scope_name='query_key_value_projection',
+        output_shape=qkv_shape,
+    )
+    _set_attention_param(
+        mlx_attn, 'qkv_proj', qkv_flat, (None, math.prod(qkv_shape))
+    )
+    _load_projection_bias(
+        mlx_attn, 'qkv_bias', [qkv_params], bias_shape=qkv_shape
+    )
+  else:
+    if _has_unused_param(linen_params, 'query_key_value_projection'):
+      raise ValueError(
+          "Unexpected 'query_key_value_projection' for input_projection"
+          f' {type(proj).__qualname__}.'
+      )
+    _load_q_and_kv_projections(
+        mlx_attn, linen_params, config, self_attention=True
+    )
+  _load_attention_common_extras(mlx_attn, linen_params, config, batch_stats)
+
+
+def _load_cross_attention(
+    mlx_attn: (
+        mlx_attention.DotProductAttention
+        | mlx_attention.StreamingDotProductAttention
+        | mlx_attention.StreamingLocalDotProductAttention
+    ),
+    linen_params: Mapping[str, Any],
+    config: Any,
+    batch_stats: Any = None,
+) -> None:
+  """Loads Linen parameters for `DotProductAttention` / `Streaming*`."""
+  _load_q_and_kv_projections(
+      mlx_attn, linen_params, config, self_attention=False
+  )
+  _load_attention_common_extras(mlx_attn, linen_params, config, batch_stats)
+
+
+def _register_attention() -> None:
+  """Registers config and parameter converters for attention layers."""
+  self_pairs = (
+      (
+          jax_attention.DotProductSelfAttention.Config,
+          mlx_attention.DotProductSelfAttention.Config,
+      ),
+      (
+          jax_attention.LocalDotProductSelfAttention.Config,
+          mlx_attention.LocalDotProductSelfAttention.Config,
+      ),
+  )
+  for jax_cls, mlx_cls in self_pairs:
+    register_config_converter(jax_cls, _attention_config_converter(mlx_cls))
+    register_converter(jax_cls, _load_self_attention)
+    register_converter(mlx_cls, _load_self_attention)
+
+  cross_pairs = (
+      (
+          jax_attention.DotProductAttention.Config,
+          mlx_attention.DotProductAttention.Config,
+          True,
+      ),
+      (
+          jax_attention.StreamingDotProductAttention.Config,
+          mlx_attention.StreamingDotProductAttention.Config,
+          False,
+      ),
+      (
+          jax_attention.StreamingLocalDotProductAttention.Config,
+          mlx_attention.StreamingLocalDotProductAttention.Config,
+          False,
+      ),
+  )
+  for jax_cls, mlx_cls, is_non_streaming in cross_pairs:
+    register_config_converter(
+        jax_cls,
+        _attention_config_converter(
+            mlx_cls, is_non_streaming_cross=is_non_streaming
+        ),
+    )
+    register_converter(jax_cls, _load_cross_attention)
+    register_converter(mlx_cls, _load_cross_attention)
+
+
+_register_attention()
