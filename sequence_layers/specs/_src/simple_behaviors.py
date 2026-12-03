@@ -1144,6 +1144,35 @@ class LambdaTest(SequenceLayerTest):
     y = l_no_validate.layer(x, training=False)
     self.assertSequencesClose(y, x.mask_invalid())
 
+  def test_expected_input_spec_probing_with_dtype_change(self):
+    """Probing get_output_shape/get_output_dtype honors expected_input_spec."""
+
+    def int_only_to_float(v):
+      if v.dtype != self.xp.int32:
+        raise TypeError(f'Expected int32 input, got {v.dtype}')
+      return v.astype(self.xp.float32)
+
+    l = self.sl.Lambda.Config(
+        int_only_to_float,
+        expected_input_spec=self.sl.ChannelSpec((4,), self.xp.int32),
+        name='int_to_float',
+    ).make()
+    x = self.random_sequence(2, 3, 4, dtype=self.xp.int32)
+    l = self.init_layer(l, x, bind_only=True)
+
+    # get_output_shape receives only the shape, so probing must use
+    # expected_input_spec.dtype (int32) rather than defaulting to float32.
+    self.assertEqual(l.get_output_shape((4,)), (4,))
+    self.assertEqual(l.get_output_dtype(self.xp.int32), self.xp.float32)
+    self.assertEqual(
+        l.get_output_spec(x.channel_spec),
+        self.sl.ChannelSpec((4,), self.xp.float32),
+    )
+    y = self.verify_contract(
+        l, x, training=False, test_gradients=False, test_receptive_field=False
+    )
+    self.assertEqual(y.dtype, self.xp.float32)
+
   def test_invalid_fn(self):
     """Functions that change the batch or time shape are invalid."""
     l = self.sl.Lambda.Config(
